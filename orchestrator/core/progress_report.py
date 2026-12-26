@@ -59,7 +59,7 @@ SERVICE_TEXT = {'WAITING_QUOTA': 'subscription limit reached', 'WAITING_RATE_LIM
 STEP_END_EVENTS = {'develop_done', 'develop_timeout', 'no_change', 'validation_ok', 'validation_failed', 'gate',
                    'integrated', 'step_error', 'agent_error', 'protocol_error', 'interrupted', 'blocked',
                    'quarantine', 'service_wait', 'published', 'refresh', 'process_registry_error', 'regate',
-                   'validation_diagnosed'}
+                   'validation_diagnosed', 'author_mandate_changed'}
 # Written when a new engine process takes over: steps still open belong to a process that died
 ENGINE_START_EVENTS = {'stale_lock', 'start'}
 

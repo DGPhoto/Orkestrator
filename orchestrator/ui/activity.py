@@ -15,6 +15,7 @@ CATALOG = {
     'answer': ('OK', 'Your answer was saved.'),
     'answer_reconcile': ('WARN', 'The answer records were reconciled.'),
     'approval': ('OK', 'Approval was recorded.'),
+    'author_mandate_changed': ('INFO', 'The instructions changed. The AI looks at its work again before the checks.'),
     'blocked': ('QUESTION', 'Work is on hold. Your answer is needed.'),
     'branch_not_accepted': ('WARN', 'The branch could not be accepted. Nothing was changed.'),
     'budget_reached': ('WARN', 'The budget limit was reached.'),

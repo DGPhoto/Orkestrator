@@ -3,8 +3,11 @@ use; a project keeps the version it accepted; the engine and its safety rules do
 import copy
 import hashlib
 import json
+import os
 import shutil
 import threading
+import tracemalloc
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
@@ -232,6 +235,65 @@ class Checked(ModeEnv):
         self.assertIn('was not found', text)
         self.assertIn('mode.json is not written correctly (line 2)', text)
 
+    def test_a_malformed_mode_does_not_hide_the_others(self):
+        self.copy_mode(self.installation)
+        bad = self.copy_mode(self.installation, folder='bad')
+        original = read_json(bad / 'mode.json')
+        for key in original:
+            for value in ([], {}, None, 7, [[]], {'x': []}):
+                if key == 'words' and value == {}:
+                    continue        # no words of its own: correct
+                with self.subTest(key=key, value=value):
+                    write_json(bad / 'mode.json', {**original, key: value})
+                    found, problems = modes.available(self.instance)
+                    self.assertEqual([m.name for m in found], ['coding', 'my-writing', 'writing'])
+                    self.assertEqual(len(problems), 1)
+        write_json(bad / 'mode.json', {**original, 'name': []})
+        self.assertIn('"name" is missing or not valid', modes.available(self.instance)[1][0])
+        self.use(WRITING)
+        self.assertEqual(self.service().mode.name, 'writing', 'the project does not use the malformed one')
+
+    def test_a_huge_file_is_not_loaded(self):
+        for name in ('author.md', 'mode.json'):
+            folder = self.copy_mode()
+            with open(folder / name, 'r+b') as f:
+                f.truncate(50_000_000)
+            tracemalloc.start()
+            try:
+                problems = modes.available(self.instance)[1]
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertIn(f'the file {name} is too long', problems[0])
+            self.assertLess(peak, 10_000_000)
+            shutil.rmtree(folder)
+
+    def test_a_folder_in_place_of_a_file(self):
+        for name in ('author.md', 'mode.json'):
+            folder = self.copy_mode()
+            (folder / name).unlink()
+            (folder / name).mkdir()
+            [text] = modes.available(self.instance)[1]
+            self.assertIn(f'{name} is not an ordinary file', text)
+            shutil.rmtree(folder)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Windows has no named pipes in a folder')
+    def test_a_pipe_is_refused_without_waiting(self):
+        for name in ('author.md', 'mode.json'):
+            folder = self.copy_mode()
+            (folder / name).unlink()
+            os.mkfifo(folder / name)
+            out = []
+            # In another thread: with the defect the test fails instead of waiting for ever.
+            reader = threading.Thread(target=lambda: out.append(modes.available(self.instance)), daemon=True)
+            reader.start()
+            reader.join(30)
+            self.assertTrue(out, f'{name}: still waiting for the pipe')
+            found, [text] = out[0]
+            self.assertEqual([m.name for m in found], ['coding', 'writing'])
+            self.assertIn(f'{name} is not an ordinary file', text)
+            shutil.rmtree(folder)
+
     def test_windows_text_files(self):
         folder = self.copy_mode()
         (folder / 'author.md').write_bytes(b'\xef\xbb\xbfWrite.\r\nWell.\r\n')
@@ -425,6 +487,73 @@ class Resume(ModeEnv):
         self.assertIn('You are the writer', self.prompts('code')[1])
 
 
+class BeforeTheChecks(ModeEnv):
+    """The author has finished and the checks have not started: another mode sends the same work back to the author."""
+
+    def finished(self, mode=CODING_1_0):
+        self.set_scenario({'code': [{'write': {'src/a.txt': 'A'}, 'status': 'DONE'}, {'status': 'DONE'}],
+                           'review': [{'verdict': 'APPROVED'}]})
+        self.use(mode)
+        svc = self.service()
+        self.run_ticks(svc, 1)
+        svc.reap()
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((t['step'], t['agent_status'], len(self.prompts('code'))), ('publish', 'DONE', 1))
+        self.work = svc.pipeline.repo_dir('T1') / 'src' / 'a.txt'
+        self.kept = self.work.read_bytes()
+        return svc
+
+    def end(self, svc, rounds=2):
+        self.run_ticks(svc, 10)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((t['status'], len(self.prompts('code')), len(self.prompts('review'))), (DONE, rounds, 1))
+        self.assertEqual(t['gate_mandate'], svc.pipeline.mandate(svc.task('T1')))
+        self.assertEqual(len(self.events('validation_start')), 1, 'no checks on the work of the earlier mode')
+        if rounds == 2:
+            self.assertIn('You are the writer', self.prompts('code')[1])
+            self.assertIn('src/a.txt', self.prompts('code')[1].partition('RIPRESA')[2], 'the work was still there')
+            self.assertEqual(self.work.read_bytes(), self.kept)
+
+    def test_changed_in_the_settings(self):
+        svc = self.finished()
+        self.use(WRITING)
+        self.end(svc)
+
+    def test_changed_in_the_plan(self):
+        svc = self.finished()
+        args = {'plan': {**copy.deepcopy(svc.plan), 'mode': WRITING}, 'reason': 'writing',
+                'expected_sha': plan_hash(svc.plan)}
+        self.assertTrue(svc.cmd_plan_change('op', 'plan-apply', args)['ok'])
+        self.end(svc)
+
+    def test_changed_while_stopped(self):
+        self.finished().shutdown()
+        self.use(WRITING)
+        self.end(self.service(approve=False))
+
+    def test_same_mode_after_a_restart(self):
+        self.finished().shutdown()
+        self.end(self.service(approve=False), rounds=1)
+
+    def state_of_rc1(self, mode, rounds):
+        svc = self.finished(None)
+        t = self.tstate(svc, 'T1')
+        del t['author_mandate']     # rc1 did not write it
+        svc.store.save_task(t)
+        svc.shutdown()
+        self.use(mode)
+        self.end(self.service(approve=False), rounds)
+
+    def test_state_of_rc1_without_a_mode(self):
+        self.state_of_rc1(None, 1)
+
+    def test_state_of_rc1_that_chooses_coding(self):
+        self.state_of_rc1(CODING_1_0, 1)
+
+    def test_state_of_rc1_that_chooses_writing(self):
+        self.state_of_rc1(WRITING, 2)
+
+
 class NewProject(WizardCase):
     ARGS = ('--name', 'My app', '--storage', 'local', '--yes')
 
@@ -468,3 +597,12 @@ class NewProject(WizardCase):
         self.assertEqual(self.project().mode.name, 'my-writing')
         self.assertIn('author: the file author.md is missing', self.text)
         self.assertEqual(self.new('--name', 'Other', *self.ARGS[2:], '--mode', 'broken'), 2)
+
+    def test_a_malformed_name_does_not_stop_the_wizard(self):
+        for folder, name in (('list', []), ('group', {})):
+            shutil.copytree(modes.INCLUDED / 'writing-1.0', self.installation / folder)
+            data = read_json(self.installation / folder / 'mode.json')
+            write_json(self.installation / folder / 'mode.json', {**data, 'name': name})
+        self.assertEqual(self.new(*self.ARGS), 0, self.text)
+        self.assertEqual(self.project().data['mode'], CODING_1_1)
+        self.assertIn('"name" is missing or not valid', self.text)

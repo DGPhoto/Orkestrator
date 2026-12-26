@@ -13,7 +13,9 @@ folder. Another version is used only when a person writes it in project.json or 
 import difflib
 import functools
 import json
+import os
 import re
+import stat
 from pathlib import Path
 
 from ..adapters import ASSISTANTS
@@ -218,12 +220,24 @@ def text_problems(role, name, text):
     return problems
 
 
+def _read_regular(path):
+    """At most MAX_BYTES + 1 bytes of an ordinary file. Pipes and devices are refused before and after opening them:
+    reading one could wait for ever, and every folder is read, also those of modes nobody chose."""
+    kind = os.lstat(path).st_mode
+    if stat.S_ISLNK(kind):
+        raise ModeProblem(f'{path.name} is a link to another place: put the file itself in the folder')
+    if stat.S_ISREG(kind):
+        # O_NONBLOCK: the file may have been replaced by a pipe in the meantime.
+        with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | getattr(os, 'O_NONBLOCK', 0))) as f:
+            if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return f.read(MAX_BYTES + 1)
+    raise ModeProblem(f'{path.name} is not an ordinary file: put a text file with this name in the folder')
+
+
 def _read_text(path):
     """Text of a file of the mode. ModeProblem with the reason if it cannot be used."""
-    if path.is_symlink():
-        raise ModeProblem(f'{path.name} is a link to another place: put the file itself in the folder')
     try:
-        raw = path.read_bytes()
+        raw = _read_regular(path)
     except FileNotFoundError:
         raise ModeProblem(f'the file {path.name} is missing') from None
     except OSError as ex:
@@ -256,8 +270,9 @@ def load(folder):
     except ModeProblem as ex:
         _refuse(folder, [str(ex)])
     problems, texts = description_problems(data), {}
-    if isinstance(data, dict) and data.get('name') in _included_names() and folder.parent != INCLUDED:
-        problems.append(f'the name "{data["name"]}" belongs to a mode of Orkestrator: choose another "name" for your copy')
+    own = data.get('name') if isinstance(data, dict) else None
+    if isinstance(own, str) and own in _included_names() and folder.parent != INCLUDED:
+        problems.append(f'the name "{own}" belongs to a mode of Orkestrator: choose another "name" for your copy')
     roles = data.get('roles') if isinstance(data, dict) else None
     for role in ROLE_NAMES:
         name = (roles.get(role) or {}).get('instructions') if isinstance(roles, dict) \
@@ -280,7 +295,7 @@ def load(folder):
 def _folders(place):
     """Folders of ``place`` that say to be a mode."""
     try:
-        return sorted(p for p in Path(place).iterdir() if (p / FILE).is_file())
+        return sorted(p for p in Path(place).iterdir() if os.path.lexists(p / FILE))
     except OSError:
         return []
 
