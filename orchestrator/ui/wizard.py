@@ -42,6 +42,7 @@ from ..core import modes
 from ..core.config import ConfigError, ProjectConfig
 from ..core.plan import AUTONOMY_LEVELS, DEFAULT_AUTONOMY
 from ..core.procs import cmd_command
+from ..core.roles import canonical_role
 from ..core.storage import ENGINE_IDENTITY, folder_name, scan
 from ..core.util import OrchestratorError
 from . import commands, gitobjects, home, project_files, updates
@@ -97,9 +98,14 @@ SYNTAX_CHECK = ('import ast, pathlib, sys\n'
                 '        bad = 1\n'
                 'sys.exit(bad)\n')
 
-# The instructions written in templates/ are the ones of the mode Coding (V51).
-CODING = modes.coding()[0]
-CODER_TEMPLATE, REVIEWER_TEMPLATE = CODING.texts['author'], CODING.texts['reviewer']
+
+def __getattr__(name):
+    """The instructions written in templates/ are the ones of the mode Coding (V51). They are read only when asked for:
+    every command loads this module, and must work also if a file of a mode is damaged."""
+    role = canonical_role(name.removesuffix('_TEMPLATE').lower())
+    if name.isupper() and name.endswith('_TEMPLATE') and role in TEMPLATES:
+        return modes.coding().texts[role]
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 # --- options (non-interactive mode) ---------------------------------------------------------------
@@ -576,7 +582,7 @@ def build_project(answers):
     if author_id == reviewer_id:
         raise ValueError('author and reviewer must be two different assistants')
     authors = answers['authors']
-    mode = answers.get('mode', CODING)
+    mode = answers.get('mode') or modes.coding()
     templates = mode.name == modes.DEFAULT      # another mode is followed directly (V51)
     data = {
         'schema_version': 1,
@@ -750,12 +756,22 @@ class Wizard:
     def show_mode(self):
         self.say(f"  Kind of work: {self.answers['mode'].shown}")
 
+    @property
+    def coding(self):
+        return self.answers['mode'].name == modes.DEFAULT
+
+    def show_agents(self):
+        author, reviewer = (AGENTS[self.answers[role]]['label'] for role in ('author', 'reviewer'))
+        self.say(f'  Writes the code: {author}   Checks the code: {reviewer}' if self.coding else
+                 f'  Does the work: {author}   Checks the work: {reviewer}')
+
     def choose_mode(self):
         names = {m.name: m for m in self.modes}
         self.answers['mode'] = names[self.choose('What kind of work is this project?',
                                                  [(m.name, f"{m.title}: {m.data['description']}") for m in self.modes],
                                                  self.answers['mode'].name)]
         self.show_mode()
+        self.show_agents()
 
     # 1) name and instance folder
     def step_name(self):
@@ -1222,8 +1238,9 @@ class Wizard:
     # 3) AI assistants
     def step_agents(self, agents):
         found = [cli for cli in AGENT_ORDER if cli in agents]
+        writes, what = ('writes', 'the code') if self.coding else ('does', 'the work')
         if not self.scripted:
-            self.explain(3, 'AI assistants', 'One assistant writes the code (author), another one checks it '
+            self.explain(3, 'AI assistants', f'One assistant {writes} {what} (author), another one checks it '
                                              '(reviewer).')
         for cli in found:
             info = agents[cli]
@@ -1247,9 +1264,9 @@ class Wizard:
         else:
             if len(found) == 1:
                 self.say(f"Only {AGENTS[found[0]]['label']} was found: it works as two separate assistants, one "
-                         'writes the code and the other one checks it.')
-            author = self.choose('Which assistant writes the code?', labels, author_default)
-            reviewer = self.choose('Which assistant checks the code?', labels,
+                         f'{writes} {what} and the other one checks it.')
+            author = self.choose(f'Which assistant {writes} {what}?', labels, author_default)
+            reviewer = self.choose(f'Which assistant checks {what}?', labels,
                                    reviewer_default if author == author_default
                                    else next((c for c in found if c != author), author))
             if author == reviewer and len(found) > 1:
@@ -1399,8 +1416,7 @@ class Wizard:
         else:
             where = 'Google Drive' if ans['storage'] == 'gdrive' else 'this computer'
             self.say(f"  Project folder ({where}): {ans['project_dir']}" + (' (new)' if self.create_dir else ''))
-        self.say(f"  Writes the code: {AGENTS[ans['author']]['label']}   Checks the code: "
-                 f"{AGENTS[ans['reviewer']]['label']}")
+        self.show_agents()
         self.say(f"  Authors at the same time: {ans['authors']}")
         self.say(f"  How much it asks you: {ans['autonomy']}, {AUTONOMY_TEXT[ans['autonomy']]}")
         self.say(f"  Automatic check: {ans['check_text'][:100]}")
@@ -1451,8 +1467,8 @@ class Wizard:
         return self.finished(dest)
 
     def texts(self):
-        coding = self.answers['mode'].name == modes.DEFAULT
-        return {**({TEMPLATES['author']: CODER_TEMPLATE, TEMPLATES['reviewer']: REVIEWER_TEMPLATE} if coding else {}),
+        mode = self.answers['mode']
+        return {**({TEMPLATES[role]: mode.texts[role] for role in TEMPLATES} if mode.name == modes.DEFAULT else {}),
                 'plan.json': json.dumps({'schema_version': 1, 'tasks': []}, indent=2) + '\n',
                 'project.json': json.dumps(build_project(self.answers), indent=2, ensure_ascii=False) + '\n'}
 

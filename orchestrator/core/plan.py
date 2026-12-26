@@ -221,7 +221,7 @@ def validate_plan(plan, config=None, workers=1, previous=None):
         return ['the plan must be a JSON object'], []
     if plan.get('schema_version') != 1:
         errors.append('schema_version must be 1')
-    if plan.get('mode') is not None:    # V51: the mode of the plan goes before the one of project.json
+    if 'mode' in plan:    # V51: the mode of the plan goes before the one of project.json
         try:
             modes.selection(plan['mode']) if config is None else config.mode_for(plan)
         except OrchestratorError as ex:

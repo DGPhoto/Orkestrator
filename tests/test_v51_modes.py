@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import threading
 import tracemalloc
 import unittest
@@ -12,15 +13,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 from helpers import ROOT, Env, read_json, write_json  # noqa: I001  (sets up the test environment first)
+from test_v03_support import FakeProc, V03Case
 from test_v04_menu import Keys
 from test_v06_wizard import WizardCase
+from orchestrator import adapters, ui
 from orchestrator.core import modes
 from orchestrator.core.config import ConfigError, load_config
 from orchestrator.core.eventlog import read_events
 from orchestrator.core.pipeline import DEFAULT_CODER_TEMPLATE, DEFAULT_REVIEWER_TEMPLATE, render
 from orchestrator.core.plan import plan_hash, validate_plan
 from orchestrator.core.service import Job
-from orchestrator.core.state import DONE
+from orchestrator.core.questions import OPEN
+from orchestrator.core.state import BLOCKED_TECHNICAL, DONE
 from orchestrator.ui import commands, wizard
 
 CODING_1_0 = {'name': 'coding', 'version': '1.0'}
@@ -103,8 +107,12 @@ class Coding(ModeEnv):
         for version, expected in RC1.items():
             mode = modes.load(modes.INCLUDED / f'coding-{version}')
             for role, sha in expected.items():
+                self.assertIn(sha, modes.CODING_TEXTS[role])
                 self.assertEqual(digest(mode.texts[role]), sha, (version, role))
                 self.assertEqual(mode.template(role, 'codex'), mode.texts[role], 'nothing is added')
+        for folder in modes.INCLUDED.glob('coding-*'):      # a new version must be added to the list too
+            for role, text in modes.load(folder).texts.items():
+                self.assertTrue(modes.standard(role, text), (folder.name, role))
         self.assertEqual(digest(DEFAULT_CODER_TEMPLATE), RC1['1.0']['author'])
         self.assertEqual(digest(DEFAULT_REVIEWER_TEMPLATE), RC1['1.0']['reviewer'])
         self.assertEqual(digest(wizard.CODER_TEMPLATE), RC1['1.1']['author'])
@@ -363,6 +371,17 @@ class Refused(ModeEnv):
         self.assertEqual(len(errors), 1)
         self.assertIn('reviewer: the file reviewer.md is missing', commands.plan_errors(errors))
 
+    def test_null_is_not_the_default(self):
+        self.use(None, lambda d: d.update(mode=None))
+        with self.assertRaises(ConfigError) as ctx:
+            load_config(self.instance)
+        self.assertIn('must have a name and a version', commands.settings_problem(ctx.exception))
+        self.use(WRITING)
+        for config in (None, load_config(self.instance)):
+            errors, _ = validate_plan({**self.plan(), 'mode': None}, config)
+            self.assertEqual(len(errors), 1)
+            self.assertIn('must have a name and a version', errors[0])
+
     def test_while_the_engine_runs_and_corrected_without_touching_the_settings(self):
         svc = self.service()
         self.use(MINE)
@@ -414,9 +433,48 @@ class Pinned(ModeEnv):
         path = self.instance / 'state' / 'modes' / 'writing-1.0.json'
         saved = read_json(path)
         saved['texts']['author'] = 'changed'
-        for content in (json.dumps(saved), '{', '[]'):
+        for content in (json.dumps(saved), '{', '[]', '[' * 200_000, '{"mode": ' * 100_000):
             path.write_text(content, encoding='utf-8')
             self.assertIn('is damaged', self.problem(WRITING))
+
+    def accepted_copy(self):
+        self.use(WRITING)
+        self.service().release()
+        return self.instance / 'state' / 'modes' / 'writing-1.0.json'
+
+    def test_a_huge_copy_is_not_loaded(self):
+        path = self.accepted_copy()
+        with open(path, 'r+b') as f:
+            f.truncate(80_000_000)
+        tracemalloc.start()
+        try:
+            text = self.problem(WRITING)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertIn('is damaged', text)
+        self.assertLess(peak, 20_000_000)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Windows has no named pipes in a folder')
+    def test_a_pipe_in_place_of_the_copy_does_not_wait(self):
+        path = self.accepted_copy()
+        path.unlink()
+        os.mkfifo(path)
+        out = []
+        reader = threading.Thread(target=lambda: out.append(self.problem(WRITING)), daemon=True)
+        reader.start()
+        reader.join(30)
+        self.assertTrue(out, 'still waiting for the pipe')
+        self.assertIn('is damaged', out[0])
+
+    def test_the_longest_mode_can_be_read_again(self):
+        folder = self.copy_mode()
+        for name in ('author.md', 'reviewer.md'):
+            (folder / name).write_bytes(b'\x01' * modes.MAX_BYTES)       # six characters each in the copy
+        mode = modes.find(MINE, self.instance)
+        modes.accept(self.instance / 'state', mode)
+        shutil.rmtree(folder)
+        self.assertEqual(modes.find(MINE, self.instance).sha, mode.sha)
 
     def test_the_plan_chooses(self):
         self.use(CODING_1_1)
@@ -554,6 +612,304 @@ class BeforeTheChecks(ModeEnv):
         self.state_of_rc1(WRITING, 2)
 
 
+class Crash(BaseException):
+    """The engine dies: nothing is saved after this point."""
+
+
+class InterruptedMerge(ModeEnv):
+    """The engine dies while it merges the approved work; then the mode changes, in the settings or in the plan."""
+
+    def crash(self, after_push):
+        self.set_scenario({'code': [{'write': {'src/a.txt': 'A'}, 'status': 'DONE'}, {'status': 'DONE'}],
+                           'review': [{'verdict': 'APPROVED'}]})
+        self.use(CODING_1_0)
+        svc = self.service()
+        self.run_ticks(svc, 3)
+        svc.reap()
+        self.assertEqual(self.tstate(svc, 'T1')['step'], 'integrate')
+        save = svc.save_task
+
+        def dies(*args):
+            raise Crash
+
+        def dies_with_the_record(t):
+            save(t)
+            if t.get('integration_journal'):
+                raise Crash
+        where = patch.object(svc.store, 'save_integration', dies) if after_push \
+            else patch.object(svc, 'save_task', dies_with_the_record)
+        with where, self.assertRaises(Crash):
+            svc.tick()
+        svc.release()
+        t = self.tstate(svc, 'T1')
+        self.assertIn('integration_journal', t)
+        self.assertEqual(self.remote_sha('dev'), t['candidate'] if after_push else self.base)
+        return t
+
+    def change(self, where):
+        if where == 'settings':
+            self.use(WRITING)
+        svc = self.service(approve=False)
+        if where == 'plan':
+            args = {'plan': {**copy.deepcopy(svc.plan), 'mode': WRITING}, 'reason': 'writing',
+                    'expected_sha': plan_hash(svc.plan)}
+            self.assertTrue(svc.cmd_plan_change('op', 'plan-apply', args)['ok'])
+        return svc
+
+    def end(self, svc, rounds):
+        self.run_ticks(svc, 10)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((t['status'], len(self.prompts('code')), len(self.prompts('review'))), (DONE, rounds, rounds))
+        self.assertNotIn('integration_journal', t)
+        self.assertEqual(self.remote_sha('dev'), t['integrated_sha'])
+        return t
+
+    def before_the_merge(self, where):
+        self.crash(after_push=False)
+        svc = self.change(where)
+        svc.tick()
+        svc.reap()
+        self.assertEqual(self.tstate(svc, 'T1')['step'], 'develop')
+        self.assertEqual(self.remote_sha('dev'), self.base, 'the approval of the earlier mode is not enough')
+        t = self.end(svc, 2)
+        self.assertEqual(t['gate_mandate'], svc.pipeline.mandate(svc.task('T1'), t))
+        self.assertIn('You are the copy editor', self.prompts('review')[1])
+
+    def after_the_push(self, where):
+        before = self.crash(after_push=True)
+        self.assertEqual(self.end(self.change(where), 1)['integrated_sha'], before['candidate'])
+
+    def test_before_the_merge_changed_in_the_settings(self):
+        self.before_the_merge('settings')
+
+    def test_before_the_merge_changed_in_the_plan(self):
+        self.before_the_merge('plan')
+
+    def test_after_the_push_changed_in_the_settings(self):
+        self.after_the_push('settings')
+
+    def test_after_the_push_changed_in_the_plan(self):
+        self.after_the_push('plan')
+
+    def test_before_the_merge_with_the_same_mode(self):
+        before = self.crash(after_push=False)
+        self.assertEqual(self.end(self.change(None), 1)['integrated_sha'], before['candidate'])
+
+
+class UnclearReply(ModeEnv):
+    """A reply must be asked again, and the mode changes while Orkestrator is stopped."""
+
+    def stopped(self, role, limit=5):
+        good = {'write': {'src/a.txt': 'A'}, 'status': 'DONE'}
+        self.set_scenario({'code': [{**good, 'status': None, 'text': 'nothing clear'}, {'status': 'DONE'}]
+                           if role == 'code' else [good, {'status': 'DONE'}],
+                           'review': [{'raw': 'nothing clear'}, {'verdict': 'APPROVED'}]
+                           if role == 'review' else [{'verdict': 'APPROVED'}],
+                           'recover_code': [{'status': 'DONE', 'text': 'nothing clear'}]})
+        self.use(CODING_1_0, lambda d: d.update(develop={'protocol_error_limit': limit}))
+        svc = self.service()
+        self.run_ticks(svc, 1 if role == 'code' else 3)
+        svc.reap()
+        t = self.tstate(svc, 'T1')
+        self.assertEqual(t['protocol_recovery']['mode'], role)
+        self.work = svc.pipeline.repo_dir('T1') / 'src' / 'a.txt'
+        svc.shutdown()
+        return t
+
+    def writing(self, limit=5):
+        self.use(WRITING, lambda d: d.update(develop={'protocol_error_limit': limit}))
+        return self.service(approve=False)
+
+    def test_both_roles(self):
+        for role in ('code', 'review'):
+            with self.subTest(role):
+                before = self.stopped(role)
+                svc = self.writing()
+                self.assertNotIn('protocol_recovery', self.tstate(svc, 'T1'))
+                self.assertEqual(self.work.read_text(encoding='utf-8'), 'A')
+                self.assertTrue(Path(before['protocol_recovery']['source']).is_file(), 'the evidence is kept')
+                self.run_ticks(svc, 12)
+                self.assertEqual(self.tstate(svc, 'T1')['status'], DONE)
+                self.assertEqual(svc.questions.items(OPEN), [], 'nobody is asked to help')
+                self.assertEqual(self.prompts('recover_' + role), [])
+                self.assertIn('You are the writer', self.prompts('code')[-1])
+                svc.shutdown()
+                self.doCleanups()
+                self.setUp()
+
+    def test_same_mode(self):
+        before = self.stopped('code')
+        self.assertEqual(self.tstate(self.service(approve=False), 'T1')['protocol_recovery'], before['protocol_recovery'])
+
+    def test_same_mode_for_the_reviewer(self):
+        before = self.stopped('review')
+        self.assertEqual(self.tstate(self.service(approve=False), 'T1')['protocol_recovery'], before['protocol_recovery'])
+
+    def test_a_blocked_task_stays_blocked(self):
+        self.assertEqual(self.stopped('code', limit=1)['status'], BLOCKED_TECHNICAL)
+        svc = self.writing(limit=1)
+        self.run_ticks(svc, 3)
+        self.assertEqual(self.tstate(svc, 'T1')['status'], BLOCKED_TECHNICAL)
+        self.assertEqual(len(svc.questions.items(OPEN)), 1)
+        self.assertEqual(len(self.prompts('code')), 1)
+
+
+class SwappedRoles(ModeEnv):
+    """As in V12, the author now in charge reviews the work of the present reviewer: with its own skills."""
+
+    def setUp(self):
+        super().setUp()
+        for registry, values in ((adapters.REGISTRY, dict.fromkeys(('kind-a', 'kind-b'), adapters.Adapter)),
+                                 (adapters.ASSISTANTS, {'kind-a': 'claude', 'kind-b': 'codex'})):
+            patcher = patch.dict(registry, values)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        folder = self.copy_mode()
+        data = read_json(folder / 'mode.json')
+        data['roles']['reviewer']['skills'] = {'claude': {'skills': ['only-claude']}, 'codex': {'skills': ['only-codex']}}
+        write_json(folder / 'mode.json', data)
+
+    def settings(self, swapped=False):
+        def change(data):
+            data['agents']['alpha']['adapter'], data['agents']['beta']['adapter'] = 'kind-a', 'kind-b'
+            if swapped:
+                data['roles'] = {'coder': 'beta', 'reviewer': 'alpha'}
+        self.use(MINE, change)
+
+    def test_the_skills_are_the_ones_of_who_reviews(self):
+        self.set_scenario({'code': [{'write': {'src/a.txt': 'A'}, 'status': 'DONE'},
+                                    {'write': {'src/a.txt': 'B'}, 'status': 'DONE'}],
+                           'review': [{'verdict': 'CHANGES_REQUIRED'}, {'verdict': 'APPROVED'}]})
+        self.settings()
+        svc = self.service()
+        svc.tick()      # alpha writes
+        self.settings(swapped=True)
+        self.run_ticks(svc, 8)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual(t['status'], DONE)
+        self.assertEqual([e['agent'] for e in self.events('review_start')], ['beta', 'alpha'])
+        first, second = self.prompts('review')
+        for prompt, own, other in ((first, 'only-codex', 'only-claude'), (second, 'only-claude', 'only-codex')):
+            self.assertIn('You are the copy editor', prompt)
+            self.assertIn(own, prompt)
+            self.assertNotIn(other, prompt)
+        self.assertEqual(t['gate_mandate'], svc.pipeline.mandate(svc.task('T1'), t))
+
+    def test_checks_stay_valid_when_the_same_assistant_reviews(self):
+        self.settings()
+        svc = self.service()
+        self.run_ticks(svc, 2)      # written by alpha and checked; beta is about to review
+        svc.reap()
+        before = self.tstate(svc, 'T1')
+        self.assertEqual(before['step'], 'review')
+        self.settings(swapped=True)     # beta still reviews, now because alpha wrote it
+        self.run_ticks(svc, 4)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((t['status'], len(self.prompts('code')), len(self.events('validation_start'))), (DONE, 1, 1))
+        self.assertEqual(t['gate_mandate'], before['validation_mandate'])
+        self.assertIn('only-codex', self.prompts('review')[0])
+
+
+class StartCommand(V03Case):
+    """``ork start`` says what to correct in the mode of the plan."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(modes, 'INSTALLATION', self.root / 'installation' / 'modes')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_plan(self, mode):
+        write_json(self.instance / 'plan.json', {'schema_version': 1, 'mode': mode, 'tasks': [{'id': 'T1'}]})
+
+    def broken(self):
+        folder = self.instance / 'modes' / 'mine'
+        shutil.copytree(modes.INCLUDED / 'writing-1.0', folder)
+        write_json(folder / 'mode.json', {**read_json(folder / 'mode.json'), 'name': 'my-writing'})
+        (folder / 'reviewer.md').unlink()
+
+    def refused(self, *texts):
+        self.assertEqual(self.ork('start', '--no-log-window'), 1)
+        self.assertEqual(self.popen_calls, [], 'nothing is started')
+        for text in texts:
+            self.assertIn(text, self.text)
+
+    def test_mode_of_the_plan(self):
+        self.broken()
+        self.write_plan(MINE)
+        self.refused('plan.json', 'reviewer: the file reviewer.md is missing')
+        self.write_plan(None)
+        self.refused('plan.json', 'must have a name and a version')
+        self.write_plan(WRITING)
+        self.ork('start', '--no-log-window')
+        self.assertEqual(len(self.popen_calls), 1)
+
+    def test_broken_while_it_starts(self):
+        self.write_plan(WRITING)
+        self.proc = FakeProc(code=1)
+
+        def popen(argv, **kw):
+            self.broken()
+            self.write_plan(MINE)
+            return self.proc
+        self.assertEqual(self.ork('start', '--no-log-window', popen=popen), 1)
+        self.assertIn('could not start', self.text)
+        self.assertIn('reviewer: the file reviewer.md is missing', self.text)
+
+    def test_damaged_copy_of_the_installed_plan(self):
+        self.write_state('service.json', {'plan': {'rev': 1, 'sha': 'x'}})
+        self.write_state('plan/current.json', {'schema_version': 1, 'mode': WRITING, 'tasks': [{'id': 'T1'}]})
+        self.write_state('modes/writing-1.0.json', {})
+        self.refused('is damaged or cannot be read', 'writing-1.0.json')
+
+
+class DamagedInstallation(WizardCase):
+    """A file of an included mode is missing: only what needs it stops."""
+
+    def setUp(self):
+        super().setUp()
+        self.included = self.root / 'included'
+        shutil.copytree(modes.INCLUDED, self.included)
+        for name, value in (('INCLUDED', self.included), ('INSTALLATION', self.root / 'installation')):
+            patcher = patch.object(modes, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # The next command loads the wizard again, as a new process does: nothing read earlier may hide the damage.
+        getattr(modes.coding, 'cache_clear', lambda: None)()
+        loaded = sys.modules.pop('orchestrator.ui.wizard')
+
+        def restore():
+            sys.modules['orchestrator.ui.wizard'] = ui.wizard = loaded
+        self.addCleanup(restore)
+
+    def test_the_commands_work(self):
+        for version in ('1.1', '1.0'):
+            (self.included / f'coding-{version}' / 'author.md').unlink()
+            data = read_json(self.instance / 'project.json')
+            write_json(self.instance / 'project.json', {**data, 'mode': WRITING})
+            for command in ('status', 'stop', 'questions', 'version', 'help'):
+                with self.subTest(command=command, version=version):
+                    sys.modules.pop('orchestrator.ui.wizard', None)
+                    self.assertEqual(self.ork(command), 0, self.text)
+
+    def test_texts_of_coding_are_still_known(self):
+        text = (self.included / 'coding-1.1' / 'author.md').read_text(encoding='utf-8')
+        (self.included / 'coding-1.1' / 'author.md').unlink()
+        self.assertTrue(modes.standard('author', text), 'the mode chosen is still followed')
+        self.assertFalse(modes.standard('author', text + 'x'))
+
+    def test_new_project(self):
+        (self.included / 'coding-1.1' / 'author.md').unlink()
+        self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--yes'), 0, self.text)
+        self.assertIn('the file author.md is missing', self.text)
+        self.assertEqual(self.project().data['mode'], CODING_1_0)
+        self.assertEqual((self.engine_instances / 'my-app' / 'templates' / 'author.md').read_text(encoding='utf-8'),
+                         DEFAULT_CODER_TEMPLATE)
+        (self.included / 'coding-1.0' / 'author.md').unlink()
+        self.assertEqual(self.new('--name', 'Other', '--storage', 'local', '--yes'), 2)
+        self.assertIn('There is no mode "coding" that can be used. Choose one of: writing', self.text)
+
+
 class NewProject(WizardCase):
     ARGS = ('--name', 'My app', '--storage', 'local', '--yes')
 
@@ -574,6 +930,12 @@ class NewProject(WizardCase):
         self.assertEqual(self.new(*self.ARGS, '--mode', 'writing'), 0, self.text)
         cfg = self.project()
         self.assertEqual(cfg.mode.label, 'Writing 1.0')
+        self.assertIn('Does the work: ', self.text)
+        self.assertNotIn('the code', self.text)
+        self.assertEqual(self.orch_default('menu', stdin=Keys('7', '', '0')), 0)
+        self.assertIn('Kind of work: Writing 1.0', self.text)
+        self.assertIn('AI assistant that does the work: ', self.text)
+        self.assertNotIn('the code', self.text)
         self.assertFalse((self.engine_instances / 'my-app' / 'templates').exists())
         self.assertEqual([a['instructions'] for a in cfg.agents.values()], [{}, {}])
         self.assertEqual(self.new('--name', 'Other', *self.ARGS[2:], '--mode', 'poems'), 2)
@@ -585,6 +947,7 @@ class NewProject(WizardCase):
         self.assertEqual(self.orch_default('new-project', stdin=keys), 0, self.text)
         self.assertEqual(self.project().data['mode'], WRITING)
         self.assertIn('type mode at the next question', self.text)
+        self.assertIn('Checks the work: ', self.text.partition('Kind of work: Writing')[2])
         self.assertIn('Kind of work: Writing 1.0 (author: writer, reviewer: copy editor)', self.text)
 
     def test_modes_of_the_installation(self):

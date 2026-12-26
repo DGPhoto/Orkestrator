@@ -653,6 +653,9 @@ class Service:
                 for sid, agent in self.config.agents.items()
             })
             self.release_agents()
+            for t in self.store.tasks().values():
+                if self._drop_outdated_reply(t):  # V51: the instructions changed while Orkestrator was stopped
+                    self.store.save_task(t)
             if managed_token:
                 from .managed import probation
                 if not probation(self, managed_token):
@@ -858,17 +861,23 @@ class Service:
                 t.pop('development_wait', None)
             if agents_changed:
                 t['counters'].update(agent_errors=0, protocol_errors=0)  # they were about the agents before
-            pending, task = t.get('protocol_recovery'), self.task(t['id'])
-            if pending and task:
-                try:
-                    same = pending.get('mandate') == self.pipeline.mandate(task)
-                except TaskBlocked:
-                    same = True  # instructions already missing before this edit: the step itself reports it
-                if not same:
-                    # A reply given for other instructions is not repaired: the step is done again on the same work.
-                    self.pipeline.clear_protocol(t)
+            self._drop_outdated_reply(t)
             if t != before:
                 self.store.save_task(t)
+
+    def _drop_outdated_reply(self, t):
+        """A reply given for other instructions is not repaired: the step is done again on the same work. Files, open
+        questions and blocks of the task stay as they are. True if there was one."""
+        pending, task = t.get('protocol_recovery'), self.task(t['id'])
+        if not pending or not task or t.get('status') == DONE:
+            return False
+        try:
+            if pending.get('mandate') == self.pipeline.mandate(task, t):
+                return False
+        except TaskBlocked:
+            return False  # instructions already missing before this edit: the step itself reports it
+        self.pipeline.clear_protocol(t)
+        return True
 
     def _reroute_questions(self):
         """An open question for a role that nobody has any more goes to the role now in charge of its category."""

@@ -420,13 +420,16 @@ class Menu:
         project = cfg.data.get('project') or {}
         self.say(f"Name: {project.get('name') or project.get('id') or instance.name}")
         words = commands.mode_words(instance)
+        if not words.get('shown') and cfg.mode:     # never started: the engine has not saved them yet
+            words = cfg.mode.words()
+        coding = words.get('name', 'coding') == 'coding'
         if words.get('shown'):      # V51
             self.say(f"Kind of work: {words['shown']}")
         roles = cfg.data.get('roles') or {}
         if roles.get('author'):
-            self.say(f"AI assistant that writes the code: {assistant_name(cfg, roles['author'])}")
+            self.say(f"AI assistant that {'writes the code' if coding else 'does the work'}: {assistant_name(cfg, roles['author'])}")
         if roles.get('reviewer'):
-            self.say(f"AI assistant that checks the code: {assistant_name(cfg, roles['reviewer'])}")
+            self.say(f"AI assistant that checks the {'code' if coding else 'work'}: {assistant_name(cfg, roles['reviewer'])}")
         steps = [check_text(s) for s in cfg.data['validation']['steps'] if isinstance(s, dict)]
         self.say('Automatic checks: ' + ('; '.join(steps) or 'none'))
         storage = cfg.data.get('storage') or {}
@@ -434,7 +437,7 @@ class Menu:
         self.say(f'Where the project is kept: {KEPT.get(mode, mode)}')
         if storage.get('project_dir'):
             self.say(f"Project folder (your program): {storage['project_dir']}")
-        self.say(f"AI assistants writing code at the same time: {cfg.data['workers']['development']}")
+        self.say(f"AI assistants {'writing code' if coding else 'doing the work'} at the same time: {cfg.data['workers']['development']}")
         level = cfg.data.get('autonomy')
         self.say('How much Orkestrator asks you: '
                  + (f'{level}. {AUTONOMY_TEXT[level]}' if level in AUTONOMY_TEXT

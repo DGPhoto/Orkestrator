@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 from .. import __version__
+from ..core import modes
 from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, STRUCTURE_ERRORS, ConfigError, IdentityError,
                            ModeNotUsable, load_config)
 from ..core.diskspace import WHAT_TO_DO, free_bytes, low_text, min_free
@@ -550,7 +551,23 @@ def plan_problem(instance):
         return unreadable(f'{PLAN_FILE} is not a valid plan', ex)
     if not isinstance(data, dict) or not isinstance(data.get('tasks'), list):
         return f'{PLAN_FILE} must contain a group of settings between {{ and }} with a list of "tasks".'
+    return plan_mode_problem(instance, data)
+
+
+def plan_mode_problem(instance, plan):
+    """What to correct in the mode chosen by ``plan``, or None (V51). The text of the check is for the person."""
+    if not isinstance(plan, dict) or 'mode' not in plan:
+        return None
+    try:
+        modes.find(plan['mode'], instance)
+    except modes.ModeProblem as ex:
+        return f'{PLAN_FILE} has problems. {ex}'
     return None
+
+
+def installed_mode_problem(instance):
+    """The same for the plan already installed, which the engine reads at every start."""
+    return plan_mode_problem(instance, _read(instance / 'state' / 'plan' / 'current.json', {}))
 
 
 def tasks_to_approve(instance):
@@ -637,7 +654,8 @@ def start_problem(instance, approve, console):
         load_config(instance)
     except (ConfigError, OSError, UnicodeError, *STRUCTURE_ERRORS) as ex:
         return settings_problem(ex)
-    problem = state_problem(instance) or (plan_problem(instance) if approve else None)
+    problem = (state_problem(instance) or installed_mode_problem(instance)
+               or (plan_problem(instance) if approve else None))
     problem = problem or start_refusal(_tail(console, 20))
     if not problem and approve and not (instance / 'plan.json').exists():
         return f'{PLAN_FILE} is missing. {ADD_TASK}'
@@ -695,7 +713,7 @@ def _start(a, ctx, launched):
             ctx.write(f'{NO_TASKS} {ADD_TASK}', 'WARN')
             return 0
         identity(instance, 'plan_approvers' if approve else 'operator_roles', ctx=ctx)
-        problem = plan_problem(instance) if approve else None
+        problem = installed_mode_problem(instance) or (plan_problem(instance) if approve else None)
         if problem:
             # The engine would only fail and retry: say why now, in plain English (V26, V4RC11-X05).
             raise Stop(f'Orkestrator was not started. {problem}', 1)

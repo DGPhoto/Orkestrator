@@ -767,7 +767,7 @@ class Pipeline:
                               'session_id': res.session_id, 'log': res.log_path, 'stderr': res.stderr_path})
         pending = t.get('protocol_recovery')
         if pending is None:
-            pending = {'mode': mode, 'head': t['expected_head'], 'mandate': self.mandate(task),
+            pending = {'mode': mode, 'head': t['expected_head'], 'mandate': self.mandate(task, t),
                        'files': fingerprint(repo, paths), 'source': str(evidence),
                        'source_sha': sha256_file(evidence)}
             t['protocol_recovery'] = pending
@@ -789,7 +789,7 @@ class Pipeline:
         tid = task['id']
         pending = t['protocol_recovery']
         if (pending['mode'] != mode or pending['head'] != t['expected_head']
-                or pending['mandate'] != self.mandate(task)
+                or pending['mandate'] != self.mandate(task, t)
                 or pending['files'] != fingerprint(repo, paths)):
             raise TaskBlocked('technical', 'The work or the task changed after the unclear reply; asking for it again is not safe',
                               {'kind': 'protocol_integrity', 'context': pending.get('source', '')})
@@ -894,9 +894,10 @@ class Pipeline:
                 out.append(f"Complete output: {result['log']}")
         return '\n'.join(out)
 
-    def template(self, agent_cfg, mode, default, without_mode=False):
+    def template(self, agent_cfg, mode, default, without_mode=False, adapter=None):
         """Instructions of the project, else of the mode chosen (V51), else ``default``. A file that still has the
-        text of Coding, as the project wizard writes it, is not a choice of the person: the mode comes first."""
+        text of Coding, as the project wizard writes it, is not a choice of the person: the mode comes first.
+        The skills are the ones for ``adapter``, if another agent does the step."""
         chosen, role = None if without_mode else self.ctx.mode, 'author' if mode == 'code' else 'reviewer'
         rel = (agent_cfg.get('instructions') or {}).get(mode) or self.cfg.data.get('instructions', {}).get(mode)
         if rel:
@@ -907,7 +908,7 @@ class Pipeline:
                 raise TaskBlocked('technical', f'Instructions file missing: {p}', topic='instructions_missing', path=p)
             if chosen is None or not modes.standard(role, text):
                 return text
-        return default if chosen is None else chosen.template(role, agent_cfg.get('adapter'))
+        return default if chosen is None else chosen.template(role, adapter or agent_cfg.get('adapter'))
 
     def values(self, task, t, extra=None):
         v = {'project': self.cfg.project_name, 'task_id': task['id'], 'title': task['title'],
@@ -980,7 +981,7 @@ class Pipeline:
             prompt = render(self.template(agent_cfg, 'code', DEFAULT_CODER_TEMPLATE),
                             self.values(task, t, {'notices': '\n'.join(notices)}))
             progress = t.get('validation_progress') or {}
-            if progress.get('diagnosis') and progress['context'] == [self.mandate(task), t.get('base')]:
+            if progress.get('diagnosis') and progress['context'] == [self.mandate(task, t), t.get('base')]:
                 prompt += '\nDIAGNOSI DEL REVIEWER:\n' + progress['diagnosis']
             if t.get('previous_work'):
                 old = t['previous_work']
@@ -1048,7 +1049,7 @@ class Pipeline:
                 t.update(step=STEP_PUBLISH, regate=True, mandate_changed=False)
                 return
             if t.get('last_review') == head and t.get('candidate') == head and t.get('verdict') in ('APPROVED', 'VERIFICATION_PENDING'):
-                if self.reuse_gate(t, head, self.mandate(task)):
+                if self.reuse_gate(t, head, self.mandate(task, t)):
                     return
                 if t.get('regate_sha') != head:
                     t['regate_sha'] = head
@@ -1081,13 +1082,21 @@ class Pipeline:
         self.ctx.log.warn('TASK', f"{t['id']}: {reason}; new round with a notice to the agent", task=t['id'], event='no_change')
 
     # --- validazione e pubblicazione
-    def mandate(self, task):
+    def reviewer_template(self, t, agent_cfg=None):
+        """Instructions of the reviewer role, with the skills of the agent that really reviews this task: after the
+        roles were swapped it can be the present author (``agent_for``)."""
+        return self.template(agent_cfg or self.cfg.agents[self.cfg.role_agent('reviewer')], 'review',
+                             DEFAULT_REVIEWER_TEMPLATE,
+                             adapter=self.cfg.agents[self.agent_for(STEP_REVIEW, t)].get('adapter'))
+
+    def mandate(self, task, t=None):
+        """Fingerprint of what is asked for the task. ``t``, its state, says who reviews it."""
         from .plan import plan_hash, same_role_names
         # The key 'coder' is part of the fingerprint of the work already checked: never rename it (V50).
         return plan_hash({'task': {k: v for k, v in same_role_names(task).items() if k not in ('priority', 'status', 'stream')},
                           'description': self.task_description(task), 'validation': self.cfg.data['validation'],
                           'coder': self.template(self.cfg.agents[self.cfg.role_agent('author')], 'code', DEFAULT_CODER_TEMPLATE),
-                          'reviewer': self.template(self.cfg.agents[self.cfg.role_agent('reviewer')], 'review', DEFAULT_REVIEWER_TEMPLATE)})
+                          'reviewer': self.reviewer_template(t)})
 
     def author_mandate(self, task, without_mode=False):
         """Fingerprint of what the author is asked to do: the task and the instructions of the author (V51)."""
@@ -1148,7 +1157,7 @@ class Pipeline:
         paths, bad = g.changed(repo, perim, prune=True)
         if bad:
             t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
-        mandate = self.mandate(task)
+        mandate = self.mandate(task, t)
         # Un riavvio può riprendere un regate già accodato da rc8.5.
         if (not paths and t.get('regate') and t.get('regate_sha') == head
                 and self.reuse_gate(t, head, mandate)):
@@ -1216,7 +1225,7 @@ class Pipeline:
             raise TaskBlocked('technical', 'The checks changed the files they had to check: look at the working copy', topic='checks_changed_files')
         self.ctx.log.info('VALIDATOR', f'{tid}: checks passed ({len(results)} steps)', task=tid, event='validation_ok')
         self.promotion_guard(cancel)
-        if self.mandate(task) != mandate:
+        if self.mandate(task, t) != mandate:
             raise TaskBlocked('technical', 'The task changed during the checks', topic='mandate_changed')
         if paths:
             t['publish_journal'] = {'prev': t['expected_head'], 'paths': sorted(paths)}
@@ -1257,7 +1266,7 @@ class Pipeline:
     # --- review
     def review_prompt(self, task, t, agent_cfg):
         # Il template originale partecipa al mandato. Estenderlo solo al rendering.
-        template = self.template(agent_cfg, 'review', DEFAULT_REVIEWER_TEMPLATE)
+        template = self.reviewer_template(t, agent_cfg)
         if not any(name in template for name in ('{{author_report}}', '{{coder_report}}')):  # V50: two names
             template += '\n\n{{author_report}}'
         report = t.get('coder_report') or {}
@@ -1306,7 +1315,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
     def diagnose(self, task, t, repo, g, cancel):
         tid = task['id']
         progress = t['validation_progress']
-        if progress['context'] != [self.mandate(task), t['base']]:
+        if progress['context'] != [self.mandate(task, t), t['base']]:
             self.clear_protocol(t)
             clear_progress(t)
             t['step'] = STEP_DEVELOP
@@ -1357,7 +1366,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if (t.get('validation_progress') or {}).get('diagnosis_pending'):
             return self.diagnose(task, t, repo, g, cancel)
         candidate = t['candidate']
-        mandate = self.mandate(task)
+        mandate = self.mandate(task, t)
         if t.get('validation_mandate') != mandate:
             if t.get('protocol_recovery'):
                 raise TaskBlocked('technical', 'The task changed while the reply of the reviewer was being asked again', topic='protocol_integrity')
@@ -1423,7 +1432,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         gate_path = gate_dir / f'{candidate[:12]}-{stamp(self.ctx.clock.now())}.md'
         write_text_atomic(gate_path, report)
         self.promotion_guard(cancel)
-        if self.mandate(task) != mandate:
+        if self.mandate(task, t) != mandate:
             raise TaskBlocked('technical', 'The task changed during the review', topic='mandate_changed')
         t.update(report=report, verdict=verdict, last_review=candidate, gate_file=str(gate_path), gate_mandate=mandate)
         self.ctx.save_task(t)
@@ -1512,14 +1521,23 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
                               topic='out_of_scope' if paths else 'no_result')
         return repo, g, br
 
+    def gate_outdated(self, task, t):
+        mandate = self.mandate(task, t)
+        return t.get('gate_mandate') != mandate or t.get('validation_mandate') != mandate
+
+    @staticmethod
+    def mandate_outdated(t):
+        t.update(step=STEP_DEVELOP, mandate_changed=True, verdict=None, last_review=None, validation_ok=False,
+                 agent_status=None)
+
     def integrate(self, task, t, cancel):
         tid = task['id']
         rid, ib = task['repository'], task['integration_branch']
         rc = self.repo_cfg(task)
         journal = t.get('integration_journal')
         self.promotion_guard(cancel)
-        if not journal and (t.get('gate_mandate') != self.mandate(task) or t.get('validation_mandate') != self.mandate(task)):
-            t.update(step=STEP_DEVELOP, mandate_changed=True, verdict=None, last_review=None, validation_ok=False, agent_status=None)
+        if not journal and self.gate_outdated(task, t):
+            self.mandate_outdated(t)
             return
         if t.get('verdict') != 'APPROVED' or t.get('last_review') != t.get('candidate') or t.get('agent_status') != 'DONE' or not t.get('validation_ok'):
             raise TaskBlocked('technical', 'The review of the task is not valid for the merge', topic='gate_invalid')
@@ -1558,6 +1576,15 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             if (t.get('redevelop_pending') and current == rec['head'] == base
                     and (not rc.get('push', True) or remote == base)):
                 t.pop('integration_journal')
+                return
+            if (current == rec['head'] == base and (not rc.get('push', True) or remote == base)
+                    and self.gate_outdated(task, t)):
+                # Interrupted before the merge began: the approval was given for other instructions (V51).
+                t.pop('integration_journal')
+                self.mandate_outdated(t)
+                self.ctx.log.info('TASK', f'{tid}: the instructions changed before the interrupted merge began; the '
+                                  'author looks at the work again, nothing is lost', task=tid,
+                                  event='author_mandate_changed')
                 return
         elif current != rec['head'] or (remote is not None and remote != current):
             raise BranchQuarantine(rid, ib, f'{ib} changed from outside')

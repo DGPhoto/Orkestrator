@@ -11,7 +11,6 @@ project starts to use a version: from then on that version never changes for the
 folder. Another version is used only when a person writes it in project.json or in the plan.
 """
 import difflib
-import functools
 import json
 import os
 import re
@@ -30,6 +29,16 @@ FILE = 'mode.json'
 FORMAT = 1
 DEFAULT = 'coding'
 MAX_BYTES = 200_000
+# The accepted copy holds the three files in one JSON, where a character can take six times its space.
+MAX_COPY_BYTES = 3 * 6 * MAX_BYTES + 10_000
+# SHA-256 of the texts of every version of Coding, written in templates/ by the project wizard. They are here, and not
+# read from the files, so that a damaged file of Orkestrator never makes them look like a choice of the person.
+CODING_TEXTS = {
+    AUTHOR: {'0fac22c4f833d5265a76fc2858e2824277e4ef9abf8510b2eef795ef90928805',        # 1.0
+             '76a10e05d9f137529cd1befcfe7c43a5c1a3d9c33a4b12af66da3231decaf4a4'},       # 1.1
+    REVIEWER: {'4d1a9559f26ea2c73134d166f7d9d53a8cb0306bbe89d72b452bb334a98e92aa',      # 1.0
+               '4c857c777674408a3b2be75df5705ccb47124704b5b2923b4ed0e7e3b3bedd5c'},     # 1.1
+}
 
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
 VERSION = re.compile(r'\d{1,6}(\.\d{1,6}){0,2}')
@@ -220,8 +229,8 @@ def text_problems(role, name, text):
     return problems
 
 
-def _read_regular(path):
-    """At most MAX_BYTES + 1 bytes of an ordinary file. Pipes and devices are refused before and after opening them:
+def _read_regular(path, limit=MAX_BYTES):
+    """At most ``limit`` + 1 bytes of an ordinary file. Pipes and devices are refused before and after opening them:
     reading one could wait for ever, and every folder is read, also those of modes nobody chose."""
     kind = os.lstat(path).st_mode
     if stat.S_ISLNK(kind):
@@ -230,7 +239,7 @@ def _read_regular(path):
         # O_NONBLOCK: the file may have been replaced by a pipe in the meantime.
         with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | getattr(os, 'O_NONBLOCK', 0))) as f:
             if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                return f.read(MAX_BYTES + 1)
+                return f.read(limit + 1)
     raise ModeProblem(f'{path.name} is not an ordinary file: put a text file with this name in the folder')
 
 
@@ -329,13 +338,16 @@ def accepted(state_dir, name, version):
     """The copy saved when the project started to use this version, or None."""
     path = _accepted_path(state_dir, name, version)
     try:
-        saved = json.loads(path.read_text(encoding='utf-8'))
+        raw = _read_regular(path, MAX_COPY_BYTES)
+        if len(raw) > MAX_COPY_BYTES:
+            raise ModeProblem(_damaged(path))
+        saved = json.loads(raw.decode('utf-8'))
         mode = Mode(saved['mode'], saved['texts'], path)
         whole = (mode.sha == saved['sha'] and (mode.name, mode.version) == (name, version)
                  and set(mode.texts) == set(ROLE_NAMES))
     except FileNotFoundError:
         return None
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+    except (ModeProblem, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as ex:
         raise ModeProblem(_damaged(path)) from ex
     if not whole:
         raise ModeProblem(_damaged(path))
@@ -404,16 +416,17 @@ def available(root=None):
     return sorted(newest.values(), key=lambda m: (m.name != DEFAULT, m.title.casefold())), problems
 
 
-@functools.lru_cache(maxsize=None)
 def coding():
-    """The versions of Coding included in Orkestrator, the newest first."""
-    found = [load(p) for p in _folders(INCLUDED) if p.name.rpartition('-')[0] == DEFAULT]
-    return sorted(found, key=lambda m: version_key(m.version), reverse=True)
+    """The newest version of Coding that can be used. A damaged one is skipped."""
+    for mode in available()[0]:
+        if mode.name == DEFAULT:
+            return mode
+    raise ModeProblem('The mode Coding of Orkestrator is missing or damaged: install Orkestrator again.')
 
 
 def standard(role, text):
     """``text`` is the one that Coding gives to ``role``: a file nobody changed, written by the project wizard."""
-    return any(mode.texts[role] == text for mode in coding())
+    return sha256_bytes(text.encode('utf-8')) in CODING_TEXTS[role]
 
 
 def notes(mode, root):
