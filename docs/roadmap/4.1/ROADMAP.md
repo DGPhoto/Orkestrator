@@ -90,6 +90,15 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   inondare la casella, nessun contenuto sensibile (codice, segreti, log grezzi) nel testo, solo riassunto e comando da
   eseguire; un errore di invio non ferma mai il lavoro.
 
+- **D21.** Comando per **interrompere subito un task** e, se si vuole, **farlo ripartire all'istante**, anche con un
+  altro agente (`ork task kill T` / `ork task restart T [--agent X]`). Note di Claude: si ferma tutto il gruppo di
+  processi dell'agente (come per STOP) e si aspetta la conferma che sia terminato; se l'agente non si ferma entro un
+  limite, il suo lavoro viene **invalidato** (il clone viene messo da parte, nessun suo risultato può più essere
+  pubblicato, validato o integrato, anche se arrivasse dopo) e il task riparte da un clone nuovo sulla base attuale;
+  il lavoro parziale si può conservare a richiesta solo se il processo è davvero terminato. Il cambio di agente
+  rispetta le regole di sempre (niente auto-approvazione, capacità richieste, quota). Tutto resta nel log
+  dell'attività e nella cronologia. Oggi in rc1 esiste solo `task redevelop`, che aspetta la fine del passo in corso.
+
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
 - **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
