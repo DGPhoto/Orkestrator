@@ -208,7 +208,8 @@ def cited_files(text, known, patterns=()):
         if not name or '..' in name.split('/') or name.startswith('/') or name.endswith('/'):
             return
         folder, slash, rest = name.partition('/')
-        extension = name.rsplit('/', 1)[-1].rpartition('.')[2].lower()
+        base = name.rsplit('/', 1)[-1]
+        extension = base.rpartition('.')[2].lower() if '.' in base else ''
         path = slash and (explicit or '/' in rest or folder in folders or folder.lower() in _FOLDERS)
         if name in known or path or extension in _EXTENSIONS:
             names.add(name)

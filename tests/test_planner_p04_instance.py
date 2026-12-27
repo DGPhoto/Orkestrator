@@ -133,6 +133,25 @@ class InstanceAnalysis(unittest.TestCase):
         self.assertEqual(row['cited_count'], 10)
         self.assertFalse(any('Large task' in w for w in row['warnings']))
 
+    def test_extension_words_are_not_file_names_without_a_dot(self):
+        prose = 'Add the feature: read the config as JSON, keep the lock, then go on. Check `env` and C.'
+        files = ['config.json', 'main.go', 'plan.lock']
+        self.tasks[2].update(description=prose + ' Edit config.json, main.go and plan.lock.',
+                             allowed_paths=files)
+        self.tasks[3]['description'] = prose
+        save(self.current, {'schema_version': 1, 'tasks': self.tasks})
+        _, data = self.report()
+        rows = {row['id']: row for row in data['tasks']}
+        self.assertEqual(rows['C']['cited_files'], files)
+        self.assertEqual(rows['C']['cited_count'], 3)
+        self.assertEqual(rows['C']['outside_scope'], [])
+        self.assertEqual(rows['D']['cited_files'], [])
+        self.assertTrue(any('No file names found' in w for w in rows['D']['warnings']))
+
+        (self.repo / 'config').touch()
+        _, data = self.report()
+        self.assertEqual(next(row['cited_files'] for row in data['tasks'] if row['id'] == 'D'), ['config'])
+
     def test_summary_history_and_thresholds_appear_once_before_tasks(self):
         self.tasks[3]['description'] = 'Edit other.py.'
         save(self.current, {'schema_version': 1, 'tasks': self.tasks})
