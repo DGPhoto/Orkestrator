@@ -411,9 +411,9 @@ def run_selected_version(code, argv, popen=subprocess.Popen):
     code = Path(code)
     if home.installation_folder(code) != code or not settings_file(code).is_file():
         return None
-    from .commands import parser
+    from .commands import parser, with_command
     try:
-        known, _ = parser().parse_known_args(argv[1:])
+        known, _ = parser().parse_known_args(with_command(argv[1:]))
         if known.cmd in OWN_COMMANDS:
             return None
     except SystemExit:       # the newer version explains what is wrong with the command, or knows it
@@ -537,6 +537,14 @@ def cmd_settings(a, ctx):
         policy = change_settings(ctx.engine, auto=auto, channel=a.update_channel, asked=True)
     except OSError as ex:
         raise Stop(f'The settings could not be saved in {settings_file(ctx.engine)}: {computer_reason(ex)}.', 1) from ex
+    from . import sessions
+    from .commands import find_instance
+    try:
+        instance = find_instance(a, ctx)
+    except (Stop, OSError):
+        pass                    # no project: there is no history to write in
+    else:
+        sessions.note(ctx, instance, 'settings', changes={'automatic updates': policy_text(policy)})
     ctx.write('Saved. Automatic updates: ' + policy_text(policy), 'OK')
     ctx.write('This is valid for all the projects on this computer that use this Orkestrator.')
     return 0

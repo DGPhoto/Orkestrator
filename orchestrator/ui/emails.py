@@ -80,6 +80,13 @@ def save(instance, settings):
         raise Stop(f'{settings_problem(ex)} Check your computer with: ork doctor') from ex
 
 
+def note(ctx, instance, settings):
+    """In the history (V10): never the addresses, the server or the user."""
+    from . import sessions
+    sessions.note(ctx, instance, 'settings', changes={
+        'notification emails': f"on, {settings['level']}" if settings['enabled'] else 'off'})
+
+
 def save_password(instance, settings, password):
     try:
         mail.save_password(instance, settings, password)
@@ -194,6 +201,7 @@ def setup(ctx, instance, now, answers, offer_test=None):
     if password:        # first: the settings never point to a password that is not there
         save_password(instance, settings, password)
     save(instance, settings)
+    note(ctx, instance, settings)
     ctx.write('Saved.' + (' Orkestrator uses the new settings as soon as the steps running now end.'
                           if engine_state(instance, ctx) != 'stopped' else ''), 'OK')
     for line in describe(settings):
@@ -265,6 +273,7 @@ def cmd_email(a, ctx):
     if a.action == 'off':
         if now['enabled']:
             save(instance, {**now, 'enabled': False})
+            note(ctx, instance, {**now, 'enabled': False})
         ctx.write('Notification emails are off. The other settings are kept: ork email on', 'OK')
         return 0
     if a.action == 'on':

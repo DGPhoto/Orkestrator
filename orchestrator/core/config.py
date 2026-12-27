@@ -6,6 +6,7 @@ di autenticazione già configurate dagli strumenti (es. `env.set_from_env`).
 import copy
 import json
 import math
+import os
 import re
 from pathlib import Path
 
@@ -684,6 +685,53 @@ def structure_errors(data):
     return errors
 
 
+# --- options valid for one session (V10) ---------------------------------------------------------
+#
+# ``ork start --autonomy ... --authors N`` does not change project.json: the options are in state/session.json
+# with the id of the session. The engine started for that session gets the id in its environment and applies
+# them to every reading of the settings; any other engine ignores them.
+SESSION_FILE = 'session.json'
+SESSION_ENV = 'ORCH_SESSION'        # never passed to the programs of the tasks, like every ORCH_ name
+
+
+def session_record(root):
+    """Content of state/session.json, {} if there is none or it cannot be read."""
+    try:
+        data = json.loads((Path(root) / 'state' / SESSION_FILE).read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) and isinstance(data.get('session'), str) else {}
+
+
+def with_session_options(data, record):
+    """A copy of the settings ``data`` with the options of the session ``record``. Values that are not valid
+    are left out: the settings of the project are then the ones in use."""
+    options = record.get('options')
+    if not isinstance(options, dict) or not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if options.get('autonomy') in AUTONOMY_LEVELS:
+        out['autonomy'] = options['autonomy']
+    count = options.get('authors')
+    if type(count) is int and count >= 1 and isinstance(data.get('workers', {}), dict):
+        out['workers'] = {**data.get('workers', {}), 'development': count}
+        out['agents'] = room_for(data, count)
+    return out
+
+
+def room_for(data, count):
+    """The agents of ``data``, where the author can work on ``count`` tasks at the same time."""
+    agents, roles = data.get('agents'), data.get('roles')
+    author = (roles.get(AUTHOR) or roles.get(EARLIER_AUTHOR)) if isinstance(roles, dict) else None
+    agent = agents.get(author) if isinstance(agents, dict) and isinstance(author, str) else None
+    if not isinstance(agent, dict):
+        return agents
+    now = agent.get('max_sessions', AGENT_DEFAULTS['max_sessions'])
+    if type(now) is not int or now >= count:
+        return agents
+    return {**agents, author: {**agent, 'max_sessions': count}}
+
+
 def load_config(instance_dir, source=None):
     """The project settings, or ConfigError for any problem of the file: missing, not UTF-8, not JSON, a
     number that Python refuses to convert, JSON of the wrong shape (V26, V38). ``__cause__`` is the
@@ -706,6 +754,11 @@ def load_config(instance_dir, source=None):
     errors = structure_errors(data)
     if errors:
         raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
+    session = os.environ.get(SESSION_ENV)
+    if session:
+        record = session_record(root)
+        if record.get('session') == session:
+            data = with_session_options(data, record)
     try:
         config = ProjectConfig(data, root)
     except ConfigError:

@@ -227,6 +227,7 @@ Orkestrator menu (no project found: choose 8 to create one)
   7) Project settings
   8) New project
   9) Check my computer (doctor)
+  H) History
   0) Exit
 Choose a number and press Enter:
 ```

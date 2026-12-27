@@ -52,8 +52,7 @@ class Help(V03Case):
 
 class NotHereYet(V03Case):
     def test_planned_commands_say_when(self):
-        for words in (('progress',), ('report', '--open'), ('progress', '--help'), ('start', '--resume'),
-                      ('start', '--resume', 'S-001'), ('--resume',)):
+        for words in (('progress',), ('report', '--open'), ('progress', '--help')):
             with self.subTest(words=words):
                 self.assertEqual(self.ork(*words), 2)
                 self.assertIn('it will be available in 4.0 rc2', self.text)

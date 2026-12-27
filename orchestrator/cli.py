@@ -128,6 +128,9 @@ def processed_result(instance, rid):
 
 def send(instance, cmd, who, args, wait=10.0):
     rid = post(instance, cmd, who, args)
+    from .ui import sessions
+    from .ui.commands import System
+    sessions.note_request(System(), instance, cmd, args)
     running = service_running(instance)
     if not running:
         print(f'Request {rid} queued: the service is not running, it will be applied at the next start.')
@@ -298,6 +301,9 @@ def _engine_with_use(a, instance, p):
     try:
         if a.cmd == 'supervise' and use.path is not None:
             os.environ[INSTALL_USE_ENV] = str(use.path)
+        if a.cmd == 'supervise':        # V10: the end of the work session is recorded here
+            from .ui.sessions import around_engine
+            return around_engine(instance, a.typed, lambda: _engine(a, instance, p))
         return _engine(a, instance, p)
     finally:
         if a.cmd == 'supervise' and use.path is not None:
@@ -497,6 +503,7 @@ def main(argv=None):
     sp.add_argument('--offline', action='store_true', help='do not check the remote copy (tests only)')
     who(sp)
     a = p.parse_args(argv)
+    a.typed = argv
     instance = Path(a.instance).resolve()
 
     try:

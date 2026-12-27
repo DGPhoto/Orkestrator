@@ -19,7 +19,7 @@ from ..core.plan import (AUTONOMY_IDS, AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autono
                          plan_hash, task_approvals, validate_plan)
 from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
-from . import commands, updates
+from . import commands, sessions, updates
 from .activity import short_command
 from .commands import (Stop, _questions, _read, _when, computer_reason, engine_state, find_instance, identity,
                        one_line, others_running, plan_errors, project_name, settings_problem)
@@ -34,6 +34,7 @@ ITEMS = (  # (key, title, one-line explanation, method)
     ('7', 'Project settings', 'Show the settings of this project and where to change them.', 'do_project'),
     ('8', 'New project', 'Create a new project.', 'do_new_project'),
     ('9', 'Check my computer (doctor)', 'Check that everything needed is installed and tell how to fix problems.', 'do_check'),
+    ('H', 'History', 'Show the last work sessions: when they began and ended, and what you did.', 'do_history'),
     ('0', 'Exit', 'Close this menu. Orkestrator keeps working in the background.', None),
 )
 STAGES = {'start': 'permission to start the work on this task',
@@ -117,7 +118,8 @@ def plan_approvals(instance):
     if plan is None:
         return [], []
     recorded = _read(instance / 'state' / 'approvals.json', {})
-    project = _read(instance / 'project.json', {})  # tolerant: the engine checks everything again
+    # Tolerant: the engine checks everything again. With the options of the session in progress (V10).
+    project = sessions.effective_settings(instance, _read(instance / 'project.json', {}))
     level, role = project.get('autonomy'), autonomy_role(project)
     given, pending = [], []
     for task in plan.get('tasks') or []:
@@ -344,10 +346,10 @@ class Menu:
                 return
             if not choice:
                 continue  # Enter alone, for example "to go on" after a choice: only the menu again (V28, V4UX-13)
-            item = next((i for i in ITEMS if i[0] == choice), None)
+            item = next((i for i in ITEMS if i[0] == choice.upper()), None)
             if item is None:
-                self.say(f'"{one_line(choice, 40)}" is not a choice. Type one of the numbers from 0 to 9, then press '
-                         'Enter.', 'ERROR')
+                self.say(f'"{one_line(choice, 40)}" is not a choice. Type one of the numbers from 0 to 9, or H '
+                         'for the history, then press Enter.', 'ERROR')
                 continue
             self.say('')
             self.say(f'{item[1]}: {item[2]}')
@@ -409,8 +411,30 @@ class Menu:
     def do_show_log(self):
         return commands.cmd_log(self.args(lines=20, no_follow=False), self.ctx)
 
+    def do_history(self):
+        return sessions.cmd_history(self.args(session=None, last=None, since=None, grep=None), self.ctx)
+
     def do_project(self):
+        from . import emails
         instance = self.project()
+        cfg, policy = self.describe_project(instance)
+        while True:
+            choice = self.read('Type 1 to change how much Orkestrator asks you, '
+                               + ('2 to change the automatic updates, ' if policy else '')
+                               + '3 to set the notification emails, '
+                               + 'or press Enter to go back: ')
+            if not choice:
+                return 0
+            if choice == '1':
+                return self.change_autonomy(instance, cfg.data.get('autonomy'))
+            if choice == '2' and policy:
+                return self.change_updates(policy)
+            if choice == '3':
+                return emails.ask_and_save(self.ctx, instance, cfg.data, self)
+            self.say(f'"{one_line(choice, 40)}" is not a choice here.', 'ERROR')
+
+    def describe_project(self, instance):
+        """Show the settings (also for ``ork settings``). Returns them and the policy of the updates, or None."""
         self.say(f"Orkestrator's files for this project: {instance}")
         try:
             cfg = load_config(instance)
@@ -450,20 +474,11 @@ class Menu:
             self.say('Automatic updates of Orkestrator (all projects): ' + updates.policy_text(policy))
         from . import emails
         self.say(emails.describe(emails.current(cfg.data))[0].partition(' Turn')[0])
-        while True:
-            choice = self.read('Type 1 to change how much Orkestrator asks you, '
-                               + ('2 to change the automatic updates, ' if policy else '')
-                               + '3 to set the notification emails, '
-                               + 'or press Enter to go back: ')
-            if not choice:
-                return 0
-            if choice == '1':
-                return self.change_autonomy(instance, level)
-            if choice == '2' and policy:
-                return self.change_updates(policy)
-            if choice == '3':
-                return emails.ask_and_save(self.ctx, instance, cfg.data, self)
-            self.say(f'"{one_line(choice, 40)}" is not a choice here.', 'ERROR')
+        options = sessions.session_record(instance).get('options')
+        if options and engine_state(instance, self.ctx) != 'stopped':
+            self.say('Only for the present work session: ' + ', '.join(
+                f'{sessions.OPTION_TEXT.get(k, k)}: {v}' for k, v in options.items()) + '.')
+        return cfg, policy
 
     def change_updates(self, policy):
         current = updates.choice_of(policy)
@@ -471,8 +486,7 @@ class Menu:
         if (auto, channel) == current and not policy.damaged:
             self.say('Nothing was changed.')
             return 0
-        return updates.cmd_settings(argparse.Namespace(auto_update='on' if auto else 'off', update_channel=channel),
-                                    self.ctx)
+        return updates.cmd_settings(self.args(auto_update='on' if auto else 'off', update_channel=channel), self.ctx)
 
     def ask_autonomy(self, current):
         choices = [(lvl, f'{lvl}: {AUTONOMY_TEXT[lvl]}') for lvl in AUTONOMY_LEVELS]
@@ -486,21 +500,8 @@ class Menu:
             return 0
         if not self.confirm(f'Change it to "{level}"? It applies to the tasks that have not started yet.'):
             return 0
-        path = instance / 'project.json'
-        try:
-            raw = json.loads(path.read_bytes().decode('utf-8-sig'))
-            if not isinstance(raw, dict):
-                raise ValueError('not an object')
-            raw['autonomy'] = level
-            load_config(instance, json.dumps(raw).encode('utf-8'))  # the new file must stay valid
-        except (ConfigError, ValueError, TypeError, KeyError, AttributeError, UnicodeError) as ex:
-            raise Stop(f'The project settings have a problem. {settings_problem(ex)} '
-                       'Check your computer with menu choice 9.') from ex
-        write_json(path, raw)
-        running = engine_state(instance, self.ctx) != 'stopped'
-        self.say(f'Saved: "{level}". It applies to the tasks that have not started yet'
-                 + ('; Orkestrator uses it as soon as the steps running now end.' if running
-                    else '; Orkestrator uses it when it starts.'), 'OK')
+        from . import settings
+        settings.tell(self.ctx, instance, settings.change_project(self.ctx, instance, {'autonomy': level}))
         return 0
 
     def do_new_project(self):
@@ -597,7 +598,8 @@ class Menu:
             return 0
         return commands.cmd_answer(self.args(question=q.get('id'), text=text, file=None), self.ctx)
 
-    def approve(self, ap):
+    def approve(self, ap, ask=True, note=''):
+        """Give an approval; ``ork approve`` does it without asking (V10)."""
         instance = self.project()
         check_approval(instance, ap)
         what = STAGES.get(ap['stage'], f'the step "{ap["stage"]}"')
@@ -612,11 +614,11 @@ class Menu:
                 raise Stop(f"Your identity \"{who}\" does not have the role \"{ap['role']}\" needed for this "
                            f"approval. Ask someone with that role, or add the role to \"{who}\" under "
                            f"governance.humans in {instance / 'project.json'}.", 1)
-        if not self.confirm(f"Give {what} (task {ap['task']})?"):
+        if ask and not self.confirm(f"Give {what} (task {ap['task']})?"):
             return 0
         check_approval(instance, ap)  # again: time passed while the person was reading
         return commands.request(
-            self.ctx, instance, 'approve', {'id': ap['id'], 'note': '', 'task': ap['task'], 'stage': ap['stage']},
+            self.ctx, instance, 'approve', {'id': ap['id'], 'note': note, 'task': ap['task'], 'stage': ap['stage']},
             None, 'Your approval was saved.', 'Your approval was saved. It will be used when Orkestrator starts.')
 
     # 6) new task
@@ -643,25 +645,8 @@ class Menu:
                 return choices[number - 1][0]
             self.say(f'"{one_line(text, 40)}" is not in the list. Type a number from 1 to {len(choices)}.', 'ERROR')
 
-    def do_new_task(self):
-        instance = self.project()
-        try:
-            cfg = load_config(instance)
-        except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
-            raise Stop(f'The project settings have a problem. {settings_problem(ex)} '
-                       'Check your computer with menu choice 9.') from ex
-        identity(instance, 'plan_approvers', ctx=self.ctx)  # clear message now, not after all the questions
-        check_ready_for_new_task(instance)
-        installed, rev, sha = installed_plan(instance)
-        disk_path = instance / 'plan.json'
-        disk = _read(disk_path, {})
-        base = copy.deepcopy(installed if installed is not None else disk)
-        if not isinstance(base.get('tasks'), list):
-            base = {'schema_version': 1, 'tasks': []}
-        base.setdefault('schema_version', 1)
-        tasks = [t for t in base['tasks'] if isinstance(t, dict)]
-        last = tasks[-1] if tasks else {}
-
+    def ask_task(self):
+        """(title, description, criteria, paths) of a new task, asked one by one."""
         self.say('Answer a few questions. Press Ctrl+C at any time to cancel; nothing is saved until you confirm.')
         title = self.ask_text('Title (a few words, for example "Print the monthly report"): ',
                               'The title cannot be empty. Write a few words that name the task.')
@@ -682,26 +667,77 @@ class Menu:
                              f'({PATH_EXAMPLE}). Press Enter for the whole project: ')
             paths, error = clean_paths(text)
             if not error:
-                break
+                return title, description, criteria, paths
             self.say(error, 'ERROR')
+
+    def given_task(self, given):
+        """The same from the options of the command; Stop for one that is missing or cannot be used."""
+        title, description = ((getattr(given, k, None) or '').strip() for k in ('title', 'description'))
+        criteria = [x.strip() for x in getattr(given, 'criteria', None) or [] if x.strip()]
+        missing = [name for name, value in (('--title', title), ('--description', description),
+                                            ('--criteria', criteria)) if not value]
+        if missing:
+            raise Stop(f'To add a task without questions, write also: {", ".join(missing)}. Nothing was saved. '
+                       'With only "ork task add" the questions are asked one by one.')
+        paths, error = clean_paths(','.join(p for group in getattr(given, 'paths', None) or [] for p in group))
+        if error:
+            raise Stop(f'--paths: {error} Nothing was saved.')
+        return title, description, criteria, paths
+
+    def do_new_task(self, given=None):
+        """Describe a task. ``given`` (``ork task add --title ...``, V10): the answers, so that nothing is asked."""
+        instance = self.project()
+        try:
+            cfg = load_config(instance)
+        except (ConfigError, OSError, ValueError, TypeError, KeyError, AttributeError) as ex:
+            raise Stop(f'The project settings have a problem. {settings_problem(ex)} '
+                       'Check your computer with menu choice 9.') from ex
+        identity(instance, 'plan_approvers', ctx=self.ctx)  # clear message now, not after all the questions
+        check_ready_for_new_task(instance)
+        installed, rev, sha = installed_plan(instance)
+        disk_path = instance / 'plan.json'
+        disk = _read(disk_path, {})
+        base = copy.deepcopy(installed if installed is not None else disk)
+        if not isinstance(base.get('tasks'), list):
+            base = {'schema_version': 1, 'tasks': []}
+        base.setdefault('schema_version', 1)
+        tasks = [t for t in base['tasks'] if isinstance(t, dict)]
+        last = tasks[-1] if tasks else {}
+
+        if given is None:
+            title, description, criteria, paths = self.ask_task()
+        else:
+            title, description, criteria, paths = self.given_task(given)
         priorities = [str(p) for p in base.get('priorities') or []] or ['P1', 'P2', 'P3']
         default_priority = priorities[-1] if len(priorities) < 3 else priorities[len(priorities) // 2]
         labels = [(p, p + (' (most urgent)' if i == 0 else ' (least urgent)' if i == len(priorities) - 1 else ''))
                   for i, p in enumerate(priorities)]
-        priority = self.ask_choice('How urgent is it?', labels, default_priority)
+
+        def choose(option, what, choices, default):
+            if given is None:
+                return self.ask_choice(what, choices, default)
+            typed = getattr(given, option, None)
+            if typed is None:
+                return default
+            same = [value for value, _ in choices if str(value).casefold() == typed.casefold()]
+            if not same:
+                raise Stop(f'--{option}: "{one_line(typed, 40)}" is not one of: '
+                           + ', '.join(str(value) for value, _ in choices) + '. Nothing was saved.')
+            return same[0]
+        priority = choose('priority', 'How urgent is it?', labels, default_priority)
 
         repos = cfg.data.get('repositories') or {}
         if not repos:
             raise Stop(f"The project has no code location configured. Check {instance / 'project.json'}.", 1)
         repo_default = last.get('repository') if last.get('repository') in repos else next(iter(repos))
-        repository = self.ask_choice('Which part of the project?', [(r, r) for r in repos], repo_default)
+        repository = choose('repository', 'Which part of the project?', [(r, r) for r in repos], repo_default)
         branches = list((repos[repository].get('integration_branches') or {}))
         if not branches:
             raise Stop(f'"{repository}" has no place configured where finished work goes. '
                        f"Check {instance / 'project.json'}.", 1)
         branch_default = (last.get('integration_branch') if last.get('repository') == repository
                           and last.get('integration_branch') in branches else branches[0])
-        branch = self.ask_choice('Where should the finished work go?', [(b, b) for b in branches], branch_default)
+        branch = choose('branch', 'Where should the finished work go?', [(b, b) for b in branches], branch_default)
 
         task = {'id': next_task_id(base), 'title': title, 'description': description, 'objective': description,
                 'stream': last.get('stream') or 'main', 'priority': priority, 'repository': repository,
@@ -728,23 +764,28 @@ class Menu:
         if note:
             self.say('  ' + note)
         while True:
-            given = plan_approvals(instance)[0]
-            names = ', '.join(approval_name(ap).removeprefix('Approval for ').removeprefix('Approval ') for ap in given)
-            if given:
+            lost = plan_approvals(instance)[0]
+            names = ', '.join(approval_name(ap).removeprefix('Approval for ').removeprefix('Approval ') for ap in lost)
+            if lost:
                 self.say('  Note: approvals count only for the plan they were given for. After this change you '
                          f'will be asked again for: {names}.', 'WARN')
-            if not self.confirm('Save this task?', default=True):
+            if given is not None:
+                if names and not given.yes:
+                    raise Stop('Add --yes to confirm that these approvals are asked again. The task was not saved.', 1)
+            elif not self.confirm('Save this task?', default=True):
                 return 0
             # Again: time passed while the person was typing.
             check_ready_for_new_task(instance)
             if installed_plan(instance)[2] != sha:
                 raise Stop('The plan changed while you were answering, so the task was not added. '
                            'Choose 6 again to add it to the new plan.', 1)
-            if plan_approvals(instance)[0] == given:
+            if plan_approvals(instance)[0] == lost:
                 break
             self.say('The approvals changed while you were answering. Please check again.', 'WARN')
         code = self.apply_plan(instance, new, task, installed, sha, disk, disk_path)
-        if code == 0 and given:
+        if code == 0:
+            sessions.note(self.ctx, instance, 'task_added', task=task['id'], title=title)
+        if code == 0 and names:
             self.say(f'Remember to give these approvals again when menu choice 4 shows them: {names}.', 'WARN')
         return code
 

@@ -1,6 +1,9 @@
 """Simple commands for the ``ork`` and ``orkestrator`` launchers (short and full name, same command).
 
-  ork start [--no-log-window] [--approve-plan]    ork stop [--now] [--wait SECONDS]
+  ork start [--no-log-window] [--approve-plan] [--autonomy LEVEL] [--authors N]
+  ork --resume                                    continue the last work session (V10, see sessions.py)
+  ork settings | approvals | approve T01 | history    the choices of the menu as commands (V10)
+  ork stop [--now] [--wait SECONDS]
   ork pause | resume | status | questions | doctor | version | help
   ork log [--lines N] [--no-follow]               ork answer Q-007 "text" | --file FILE
   ork menu                                        numbered menu (also: ork alone, in a terminal)
@@ -31,10 +34,11 @@ from pathlib import Path
 
 from .. import __version__
 from ..core import modes
-from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, STRUCTURE_ERRORS, ConfigError, IdentityError,
-                           ModeNotUsable, load_config)
+from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, SESSION_ENV, STRUCTURE_ERRORS, ConfigError,
+                           IdentityError, ModeNotUsable, load_config)
 from ..core.diskspace import WHAT_TO_DO, free_bytes, low_text, min_free
 from ..core.external import is_external, source_branch
+from ..core.plan import AUTONOMY_LEVELS
 from ..core.questions import ONLY_CHOICES, resolve, upgrade
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
@@ -64,7 +68,7 @@ class System:
     def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
                  open_window=None, pid_alive=None, tz=None, engine=None, stdin=None, open_url=None,
-                 detect_drive=None, cwd=None, disk_free=None):
+                 detect_drive=None, cwd=None, disk_free=None, boot=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -86,6 +90,7 @@ class System:
         self._detect_drive = detect_drive
         self._cwd = cwd
         self.disk_free = disk_free or free_bytes
+        self.boot = boot                # when the computer started; None: ask the system (history, V10)
         self.output_closed = False      # nobody reads the output any more (for example: ork status | head -2)
 
     def detect_drive(self):
@@ -492,11 +497,13 @@ def identity(instance, group, live=False, ctx=None):
 def request(ctx, instance, cmd, args, group, done, queued):
     """Send an operator request; wait briefly for the engine to apply it."""
     from .. import cli
+    from . import sessions
     running = engine_state(instance, ctx) != 'stopped'
     who = identity(instance, group, live=running, ctx=ctx)
     rid = None
     try:
         rid = cli.post(instance, cmd, who, args)
+        sessions.note_request(ctx, instance, cmd, args)
         if not running:
             ctx.write(queued)
             ctx.write('If it is refused then, the reason appears in the activity log: ork log')
@@ -525,9 +532,11 @@ def request(ctx, instance, cmd, args, group, done, queued):
 KEEP_WINDOW_OPEN = 'Keep this window open, or start Orkestrator from a normal Command Prompt.'
 
 
-def spawn_engine(ctx, command, log):
+def spawn_engine(ctx, command, log, session=None):
     options = {'cwd': str(ctx.engine), 'stdin': subprocess.DEVNULL, 'stdout': log, 'stderr': subprocess.STDOUT,
                'env': {**ctx.env, 'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8'}}
+    if session:
+        options['env'][SESSION_ENV] = session   # the options of this session are for this engine only (V10)
     if ctx.platform == 'win32':
         # Hidden console shared by git and the AI tools; survives closing this window.
         flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
@@ -679,6 +688,9 @@ def start_problem(instance, approve, console):
 
 
 def cmd_start(a, ctx):
+    if getattr(a, 'resume', False):
+        from .sessions import resume
+        return resume(a, ctx)
     launched = []
     try:
         return _start(a, ctx, launched)
@@ -701,7 +713,32 @@ def cmd_start(a, ctx):
         return 0
 
 
+def open_log(ctx, instance):
+    """Open the activity window, or say how to follow the activity."""
+    opened, message = ctx.open_window(instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen,
+                                      env=ctx.env, python=ctx.python, engine=ctx.engine, sleep=ctx.sleep)
+    ctx.write(message, None if opened else 'WARN')
+    if opened:
+        ctx.write('If no window appears, follow the activity with: ork log')
+
+
+def continue_work(ctx, instance):
+    """``ork --resume``: end a pause asked in the last session, with the same request as ``ork resume``."""
+    from .. import cli
+    from . import sessions
+    from .menu import queued
+    asked = [r.get('cmd') for r in queued(instance) if r.get('cmd') in ('pause', 'resume')]
+    paused = asked[-1] == 'pause' if asked else _read(instance / 'state' / 'service.json', {}).get('paused')
+    if paused:
+        cli.post(instance, 'resume', identity(instance, 'operator_roles', ctx=ctx), {})
+        sessions.note_request(ctx, instance, 'resume', {})
+        ctx.write('Work was paused: it continues now.')
+
+
 def _start(a, ctx, launched):
+    from . import sessions
+    options = sessions.check_options(a)
+    window = options.setdefault('log_window', True)
     instance = find_instance(a, ctx)
     # Stable: the wizard removes this file, while it holds it, when it replaces a project (V32).
     guard = acquire_stable(instance / 'state' / LAUNCHER_LOCK)
@@ -711,6 +748,7 @@ def _start(a, ctx, launched):
     # Until the engine holds its own use of the installation, this start holds one, so that an
     # installation, update or removal cannot begin in between (V20, X09).
     use = InstallationUse(ctx.engine, instance, 'ork start', env={})
+    session = None
     try:
         use.acquire()
     except InstallationBusy as ex:
@@ -739,12 +777,22 @@ def _start(a, ctx, launched):
             ctx.write('The project plan will be approved and installed at the first start.')
         console = instance / 'logs' / 'engine-console.log'
         console.parent.mkdir(parents=True, exist_ok=True)
+        resuming = getattr(a, 'continue_work', False)
+        if sessions.settle(ctx, instance) and not resuming:     # ork --resume has already said it
+            ctx.write('The last session did not end normally (the computer was turned off, or the program was '
+                      'closed). The saved work is kept and continues.', 'WARN')
+        if resuming:
+            continue_work(ctx, instance)
+        session = sessions.begin(ctx, instance, options, getattr(a, 'typed', None) or ['start'])
+        only_now = ', '.join(f'{sessions.OPTION_TEXT[k]}: {options[k]}' for k in ('autonomy', 'authors') if k in options)
+        if only_now:
+            ctx.write(f'Only for this work session: {only_now}. The project settings stay as they are.')
         started = ctx.now()
         with open(console, 'ab') as log:
             log.write(f'--- {iso(started)} ork start ---\n'.encode('utf-8'))
             log.flush()
             try:
-                proc = spawn_engine(ctx, command, log)
+                proc = spawn_engine(ctx, command, log, session)
             except OSError as ex:
                 raise Stop(f'Orkestrator could not start ({computer_reason(ex)}). '
                            'Check your computer with: ork doctor', 1) from ex
@@ -764,6 +812,12 @@ def _start(a, ctx, launched):
             ctx.write('.', end='')
             ctx.sleep(0.5)
         ctx.write('')
+        if outcome == 'failed':
+            sessions.finish(ctx, instance, session, outcome='error')
+    except BaseException:
+        if session and not launched:
+            sessions.finish(ctx, instance, session, outcome='error')
+        raise
     finally:
         use.release()
         guard.release()
@@ -779,20 +833,17 @@ def _start(a, ctx, launched):
         ctx.write(f'Orkestrator is running in the background (process {proc.pid}).', 'OK')
     else:
         ctx.write(f'Orkestrator is still starting (process {proc.pid}). Check with: ork status', 'WARN')
-    if a.no_log_window:
-        ctx.write('Follow the activity with: ork log')
+    if window:
+        open_log(ctx, instance)
     else:
-        opened, message = ctx.open_window(instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen,
-                                          env=ctx.env, python=ctx.python, engine=ctx.engine, sleep=ctx.sleep)
-        ctx.write(message, None if opened else 'WARN')
-        if opened:
-            ctx.write('If no window appears, follow the activity with: ork log')
+        ctx.write('Follow the activity with: ork log')
     ctx.write('Stop it with: ork stop')
     return 0
 
 
 def cmd_stop(a, ctx):
     from .. import cli
+    from . import sessions
     instance = find_instance(a, ctx)
     if engine_state(instance, ctx) == 'stopped':
         others = others_running(instance, ctx)
@@ -803,6 +854,7 @@ def cmd_stop(a, ctx):
             ctx.write('Orkestrator is not running.')
         return 0
     rid = cli.post(instance, 'stop', identity(instance, 'operator_roles', live=True, ctx=ctx), {'now': a.now})
+    sessions.note_request(ctx, instance, 'stop', {'now': a.now})
     ctx.write('Stopping now. Unfinished work is kept for later.' if a.now
               else 'Stopping. Work in progress finishes first; this can take a while.')
     ctx.write('Waiting', end='')
@@ -810,6 +862,7 @@ def cmd_stop(a, ctx):
     try:
         while ctx.now() < end:
             if engine_state(instance, ctx) == 'stopped':
+                sessions.finish_current(ctx, instance)
                 ctx.write('')
                 ctx.write('Orkestrator stopped.', 'OK')
                 others = others_running(instance, ctx)
@@ -918,6 +971,56 @@ def cmd_questions(a, ctx):
     if approvals:
         _show_approvals(ctx, approvals)
     return 0
+
+
+def approve_words(ap, waiting):
+    """What to type after ``ork approve``: the task, and the step when the task waits for more than one."""
+    same = [x for x in waiting if x['task'] == ap['task']]
+    if len(same) == 1:
+        return str(ap['task'])
+    if sum(x['stage'] == ap['stage'] for x in same) == 1:
+        return f"{ap['task']} --stage {ap['stage']}"
+    return f"{ap['id']} --task {ap['task']} --stage {ap['stage']}"
+
+
+def cmd_approvals(a, ctx):
+    """The approvals of menu choice 4, with the command that gives each one (V10)."""
+    from .menu import STAGES, approval_name, waiting_for_you
+    (_, waiting), (_, sent) = waiting_for_you(find_instance(a, ctx))
+    for ap in sent:
+        ctx.write(f'{approval_name(ap)}: sent. Orkestrator reads it when it runs.')
+    if not waiting:
+        ctx.write('No approvals are waiting for you.', 'OK')
+        return 0
+    ctx.write(f'{len(waiting)} approval(s) waiting for you:', 'QUESTION')
+    for ap in waiting:
+        ctx.write('')
+        ctx.write(approval_name(ap) + (f' "{ap["title"]}"' if ap.get('title') else ''), 'QUESTION')
+        ctx.write(f"   You are asked for {STAGES.get(ap['stage'], 'approval for the step ' + repr(ap['stage']))}.")
+        ctx.write(f'   Give it with: ork approve {approve_words(ap, waiting)}')
+    return 0
+
+
+def cmd_approve(a, ctx):
+    from .menu import Menu, waiting_for_you
+    if not a.approval:
+        raise Stop('Say which approval to give, for example: ork approve T01. See what is waiting with: ork approvals')
+    (_, waiting), (_, sent) = waiting_for_you(find_instance(a, ctx))
+
+    def wanted(ap):
+        return (a.approval.casefold() in (str(ap['id']).casefold(), str(ap['task']).casefold())
+                and a.task in (None, ap['task']) and a.stage in (None, ap['stage']))
+    found = [ap for ap in waiting if wanted(ap)]
+    if not found:
+        if any(map(wanted, sent)):
+            ctx.write('This approval was already sent. Orkestrator reads it when it runs.')
+            return 0
+        raise Stop(f'No approval "{one_line(a.approval, 60)}" is waiting for you. See what is waiting with: '
+                   'ork approvals', 1)
+    if len(found) > 1:
+        raise Stop('More than one approval has this name. Type one of these: '
+                   + '; '.join(f'ork approve {approve_words(ap, waiting)}' for ap in found), 1)
+    return Menu(a, ctx).approve(found[0], ask=False, note=a.note)
 
 
 def find_question(items, typed):
@@ -1444,8 +1547,20 @@ Every command uses your default project; add --instance FOLDER to use another pr
 # Shown after HELP, whose exact text is also in the guides (docs/guide).
 HELP_UPDATES = """New versions of Orkestrator:
   ork update          Look for a new version and install it now (--check: only look)
-  ork settings        Show or change the automatic updates
-                      (--auto-update on|off --update-channel stable|preview)
+  ork settings --auto-update on|off --update-channel stable|preview
+                      Change the automatic updates
+Without questions, for example in a script:
+  ork settings        Show the settings of the project. Change them with: --autonomy LEVEL --authors N
+                      --author ASSISTANT --reviewer ASSISTANT --validation "COMMAND"
+  ork start --autonomy LEVEL --authors N
+                      The same, but only for this work session
+  ork task add --title "..." --description "..." --criteria "..."
+                      Add a task (also --paths and --priority; repeat --criteria for more points)
+  ork approvals       Show the approvals waiting for you    ork approve T01    Give one
+Work sessions (docs/V4-V10.md):
+  ork --resume        Continue the last session, with the same options (also: ork start --resume)
+  ork history         Show the last sessions and what you did (--session ID, --last N, --since 2026-12-31,
+                      --grep TEXT)
 Notifications by email (docs/V4-V53.md):
   ork email           Show the settings (setup: set them, step by step; test: send a test email;
                       on, off: turn the emails on or off)
@@ -1469,11 +1584,28 @@ ABOUT = {
     'help': 'Show all the commands.',
     'menu': 'Open the menu with numbered choices.',
     'new-project': 'Create a new project, step by step. With --name nothing is asked.',
-    'task': 'Describe a new task, step by step, and add it to the plan (add), or take the new version of a task done '
-            'outside Orkestrator (deliver).',
+    'task': 'Describe a new task, step by step or with the options, and add it to the plan (add), or take the new '
+            'version of a task done outside Orkestrator (deliver).',
     'update': 'Look for a new version of Orkestrator and install it now.',
-    'settings': 'Show or change the automatic updates.',
+    'settings': 'Show or change the settings of your project and the automatic updates.',
+    'approvals': 'Show the approvals that are waiting for you.',
+    'approve': 'Give an approval that is waiting for you, without other questions.',
+    'history': 'Show the last work sessions: when they began and ended, their options and what you did.',
     'email': 'Receive an email when something happens in your project: set it up, try it, turn it on or off.',
+}
+
+# One example for each command, in "ork COMMAND --help" (V10).
+EXAMPLES = {
+    'start': 'ork start --autonomy supervised --authors 2', 'stop': 'ork stop --now', 'pause': 'ork pause',
+    'resume': 'ork resume', 'status': 'ork status', 'log': 'ork log --lines 50', 'questions': 'ork questions',
+    'answer': 'ork answer Q-007 "Yes, go ahead"', 'approvals': 'ork approvals', 'approve': 'ork approve T01',
+    'doctor': 'ork doctor', 'version': 'ork version', 'help': 'ork help', 'menu': 'ork menu',
+    'new-project': 'ork new-project --name "My app" --storage local --autonomy balanced --yes',
+    'task': 'ork task add --title "Monthly report" --description "Print the monthly report" '
+            '--criteria "The report opens without errors" --paths src/ --priority P1',
+    'update': 'ork update --check',
+    'settings': 'ork settings --autonomy balanced --authors 2 --validation "python -m pytest"',
+    'history': 'ork history --last 3 --grep approved', 'email': 'ork email test',
 }
 
 
@@ -1547,6 +1679,9 @@ def cmd_deliver(a, ctx):
                    'Orkestrator is not running. The version will be taken when it starts.')
 
 
+TASK_OPTIONS = ('title', 'description', 'criteria', 'paths', 'priority', 'repository', 'branch')
+
+
 def cmd_task(a, ctx):
     """``ork task add``: the same steps as menu choice 6. ``ork task deliver``: see ``cmd_deliver``."""
     if a.action == 'deliver':
@@ -1554,8 +1689,9 @@ def cmd_task(a, ctx):
     if a.task or a.show:
         raise Stop('To add a task type only: ork task add')
     from .menu import Menu
+    given = any(getattr(a, name, None) is not None for name in TASK_OPTIONS)
     try:
-        return Menu(a, ctx).do_new_task()
+        return Menu(a, ctx).do_new_task(a if given else None)
     except EOFError:  # closed window or end of a script, before the confirmation
         ctx.write('No more answers were given. Nothing was saved.', 'WARN')
         return 1
@@ -1567,7 +1703,12 @@ def cmd_update(a, ctx):
 
 
 def cmd_settings(a, ctx):
-    from .updates import cmd_settings as run
+    from .settings import cmd_settings as run
+    return run(a, ctx)
+
+
+def cmd_history(a, ctx):
+    from .sessions import cmd_history as run
     return run(a, ctx)
 
 
@@ -1587,6 +1728,7 @@ COMMANDS = {
     'version': cmd_version, 'help': cmd_help,
     'menu': cmd_menu, 'new-project': cmd_new_project, 'task': cmd_task,
     'update': cmd_update, 'settings': cmd_settings, 'email': cmd_email,
+    'approvals': cmd_approvals, 'approve': cmd_approve, 'history': cmd_history,
 }
 # Planned for 4.0 rc2: they are recognised, so the answer is clear (V40).
 LATER = {'progress': not_available('"ork progress"'), 'report': not_available('"ork report"')}
@@ -1608,11 +1750,11 @@ def parser():
     p.add_argument('--instance', metavar='FOLDER', help='project folder (default: your default project)')
     p.add_argument('-h', '--help', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--version', action='store_true', help=argparse.SUPPRESS)
-    p.add_argument('--resume', action='store_true', help=argparse.SUPPRESS)     # planned for 4.0 rc2
+    p.add_argument('--resume', action='store_true', help=argparse.SUPPRESS)     # see with_command
     sub = p.add_subparsers(dest='cmd', metavar='COMMAND')
 
     def add(name):
-        sp = sub.add_parser(name, add_help=False, description=ABOUT[name])
+        sp = sub.add_parser(name, add_help=False, description=ABOUT[name], epilog=f'Example: {EXAMPLES[name]}')
         sp.add_argument('-h', '--help', action=CommandHelp, nargs=0, default=argparse.SUPPRESS,
                         help='show this help')
         sp.add_argument('--instance', metavar='FOLDER', default=argparse.SUPPRESS,
@@ -1620,24 +1762,41 @@ def parser():
         return sp
 
     sp = add('start')
-    sp.add_argument('--no-log-window', action='store_true', help='do not open the activity window')
+    window = sp.add_mutually_exclusive_group()
+    window.add_argument('--no-log-window', action='store_true', help='do not open the activity window')
+    window.add_argument('--log-window', action='store_true',
+                        help='open it: for --resume, when the last session did not')
     sp.add_argument('--approve-plan', action='store_true',
                     help='approve and install the present plan file (plan.json), also if a plan is already in use')
-    sp.add_argument('--resume', nargs='?', const=True, help=argparse.SUPPRESS)  # planned for 4.0 rc2
+    from .settings import add_options as add_settings
+    from .wizard import SameOption, add_options
+    sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS,
+                    help='how often your permission is asked, only for this work session')
+    sp.add_argument('--authors', '--coders', action=SameOption, type=int, metavar='N',
+                    help='how many tasks can be written at the same time, 1 to 3, only for this work session')
+    sp.add_argument('--resume', action='store_true',
+                    help='continue the last work session with its options; the options given here come first')
     sp = add('stop')
     sp.add_argument('--now', action='store_true', help='stop immediately; the work done so far is kept')
     sp.add_argument('--wait', type=float, default=600, metavar='SECONDS',
                     help='how long to wait for the end of the current work (without it: 600)')
-    for name in ('pause', 'resume', 'status', 'questions', 'doctor', 'version', 'help', 'menu'):
+    for name in ('pause', 'resume', 'status', 'questions', 'approvals', 'doctor', 'version', 'help', 'menu'):
         add(name)
     add('update').add_argument('--check', action='store_true', help='only look for a new version')
-    sp = add('settings')
-    sp.add_argument('--auto-update', choices=('on', 'off'), help='install the new versions automatically, or not')
-    sp.add_argument('--update-channel', choices=('stable', 'preview'),
-                    help='which versions: only finished ones, or also previews')
+    add_settings(add('settings'))
+    sp = add('approve')
+    sp.add_argument('approval', metavar='ID', nargs='?', help='task, or name of the approval, as shown by: ork approvals')
+    sp.add_argument('--task', help='only the approval of this task')
+    sp.add_argument('--stage', help='only the approval for this step: start or integrate')
+    sp.add_argument('--note', default='', help='a note to keep with the approval')
+    sp.add_argument('--yes', action='store_true', help='accepted for scripts: this command never asks')
+    sp = add('history')
+    sp.add_argument('--session', metavar='ID', help='only this session')
+    sp.add_argument('--last', type=int, metavar='N', help='only the last N sessions (without options: 10)')
+    sp.add_argument('--since', metavar='YYYY-MM-DD', help='only from this day')
+    sp.add_argument('--grep', metavar='TEXT', help='only the lines with this text')
     from . import emails
     emails.add_options(add('email'))
-    from .wizard import add_options
     add_options(add('new-project'))
     sp = add('task')
     sp.add_argument('action', nargs='?', choices=('add', 'deliver'), default='add',
@@ -1645,6 +1804,16 @@ def parser():
     sp.add_argument('task', nargs='?', metavar='TASK', help='number of the task, only for deliver')
     sp.add_argument('--show', action='store_true',
                     help='only for deliver: show the versions taken and the last review')
+    sp.add_argument('--title', help='add: a few words that name the task; with it nothing is asked')
+    sp.add_argument('--description', help='add: what should be done, in plain words')
+    sp.add_argument('--criteria', action='append', metavar='TEXT',
+                    help='add: how you will know it is done (repeat it for more points)')
+    sp.add_argument('--paths', action='append', nargs='+', metavar='PATH',
+                    help='add: files or folders that may be changed (without it: the whole project)')
+    sp.add_argument('--priority', help='add: how urgent it is, for example P1 (without it: the middle one)')
+    sp.add_argument('--repository', help='add: part of the project, when there is more than one')
+    sp.add_argument('--branch', help='add: where the finished work goes, when there is more than one place')
+    sp.add_argument('--yes', action='store_true', help='add: confirm that the approvals given are asked again')
     sp = add('log')
     sp.add_argument('--lines', type=int, default=20, metavar='N', help='lines shown first (without it: 20)')
     sp.add_argument('--no-follow', action='store_true', help='show the last lines and end')
@@ -1659,16 +1828,25 @@ def typed_command(argv):
     """The word typed as the command, or None (only options, or an option this parser explains itself)."""
     words = iter(argv)
     for word in words:
-        if word == '--instance':
+        if word in ('--instance', '--autonomy', '--authors', '--coders'):   # options of ork --resume too
             next(words, None)
         elif not word.startswith('-'):
             return word
     return None
 
 
+def with_command(argv):
+    """``ork --resume ...`` is ``ork start --resume ...``."""
+    argv = list(argv)
+    if '--resume' not in argv or typed_command(argv[:argv.index('--resume')]) is not None:
+        return argv
+    return ['start', *argv]
+
+
 def main(argv=None, ctx=None):
     ctx = ctx or System()
-    argv = list(sys.argv[1:] if argv is None else argv)
+    given = list(sys.argv[1:] if argv is None else argv)
+    argv = with_command(given)
     typed = typed_command(argv)
     if typed in LATER:
         return LATER[typed](None, ctx)
@@ -1679,12 +1857,11 @@ def main(argv=None, ctx=None):
     except HelpWanted as ex:
         ctx.write(str(ex))
         return 0
+    a.typed = given         # for the history
     if a.help:
         name = 'help'
     elif a.version:
         name = 'version'
-    elif a.resume:
-        return not_available('"--resume"')(a, ctx)
     elif a.cmd:
         name = a.cmd
     else:

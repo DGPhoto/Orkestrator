@@ -647,6 +647,15 @@ def split_windows(text):
         args.append(''.join(word))
 
 
+def split_command(text, platform):
+    """The words of a command typed by a person; [] if there is none or a quote is not closed."""
+    try:
+        command = split_windows(text or '') if platform == 'win32' else shlex.split(text or '')
+    except ValueError:
+        return []
+    return command if command and command[0].strip() else []
+
+
 # --- the wizard ----------------------------------------------------------------------------------
 
 class Wizard:
@@ -1382,11 +1391,7 @@ class Wizard:
         return False
 
     def split(self, text):
-        try:
-            command = split_windows(text or '') if self.ctx.platform == 'win32' else shlex.split(text or '')
-        except ValueError:
-            return []
-        return command if command and command[0].strip() else []
+        return split_command(text, self.ctx.platform)
 
     # summary and creation
     # Orkestrator itself: asked once for the whole installation, not for each project (V11)

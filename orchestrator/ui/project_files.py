@@ -30,7 +30,8 @@ HELD = (*LOCKS, 'state/' + LAUNCHER_LOCK)         # what the wizard holds in an 
 # Everything the engine, its command lines and this wizard write at the top of a project folder.
 KNOWN = {'project.json', 'plan.json', 'supervisor.json', 'templates', 'modes', 'state', 'logs', 'control', 'questions',
          'storage', 'worktrees', 'tmp', 'manager', 'migration', 'reports', 'discarded', 'dashboard.html',
-         'PROGRESS.md', 'QUESTIONS.md', 'notifications.jsonl', 'RUNNING.lock', '.nohooks', *LOCKS}
+         'PROGRESS.md', 'QUESTIONS.md', 'notifications.jsonl', 'RUNNING.lock', '.nohooks', *LOCKS,
+         'history.jsonl', 'history.log', '.history.lock'}     # V10
 # Backups and private folders of the wizard, and the temporary files of the engine's own writes
 # (``<name>.<process number>.tmp``): never an arbitrary ending after a reserved name (V39, X10).
 KNOWN_PATTERN = re.compile(r'(backup-\d{8}T[0-9A-Za-z-]*|(project|plan)\.json\.\d+\.tmp|'
