@@ -5,19 +5,19 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 
 from ..core import plan as engine
+from ..core import storage
 from ..core.config import ConfigError, load_config
 from ..core.gitops import Perimeter
 from ..core.projects import inside
-from ..core.storage import _rename_noreplace
 from . import analysis, context, reviewer
-from .evidence import local_folders
+from .evidence import cited_files, local_folders
 from .reviewer import DraftError
 
 
 def _destination(config, out):
     message = 'Choose a new or empty output folder outside the instance and all project folders.'
     if not context.direct_path(out):
-        raise DraftError(message)
+        raise DraftError('Use an output path without symbolic links or "..".')
     out = out.resolve()
     protected = [config.root]
     for folders in local_folders(config).values():
@@ -71,6 +71,31 @@ def _analyze(config, plan, locations):
     return analysis.render(report)
 
 
+def _publish_json(src, dst):
+    try:
+        storage._rename_noreplace(src, dst)
+    except storage.NoAtomicRename:
+        # Leave the private source to TemporaryDirectory. A failure to unlink
+        # it after publishing plan.json must never roll back the assignments.
+        try:
+            dst.hardlink_to(src)
+        except OSError as exc:
+            if exc.errno not in storage._NO_LINK:
+                raise
+            storage._copy_new(src, dst)
+
+
+def _rename_noreplace(src, dst):
+    """Publish without overwriting another run's files, even without exclusive rename."""
+    try:
+        if src.is_dir():
+            storage._replace(src, dst)
+        else:
+            _publish_json(src, dst)
+    except FileExistsError as exc:
+        raise DraftError(f'{dst.name} already exists. Choose a new or empty output folder.') from exc
+
+
 def _publish(out, stage, plan):
     tasks = stage / 'tasks'
     tasks.mkdir()
@@ -105,8 +130,11 @@ def draft(root, request, out):
         # Remove private review data first. Another run may have claimed the
         # output folder during review, or a link may now redirect it.
         out = _destination(config, out)
-        with tempfile.TemporaryDirectory(dir=out) as tmp:
-            _publish(out, Path(tmp), plan)
+        try:
+            with tempfile.TemporaryDirectory(dir=out) as tmp:
+                _publish(out, Path(tmp), plan)
+        except OSError as exc:
+            raise DraftError('Cannot save the draft. Check free space and write access to the output folder.') from exc
     except DraftError as exc:
         print(f'Error  {exc}', file=sys.stderr)
         return 1
@@ -119,6 +147,11 @@ def draft(root, request, out):
         return 1
     if inputs['truncated']:
         print('Warning  Some file names or excerpts were shortened. Check the proposed files.')
+    known = {name for entry in inputs['repositories'] for name in entry['files']}
+    sent = {name for entry in inputs['repositories'] for name in entry['excerpts']}
+    omitted = [name for name in cited_files(text, known) if name not in sent]
+    if omitted:
+        print(f"Warning  No excerpt sent for {', '.join(omitted)}. Check the proposed changes to these files.")
     if any(folder is None for folder in locations.values()):
         print('Warning  A local project copy was unavailable. Check the proposed file names.')
     print(report)

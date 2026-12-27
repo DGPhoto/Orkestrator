@@ -1,6 +1,7 @@
 """Use the engine's review protocol in a private, read-only planning session."""
 import json
 import re
+import sys
 
 from .. import adapters
 from ..adapters.base import INVALID_OUTPUT, QUOTA, RATE_LIMIT, TIMEOUT
@@ -32,8 +33,10 @@ def _command(cfg, job):
     program = args.pop(0)
     codex = cfg['adapter'] == 'codex'
     name = 'codex' if codex else 'claude'
-    if cfg['adapter'] not in ('codex', 'claude-code') or program.lower() not in (name, name + '.exe', name + '.cmd'):
+    if cfg['adapter'] not in ('codex', 'claude-code'):
         raise DraftError(_UNSAFE)
+    if program.lower() not in (name, name + '.exe', name + '.cmd'):
+        raise DraftError(f'Use the program name "{name}" without a path or wrapper. {_UNSAFE}')
 
     if codex:
         if args[:2] == ['-a', 'never']:
@@ -68,6 +71,8 @@ def _command(cfg, job):
                 model = ['--model', cfg['model']]
             continue
         if key not in values and key != '--model':
+            if re.fullmatch(r'--?[a-zA-Z][a-zA-Z0-9_-]*', key):
+                raise DraftError(f'Remove the unsupported option {key} from commands.review. {_UNSAFE}')
             raise DraftError(_UNSAFE)
         if not equals:
             if not args:
@@ -122,6 +127,8 @@ acceptance_criteria and optional shared_resources. All other task fields are str
 Use simple unique IDs. Omit description_file and all other fields.
 Input follows as JSON.
 {payload}"""
+    print(f"Requesting a draft from the reviewer. Time limit {cfg['timeout_seconds']} seconds.",
+          file=sys.stderr, flush=True)
     result = adapter.run('review', prompt, workdir, job)
     if not result.ok:
         raise DraftError(_FAILURES.get(result.kind, 'Check that the reviewer is available and try again.'))

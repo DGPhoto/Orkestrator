@@ -24,7 +24,9 @@ Choose a new or empty output folder outside the instance, repositories and expor
 python3 -m orchestrator.planner draft --instance my-instance --request request.txt --out drafts/guides
 ```
 
-The Planner checks the proposed plan against `project.json` and prints the same analysis as `analyze`. Look for two tasks with separate paths and no unnecessary dependencies. A conflict is a warning. A failed review, ambiguous reply, invalid plan or unsafe path returns exit code 1 without publishing a draft. The output folder may remain empty.
+The Planner displays the reviewer's time limit before starting the review. It checks the proposed plan against `project.json` and prints the same analysis as `analyze`. Look for two tasks with separate paths and no unnecessary dependencies. A conflict is a warning. A failed review, ambiguous reply, invalid plan or unsafe path returns exit code 1 without publishing a draft. The output folder may remain empty.
+
+The Planner saves the assignments first and `plan.json` last. On drives that cannot rename files without overwriting an existing file, it uses a hard link or creates a new file exclusively for the copy. If another program creates `plan.json` first, the Planner keeps that file and withdraws its own assignments. Wait for the success message before opening the draft. If saving fails, check free space and write access before retrying. Each retry starts a new review.
 
 On success, review `drafts/guides/plan.json` and the assignments in `drafts/guides/tasks/<id>.md`. Each Markdown file is an exact copy of the task's `description`. Only the JSON goes to the service. Edit the JSON to change the plan. Editing the copies alone has no effect.
 
@@ -37,7 +39,7 @@ python3 -m orchestrator --instance my-instance plan apply drafts/guides/plan.jso
 
 ### Reviewer settings and data shared
 
-The reviewer selected by `roles.reviewer` must have an explicit `commands.review` in `project.json` and use standard input. The Planner refuses a missing review command, a generic command adapter, wrappers and unrecognized options. These are examples of supported review command lists.
+The reviewer selected by `roles.reviewer` must have an explicit `commands.review` in `project.json` and use standard input. Use the program name without a path. The Planner refuses a missing review command, a generic command adapter, wrappers and unrecognized options. These are examples of supported review command lists.
 
 | Adapter | `commands.review` |
 | --- | --- |
@@ -48,7 +50,9 @@ The Planner also accepts the project wizard's review commands. It runs Codex in 
 
 The reviewer receives the request, repository names, allowed integration branches, a file list and up to 8 KiB of UTF-8 text per cited file. The combined input data is limited to 128 KiB. The Planner prefers the local integration copy, then a local repository or exported project folder. These copies may contain uncommitted changes. Without a local copy it can only supply the request and repository and branch names.
 
-The Planner skips hidden files, links, ignored files, files outside the repository rules and common credential names. File names cannot identify every secret. Only cite files safe to share and keep sensitive data out of the request. The draft must use individual file paths, include acceptance criteria and keep the project's approval and validation settings. Tools cannot verify that the proposed work fully covers your request.
+The Planner skips hidden files, links, ignored files, files outside the repository rules and common credential names. File names cannot identify every secret. Only cite files safe to share and keep sensitive data out of the request.
+
+Check the warnings for shortened input and paths detected in the request for which no excerpt was sent. For example, the Planner omits excerpts from binary files and text it cannot decode as UTF-8. A file name can still appear in the request or the file list. The draft must use individual file paths, include acceptance criteria and keep the project's approval and validation settings. Check that the proposed work covers your request.
 
 ## Analyze an existing plan
 
@@ -63,6 +67,8 @@ To try the included example, run
 ```text
 python3 -m orchestrator.planner analyze --instance examples/generic
 ```
+
+The included example supports analysis. To use `draft` with a copy of this example, first add `commands.review` to its Claude reviewer using the table above.
 
 By default the command reads `DIR/plan.json`. To check a proposed replacement against the same project settings and save the report, run
 

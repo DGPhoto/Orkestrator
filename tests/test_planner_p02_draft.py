@@ -1,6 +1,8 @@
 """Draft through the real review adapters with fake processes, clocks and local fixtures."""
+import errno
 import io
 import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -9,6 +11,7 @@ from unittest.mock import patch
 
 from orchestrator import adapters
 from orchestrator.core import plan as engine
+from orchestrator.core import storage
 from orchestrator.core.procs import ProcResult
 from orchestrator.core.storage import _rename_noreplace
 from orchestrator.core.util import FakeClock, sha256_bytes
@@ -341,6 +344,94 @@ class Draft(unittest.TestCase):
         self.plan['tasks'][0]['allowed_paths'] = ['linked/new']
         self.assertIn('link', self.run_cli())
         self.assertEqual(len(self.calls), 1)
+
+    def test_output_path_error_explains_links_and_parent_references(self):
+        message = self.run_cli(out=self.root / 'sub' / '..' / 'draft')
+        self.assertIn('symbolic links', message)
+        self.assertIn('..', message)
+        self.assertFalse(self.calls)
+
+    def test_reviewer_diagnostics_do_not_repeat_paths_or_option_values(self):
+        args = self.agent['commands']['review']
+        args[0] = str(self.root / 'bin' / 'codex')
+        message = self.run_cli()
+        self.assertIn('program name', message)
+        self.assertNotIn(str(self.root), message)
+        args[0] = 'codex'
+        args.insert(-1, '--unknown=private-value')
+        message = self.run_cli()
+        self.assertIn('--unknown', message)
+        self.assertNotIn('private-value', message)
+        self.assertFalse(self.calls)
+
+    def test_reviewer_time_limit_printed_before_invocation(self):
+        self.agent['timeout_seconds'] = 123
+
+        def verify_progress(*args, **kwargs):
+            self.assertIn('123 seconds', sys.stderr.getvalue())
+            self.assertEqual(kwargs['timeout'], 123)
+            return self.fake_process(*args, **kwargs)
+
+        self.mock('orchestrator.adapters.base.run_process', side_effect=verify_progress)
+        self.run_cli(True)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_warning_lists_cited_files_with_no_excerpt(self):
+        (self.repo / 'tokens.py').write_bytes(b'excluded')
+        (self.repo / 'docs/b').write_bytes(b'\x00')
+        (self.repo / 'docs/c').write_bytes(b'\xff')
+        self.request.write_bytes(b'Update docs/a, docs/b, docs/c and tokens.py.')
+        message = self.run_cli(True)
+        self.assertIn('No excerpt sent for docs/b, docs/c, tokens.py', message)
+        self.assertEqual(self.inputs['repositories'][0]['excerpts'], {'docs/a': 'First example'})
+        self.assertNotIn('tokens.py', self.inputs['repositories'][0]['files'])
+
+    def test_publish_without_atomic_rename(self):
+        unsupported = storage.NoAtomicRename(errno.EINVAL, 'not supported')
+        with patch.object(storage, '_rename_noreplace', side_effect=unsupported) as rename:
+            self.run_cli(True)
+        rename.assert_called()
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'tasks', 'plan.json'})
+        self.assertEqual((self.out / 'plan.json').read_bytes(), engine.plan_text(self.plan).encode())
+        self.assertEqual({p.name: p.read_bytes() for p in (self.out / 'tasks').iterdir()},
+                         {t['id'] + '.md': t['description'].encode() for t in self.plan['tasks']})
+
+    def test_exclusive_copy_cleanup_cannot_undo_a_published_draft(self):
+        unsupported = storage.NoAtomicRename(errno.EINVAL, 'not supported')
+        with patch.object(storage, '_rename_noreplace', side_effect=unsupported), \
+                patch('os.link', side_effect=OSError(errno.ENOTSUP, 'no links')), \
+                patch.object(storage, '_drop_name', side_effect=PermissionError):
+            self.run_cli(True)
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'tasks', 'plan.json'})
+        self.assertEqual((self.out / 'plan.json').read_bytes(), engine.plan_text(self.plan).encode())
+        self.assertEqual({p.name for p in (self.out / 'tasks').iterdir()}, {'A.md', 'B.md'})
+
+    def test_exclusive_copy_failure_removes_incomplete_plan_and_assignments(self):
+        unsupported = storage.NoAtomicRename(errno.EINVAL, 'not supported')
+        copy = storage._copy_exclusive
+
+        def full_disk(*args, **kwargs):
+            with patch('os.fsync', side_effect=OSError(errno.ENOSPC, 'full disk')):
+                return copy(*args, **kwargs)
+
+        with patch.object(storage, '_rename_noreplace', side_effect=unsupported), \
+                patch('os.link', side_effect=OSError(errno.ENOTSUP, 'no links')), \
+                patch.object(storage, '_copy_exclusive', side_effect=full_disk) as save:
+            self.assertIn('Cannot save the draft', self.run_cli())
+        save.assert_called_once()
+
+    def test_concurrent_plan_survives_without_atomic_rename(self):
+        target = self.out / 'plan.json'
+
+        def unsupported(src, dst):
+            if Path(dst) == target:
+                target.write_bytes(b'concurrent plan')
+            raise storage.NoAtomicRename(errno.EINVAL, 'not supported')
+
+        with patch.object(storage, '_rename_noreplace', side_effect=unsupported):
+            self.assertIn('plan.json already exists', self.run_cli(out=self.out))
+        self.assertEqual(list(self.out.iterdir()), [target])
+        self.assertEqual(target.read_bytes(), b'concurrent plan')
 
     def test_failure_after_mandate_publication_rolls_back(self):
         def fail_plan(src, dst):
