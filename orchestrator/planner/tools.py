@@ -9,19 +9,30 @@ from .reviewer import DraftError
 
 _INVALID = 'The reviewer returned invalid tool suggestions. Request one list for each task.'
 _MENTION = re.compile(
-    r'(?i)\b(skill|mcp(?:[ \t]+server)?|server[ \t]+mcp)(?:[ \t]*[:=(][ \t]*|[ \t]+)'
-    r"""[`"']?([\w@][\w.:@/+\-]*)|(?<!\w)\$([\w.-]+)|\bmcp__([\w.-]+?)__""")
+    r'\b(?P<label>skill|mcp(?:[ \t]+server)?|server[ \t]+mcp)'
+    r"""(?:[ \t]*:[ \t]*|[ \t]+(?=[`"']))(?P<quote>[`"']?)"""
+    r'(?P<name>[\w@][\w.:@/+\-]*)(?P=quote)'
+    r'|(?<!\w)\$(?P<skill>[\w.-]+)|\bmcp__(?P<server>[\w.-]+?)__', re.I)
 _HEADER = ('title', 'name', 'description', 'objective', 'summary', 'header', 'project', 'goal')
 
 
-def project_context(config, locations, catalog, plan=None):
+def project_context(config, locations, catalog, plan=None, *, optional=False):
     """Keep enough space for an assignment and the existing draft file lists."""
     data = {'catalog': [], 'readme': {}}
     if plan:
-        data['plan'] = {k: plan[k] for k in _HEADER if k in plan and isinstance(plan[k], str)}
+        data['plan'] = {}
+        for key in _HEADER:
+            if not isinstance(plan.get(key), str):
+                continue
+            if context.server_definition(plan[key]):
+                print(f'Warning  Omitted the plan field {key} because it contains server settings.')
+                continue
+            data['plan'][key] = plan[key]
         data['plan']['schema_version'] = plan.get('schema_version')
         priorities = plan.get('priorities', [])
-        if all(isinstance(p, str) for p in priorities):
+        if context.server_definition(priorities):
+            print('Warning  Omitted the plan priorities because they contain server settings.')
+        elif all(isinstance(p, str) for p in priorities):
             data['plan']['priorities'] = priorities
     seen = set()
     for (rid, branch), folder in locations.items():
@@ -32,9 +43,10 @@ def project_context(config, locations, catalog, plan=None):
         for name in visible:
             if name.lower() in ('readme.md', 'readme', 'readme.txt', 'readme.rst'):
                 path = context.check_path(folder, name)
-                if path in catalog.private_files:
-                    continue
-                excerpt, shortened = context._excerpt(path)
+                excerpt, shortened = (None, False) if path in catalog.private_files else context._excerpt(path)
+                if excerpt is None:
+                    print(f'Warning  The README was omitted for {rid}/{branch}. '
+                          'Check for server settings or invalid text.')
                 if excerpt:
                     data['readme'][f'{rid}/{branch}'] = excerpt
                     if shortened:
@@ -44,13 +56,22 @@ def project_context(config, locations, catalog, plan=None):
         data['catalog'].append({k: entry[k] for k in ('type', 'name', 'description')})
     # Preserve all names, shortening long descriptions equally across domains.
     limit = context.INPUT_BYTES // 2
-    if context._size(data) > limit:
+    if context._size(data) <= limit:
+        return data
+    length = 120
+    while True:
         for entry in data['catalog']:
-            entry['description'] = entry['description'][:120]
-        if context._size(data) > limit:
-            raise DraftError('The project context is too large. Shorten the catalog or plan header.')
-        print('Warning  Tool descriptions were shortened for the reviewer.')
-    return data
+            entry['description'] = entry['description'][:length]
+        if context._size(data) <= limit:
+            print('Warning  Tool descriptions were shortened for the reviewer.')
+            return data
+        if not length:
+            break
+        length //= 2
+    if optional:
+        print('Warning  The project context is too large. Continuing without tool suggestions.')
+        return {}
+    raise DraftError('The project context is too large. Shorten the catalog or plan header.')
 
 
 def _missing(task, catalog):
@@ -59,9 +80,10 @@ def _missing(task, catalog):
         fields.extend(task['acceptance_criteria'])
     text = '\n'.join(field for field in fields if isinstance(field, str))
     for match in _MENTION.finditer(text):
-        label, name, skill, server = match.groups()
-        kind = 'skill' if skill or (label or '').lower() == 'skill' else 'mcp'
-        name = (name or skill or server).rstrip('.:')
+        name = (match['name'] or match['skill'] or match['server']).rstrip('.:')
+        if match['skill'] and not any(char.islower() for char in name):
+            continue  # Environment variables and shell parameters such as $HOME and $1.
+        kind = 'skill' if match['skill'] or (match['label'] or '').lower() == 'skill' else 'mcp'
         if valid_name(name) and (kind, name) not in catalog.entries:
             yield f'The assignment mentions {kind} {name}, which is missing from the catalog.'
 
@@ -88,14 +110,17 @@ def checked(catalog, assignment, suggestions):
             warnings.append(f'The reviewer suggested {label} outside the catalog. Suggestion discarded.')
             continue
         reason = item['reason']
-        if not isinstance(reason, str) or not reason.strip() or not reason.isprintable():
+        if not isinstance(reason, str) or len(reason.strip().splitlines()) != 1:
+            raise DraftError(_INVALID)
+        reason = ' '.join(reason.split())
+        if not reason.isprintable():
             raise DraftError(_INVALID)
         if len(result) >= 8:
             continue
-        if key[0] == 'mcp' and not public_text(reason):
+        if context.server_definition(reason) or (key[0] == 'mcp' and not public_text(reason)):
             warnings.append(f'Check the explanation for {name}. Suggestion discarded for privacy.')
             continue
-        result.append({k: entry[k] for k in ('name', 'type', 'installed', 'source')} | {'reason': reason.strip()})
+        result.append({k: entry[k] for k in ('name', 'type', 'installed', 'source')} | {'reason': reason})
         if not entry['installed']:
             warnings.append(f"{name} is not installed. Check its source ({entry['source']}).")
         if key[0] == 'mcp' and catalog.unavailable(name):
@@ -109,21 +134,21 @@ def tool_line(item):
     return f"{item['name']} ({kind}, {status}) — {item['reason']}"
 
 
-def annotate(task, catalog, tid):
-    """Consume the review-only field before the engine validates the proposal."""
+def take_suggestions(task, catalog, tid, *, requested):
+    """Keep optional advice separate until checks on the instructions finish."""
     if not isinstance(task, dict) or not isinstance(task.get('description'), str):
         return
     if not task['description'].strip():
         raise DraftError('Each task needs a nonempty description.')
-    include_section = catalog.entries or 'tools_to_consider' in task
     items, warnings = checked(catalog, task, task.pop('tools_to_consider', []))
-    if include_section:
-        append_section(task, items)
     for warning in warnings:
         print(f'Warning  {tid}  {warning}')
+    return items if requested else None
 
 
 def append_section(task, items):
+    if items is None:
+        return
     lines = ['- ' + tool_line(item) for item in items] or ['No tools suggested.']
     task['description'] += '\n\n## Tools to consider\n\n' + '\n'.join(lines)
 
@@ -142,10 +167,12 @@ def _selection(reply, ids):
     return selected
 
 
-def recommend(config, plan, rows, out, catalog, locations):
+def recommend(config, plan, rows, out, catalog, locations, *, optional=False):
     """Attach verified advice to report rows. Publish nothing until every batch succeeds."""
     tasks = tasks_by_id(plan)
-    extra = project_context(config, locations, catalog, plan)
+    extra = project_context(config, locations, catalog, plan, optional=optional)
+    if not extra:
+        return
     assignments = {}
     for row in rows:
         task = tasks[row['id']]

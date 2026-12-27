@@ -16,39 +16,42 @@ def _text(value):
 
 def suggest_for_children(config, task, folder, out, assignment, proposal, rows, manual):
     """The local split still needs a safe original assignment before sending any of it."""
-    available = Catalog(config, [folder], manual)
+    locations = {(task['repository'], task['integration_branch']): folder}
+    available = Catalog(config, locations, manual)
     if not available.entries:
         return
     if context.assignment(config, task, available.private_files)['description'] != assignment:
         raise DraftError(f"The description file for {task['id']} changed. Check the assignment and try again.")
-    locations = {(task['repository'], task['integration_branch']): folder}
-    tools.recommend(config, proposal, rows, out, available, locations)
+    tools.recommend(config, proposal, rows, out, available, locations, optional=True)
     children = engine.tasks_by_id(proposal)
     for row in rows:
-        tools.append_section(children[row['id']], row['tools_to_consider'])
+        tools.append_section(children[row['id']], row.get('tools_to_consider'))
 
 
 def goals(config, task, folder, out, assignment, plan, manual):
     scope = Perimeter(config.repo(task['repository']), task['allowed_paths'])
-    available = Catalog(config, [folder], manual)
     locations = {(task['repository'], task['integration_branch']): folder}
-    extra = tools.project_context(config, locations, available, plan) if available.entries else {}
+    available = Catalog(config, locations, manual)
+    extra = tools.project_context(config, locations, available, plan, optional=True) if available.entries else {}
     inputs = context.split_inputs(config, task, folder, scope, extra, available.private_files)
     if inputs['description'] != assignment:
         raise DraftError(f"The description file for {task['id']} changed. Check the assignment and try again.")
     if inputs['truncated']:
         print('Warning  The list of file names was shortened for the reviewer.')
     reply = reviewer.propose(config, inputs, out, split=True)
+    context.check_proposal(reply)
     if not isinstance(reply, dict) or set(reply) != {'parts'} or not isinstance(reply['parts'], list):
         raise DraftError('The reviewer must return a list of parts.')
     parts = reply['parts']
     if not parts:
-        return []
+        return [], {}
     if not 2 <= len(parts) <= 4:
         raise DraftError('Ask the reviewer for 2 to 4 parts.')
     ids = {f"{task['id']}{n}" for n in range(1, len(parts) + 1)}
+    sections = {}
     for index, part in enumerate(parts, 1):
-        tools.annotate(part, available, f"{task['id']}{index}")
+        tid = f"{task['id']}{index}"
+        sections[tid] = tools.take_suggestions(part, available, tid, requested=bool(extra))
         if not isinstance(part, dict) or set(part) != {
                 'title', 'description', 'allowed_paths', 'acceptance_criteria', 'depends_on'}:
             raise DraftError('Each part needs only a title, description, allowed paths, criteria and dependencies.')
@@ -71,7 +74,7 @@ def goals(config, task, folder, out, assignment, plan, manual):
     assigned = {item for part in parts for item in part['acceptance_criteria']}
     if not set(task['acceptance_criteria']) <= assigned:
         raise DraftError('The split is missing an original acceptance criterion. Keep every criterion unchanged.')
-    return parts
+    return parts, sections
 
 
 # Only recognize a direct instruction at the start of a sentence or list item.

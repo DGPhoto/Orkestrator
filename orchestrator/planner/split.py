@@ -10,7 +10,7 @@ from pathlib import Path
 from ..core import plan as engine
 from ..core.config import ConfigError, load_config
 from ..core.state import FIXING, RUNNING_STATUS
-from . import analysis, assist, context
+from . import analysis, assist, context, tools
 from .draft import _destination, _rename_noreplace
 from .evidence import cited_files
 from .reviewer import DraftError
@@ -215,7 +215,7 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted, c
         task = tasks[tid]
         folder = next(path for repo, branch, path in context.copies(config)
                       if (repo, branch) == (task['repository'], task['integration_branch']))
-        reviewed = False
+        sections = None
         text, complete = analysis._mandate(config.root, task)
         if not complete or not row['mandate_complete']:
             print(f'No split for {tid}. Restore the missing description file before splitting this task.')
@@ -232,19 +232,22 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted, c
             for existing in tasks:
                 if existing.casefold() in required:
                     raise DraftError(f'Cannot split {tid}. Task {existing} is already in the plan.')
-            goals = assist.goals(config, task, folder, _destination(config, out), text, plan, catalog)
+            goals, sections = assist.goals(config, task, folder, _destination(config, out), text, plan, catalog)
             if not goals:
                 print(f'No split for {tid}. The reviewer found no independent parts.')
                 return None
-            reviewed = True
         except DraftError as exc:
             print(f'No split for {tid}. {exc}')
             continue
         proposal = _replace(plan, tid, goals)
         after = _analyze(proposal, config, out / 'plan.json', include_completed)
         ids = [task['id'] for task in proposal['tasks'] if task['id'] not in tasks]
-        references = _check_parts(before, after, proposal, tid, ids, reviewed)
-        if assisted and not reviewed:
+        references = _check_parts(before, after, proposal, tid, ids, sections is not None)
+        if sections is not None:
+            proposed = engine.tasks_by_id(proposal)
+            for child, items in sections.items():
+                tools.append_section(proposed[child], items)
+        elif assisted:
             children = [row for row in after['tasks'] if row['id'] in ids]
             assist.suggest_for_children(config, task, folder, _destination(config, out), text,
                                         proposal, children, catalog)
@@ -287,6 +290,8 @@ def split(root, selected, out, *, source=None, include_completed=False, assist=F
         path, plan = analysis.load_plan(config.root, source)
         if plan is None:
             raise DraftError(f'Cannot read {path}. Use valid JSON with unique fields.')
+        # A split prints objectives and copies even the tasks outside the review.
+        context.check_proposal(plan)
         result = _suggest(plan, selected, config, path, out, include_completed, assist, catalog)
         if result is None:
             print('No proposal saved. The original plan is unchanged.')

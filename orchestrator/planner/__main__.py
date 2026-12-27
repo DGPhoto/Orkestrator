@@ -78,7 +78,7 @@ def _suggest_tools(args, config, plan, source, rows):
         if not rows:
             raise DraftError('Choose a task ID included in the analysis.')
     locations = {(r, b): p for r, b, p in copies(config)}
-    catalog = Catalog(config, locations.values(), args.catalog)
+    catalog = Catalog(config, locations, args.catalog)
     if target and (settings_file(target) or catalog.protected(target)):
         raise DraftError('Choose an output path outside the tool settings and catalog.')
     recommend(config, plan, rows, target.parent if target else None, catalog, locations)

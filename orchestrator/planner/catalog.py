@@ -6,6 +6,7 @@ from pathlib import Path
 from ..adapters.protocol import strict_json
 from ..core.projects import inside, same_path
 from . import context
+from .evidence import local_folders
 from .reviewer import DraftError
 
 try:
@@ -73,19 +74,36 @@ def _frontmatter(path):
             block = False
             if sep and key in ('name', 'description'):
                 value = value.strip()
-                if not value.startswith(('"', "'")):
-                    value = re.split(r'\s+#', value, maxsplit=1)[0]
+                if value.startswith(('"', "'")):
+                    quoted = re.fullmatch(r'''("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:\s+#.*)?''', value)
+                    if quoted:
+                        scalar = quoted[1]
+                        fields[key] = (strict_json(scalar) if scalar.startswith('"')
+                                       else scalar[1:-1].replace("''", "'"))
+                    continue
+                value = re.split(r'(?:^|\s+)#', value, maxsplit=1)[0]
                 block = key == 'description' and value in ('', '>', '|', '>-', '|-', '>+', '|+')
-                fields[key] = '' if block else value.strip('"\'')
+                fields[key] = '' if block else value
     return {}
 
 
-def _skills(folder, plugins=False):
-    if not context.direct_path(folder) or not folder.is_dir():
+def _skills(folder, plugins, warn_link):
+    if not context.direct_path(folder):
+        warn_link()
+        return
+    if not folder.is_dir():
         return
     for directory, dirs, files in os.walk(folder):
         base = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and not context.is_link(base / d))
+        children = []
+        for name in dirs:
+            if name.startswith('.'):
+                continue
+            if context.is_link(base / name):
+                warn_link()
+            else:
+                children.append(name)
+        dirs[:] = sorted(children)
         if plugins and base == folder and 'marketplaces' in dirs:
             dirs.remove('marketplaces')  # Contains uninstalled plugins too.
         if plugins or folder.name == 'skills':
@@ -157,18 +175,25 @@ def server_files(config, folders, home):
 
 
 class Catalog:
-    def __init__(self, config, folders, manual=None):
+    def __init__(self, config, locations, manual=None):
         self.entries = {}
+        self.warned_link = False
         self.disabled = set()
         self.allowed = None
         home = Path.home()
-        folders = list(dict.fromkeys(folder for folder in folders if folder))
+        folders = list(dict.fromkeys(folder for folder in locations.values() if folder))
+        originals = local_folders(config)
+        project_paths = set(folders)
+        for rid, branch in locations:
+            project_paths.update(originals[rid])
         self.private_files = set(server_files(config, folders, home))
         author = config.agents[config.role_agent('author')]
+        self.provider = author['adapter']
+        self.configured = set()
         cmd = author.get('commands', {}).get('code') or author['command']
         for folder in folders:
             self._claude(folder / '.claude', 'project')
-            self._servers(_json(folder / '.mcp.json').get('mcpServers'), 'project')
+            self._claude_servers(_json(folder / '.mcp.json'), 'project')
         self._claude(home / '.claude', 'Claude')
         self._plugins(home / '.claude/plugins')
         self._load_skills(home / '.codex/skills', 'Codex')
@@ -177,11 +202,10 @@ class Catalog:
             self._claude_servers(settings, 'Claude')
             projects = settings.get('projects')
             if isinstance(projects, dict):
-                for folder in folders:
-                    project = projects.get(str(folder))
-                    if isinstance(project, dict):
+                for path, project in projects.items():
+                    if isinstance(project, dict) and any(same_path(path, folder) for folder in project_paths):
                         self._claude_servers(project, 'Claude project')
-        codex = self._servers(_codex(home / '.codex/config.toml'), 'Codex')
+        codex = self._servers(_codex(home / '.codex/config.toml'), 'Codex', self.provider != 'claude-code')
         if '--ignore-user-config' in cmd:
             self.disabled.update(codex)
         for arg in cmd:
@@ -193,12 +217,16 @@ class Catalog:
             self.allowed = set()
         for path in sorted(self.private_files):
             servers = _json(path).get('mcpServers', {})
-            names = self._servers(servers, 'project agent', author=path in active)
+            names = self._servers(servers, 'project agent', path in active)
             if path in active and isinstance(servers, dict):
+                self.disabled.difference_update(names)
                 if self.allowed is not None:
                     self.allowed.update(names)
                 elif not servers and len(active) == 1:
                     self.allowed = set()
+        # A name can be present in several providers or agent commands.
+        if self.provider in ('codex', 'claude-code'):
+            self.disabled.update(name for kind, name in self.entries if kind == 'mcp' and name not in self.configured)
         if manual:
             self.private_files.add(manual.absolute())
             self._manual(manual)
@@ -215,19 +243,27 @@ class Catalog:
                     self._load_skills(Path(location) / 'skills', 'Claude plugin')
 
     def _claude_servers(self, settings, source):
-        self._servers(settings.get('mcpServers'), source)
+        self._servers(settings.get('mcpServers'), source, self.provider != 'codex')
         disabled = settings.get('disabledMcpServers')
-        if isinstance(disabled, list):
+        if self.provider != 'codex' and isinstance(disabled, list):
             self.disabled.update(name for name in disabled if valid_name(name))
 
     def _claude(self, folder, source):
         for kind in ('skills', 'agents', 'commands'):
             self._load_skills(folder / kind, source + ' ' + kind)
 
+    def _warn_link(self):
+        if not self.warned_link:
+            print('Warning  Skipped linked skill files or folders. Use --catalog to list them manually.')
+            self.warned_link = True
+
     def _load_skills(self, folder, source, plugins=False):
-        for path, fallback in _skills(folder, plugins):
+        for path, fallback in _skills(folder, plugins, self._warn_link):
             try:
-                if context.is_link(path) or not context._regular_file(path):
+                if context.is_link(path):
+                    self._warn_link()
+                    continue
+                if not context._regular_file(path):
                     continue
                 fields = _frontmatter(path)
             except (OSError, ValueError):
@@ -236,23 +272,25 @@ class Catalog:
             if valid_name(name):
                 self._add('skill', name, fields.get('description', ''), source)
 
-    def _servers(self, servers, source, author=False):
+    def _servers(self, servers, source, for_author):
         names = set()
         if isinstance(servers, dict):
             for name, settings in servers.items():
                 if not valid_name(name) or not isinstance(settings, dict):
                     continue
                 self._add('mcp', name, public_text(settings.get('description')), source)
+                if not for_author:
+                    continue
+                self.configured.add(name)
                 if settings.get('enabled') is False or settings.get('disabled') is True:
-                    if source != 'project agent' or author:
-                        self.disabled.add(name)
+                    self.disabled.add(name)
                 else:
                     names.add(name)
-                    if author:
-                        self.disabled.discard(name)
         return names
 
     def _add(self, kind, name, description, source, installed=True):
+        if context.server_definition(description):
+            description = ''
         self.entries.setdefault((kind, name), dict(type=kind, name=name, description=description.strip(),
                                                   installed=installed, source=source))
 

@@ -174,6 +174,26 @@ class ToolReview(unittest.TestCase):
         self.cli('tools', '--task', 'OLD', '--out', self.file, expected=1)
         self.assertEqual(len(self.prompts), 1)
 
+    def test_only_explicit_tool_references_warn_about_missing_names(self):
+        prose = ('Create a skill for reports. Read MCP server credentials. Use `$HOME` and $API_KEY. '
+                 'Sviluppare una skill dei plugin. Controllare i server MCP del progetto. '
+                 'Use skill: writing and MCP "library".')
+        write(self.root / 'instructions.md', prose)
+        text = self.cli('analyze', '--tools', '--json', self.file)
+        self.assertNotIn('missing from the catalog', text)
+        self.assertNotIn('missing from the catalog', self.file.read_text(encoding='utf-8'))
+        self.cli('map', '--tools', '--out', self.file)
+        self.assertNotIn('missing from the catalog', self.file.read_text(encoding='utf-8'))
+
+        write(self.root / 'instructions.md', prose + " Use skill: missing-skill, skill 'guide', $check-docs, "
+              'MCP `lost`, MCP server: papers, server MCP "atlas" and mcp__refs__find.')
+        self.cli('tools', '--task', 'G', '--out', self.file)
+        row, = json.loads(self.file.read_bytes())['tasks']
+        self.assertEqual([w for w in row['warnings'] if 'missing from the catalog' in w],
+                         [f'The assignment mentions {entry}, which is missing from the catalog.'
+                          for entry in ('skill missing-skill', 'skill guide', 'skill check-docs',
+                                        'mcp lost', 'mcp papers', 'mcp atlas', 'mcp refs')])
+
     def test_map_escapes_reason_and_shows_availability(self):
         self.cli('map', '--tools', '--catalog', self.manual, '--out', self.file)
         html = self.file.read_text(encoding='utf-8')
@@ -253,6 +273,26 @@ class ToolReview(unittest.TestCase):
         parts = json.loads((out / 'plan.json').read_bytes())['tasks']
         self.assertIn('science (skill, installed)', parts[0]['description'])
         self.assertIn('writing (skill, installed)', parts[1]['description'])
+
+    def test_suggestions_do_not_add_file_instructions_to_draft_or_split_checks(self):
+        request = self.file.parent / 'request.txt'
+        write(request, 'Write a guide.')
+        suggestions = [pick('writing', reason='Compare examples with other.md.')]
+        self.response = dict(schema_version=1, tasks=[dict(task('A', 'Write A.py.'), tools_to_consider=suggestions)])
+        out = self.file.parent / 'draft'
+        log = self.cli('draft', '--request', request, '--out', out)
+        self.assertNotIn('other.md', log)
+        self.assertIn('other.md', (out / 'tasks/A.md').read_text(encoding='utf-8'))
+
+        parent = dict(task('A', 'Write two chapters.'), allowed_paths=['src/*'])
+        write(self.current, {'schema_version': 1, 'tasks': [parent]})
+        self.response = {'parts': [dict(title=name, description='Write ' + name, allowed_paths=['src/' + name],
+                                        depends_on=[], acceptance_criteria=['Check A'], tools_to_consider=suggestions)
+                                   for name in ('intro', 'appendix')]}
+        out = self.file.parent / 'split'
+        log = self.cli('split', '--assist', '--task', 'A', '--out', out)
+        self.assertNotIn('outside its allowed paths', log)
+        self.assertIn('other.md', (out / 'plan.json').read_text(encoding='utf-8'))
 
     def test_ignored_readme_and_private_description_file(self):
         write(self.repo / '.gitignore', 'README.md\n')
@@ -340,3 +380,151 @@ class ToolReview(unittest.TestCase):
         text = self.cli('tools', '--task', 'D', '--out', self.file)
         self.assertIn('search is disabled for the author', text)
         self.assertIn('Search articles.', str(self.prompts))
+
+    def test_project_server_matches_original_folder_with_an_integration_copy(self):
+        integration = self.root / 'worktrees/_integration/app__dev'
+        write(integration / 'README.md', 'Current project.')
+        write(self.home / '.claude.json', {'projects': {
+            self.repo.as_posix() + '/': {'mcpServers': {'articles': {}}},
+            str(self.repo) + '-other': {'mcpServers': {'PRIVATE': {}}}}})
+        self.picks['D'] = [pick('articles', 'mcp')]
+        self.cli('tools', '--task', 'D', '--out', self.file)
+        self.assertIn('Current project.', str(self.prompts[0]['readme']))
+        self.assertIn('articles', {item['name'] for item in self.prompts[0]['catalog']})
+
+    def test_author_provider_only_sees_its_own_enabled_servers(self):
+        self.picks['D'] = [pick(name, 'mcp') for name in ('reference', 'data', 'both', 'extra')]
+        write(self.home / '.claude.json', {'mcpServers': {'reference': {}, 'both': {}}})
+        write(self.home / '.codex/config.toml', '[mcp_servers.data]\n[mcp_servers.both]\n')
+        for adapter, enabled, disabled in [('claude-code', 'reference', 'data'), ('codex', 'data', 'reference')]:
+            with self.subTest(adapter=adapter):
+                self.config['agents']['writer'].update(adapter=adapter, commands={'code': ['fake']})
+                write(self.settings, self.config)
+                log = self.cli('tools', '--task', 'D', '--out', self.file)
+                self.assertIn(disabled + ' is disabled for the author', log)
+                self.assertIn('extra is disabled for the author', log)
+                self.assertNotIn(enabled + ' is disabled', log)
+                self.assertNotIn('both is disabled', log)
+
+    def test_links_and_omitted_readme_are_reported_without_disclosing_contents(self):
+        write(self.repo / 'README.md', 'Example\n' + json.dumps(self.servers))
+        linked = {self.home / '.claude', self.home / '.codex/skills/science',
+                  self.repo / '.claude/skills/domain/SKILL.md'}
+        is_link = context.is_link
+        with patch.object(context, 'is_link', side_effect=lambda path: path in linked or is_link(path)):
+            log = self.cli('tools', '--task', 'D', '--out', self.file)
+        self.assertEqual(log.count('Skipped linked'), 1)
+        self.assertNotIn(str(self.home), log)
+        self.assertIn('README was omitted', log)
+        self.assertEqual(self.prompts[0]['readme'], {})
+        names = {item['name'] for item in self.prompts[0]['catalog']}
+        self.assertTrue(names.isdisjoint({'writing', 'plugin-work', 'science', 'genomics'}))
+
+    def test_one_line_reasons_tolerate_surrounding_whitespace(self):
+        self.picks['D'] = [pick('science', reason='  Compare\u00a0samples.\r\n'), pick('python')]
+        self.cli('tools', '--task', 'D', '--out', self.file)
+        row, = json.loads(self.file.read_bytes())['tasks']
+        self.assertEqual([entry['reason'] for entry in row['tools_to_consider']],
+                         ['Compare samples.', 'Check the result.'])
+
+    def test_server_examples_in_project_text_stay_out_of_review(self):
+        write(self.repo / 'README.md', 'Example\n[mcp_servers.data.env]\nVALUE = "PRIVATE"')
+        self.plan['summary'] = json.dumps(self.servers)
+        write(self.current, self.plan)
+        log = self.cli('tools', '--task', 'D', '--out', self.file)
+        self.assertIn('README was omitted', log)
+        self.assertEqual(self.prompts[0]['readme'], {})
+        self.assertNotIn('summary', self.prompts[0]['plan'])
+        self.assertEqual(self.prompts[0]['plan']['title'], self.plan['title'])
+
+        self.plan['tasks'][0]['description'] = json.dumps(self.servers)
+        write(self.current, self.plan)
+        previous = self.file.read_bytes()
+        self.cli('map', '--tools', '--out', self.file, expected=1)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.file.read_bytes(), previous)
+
+    def test_map_does_not_repeat_settings_from_completed_tasks_outside_review(self):
+        self.plan['tasks'][-1].update(title=json.dumps(self.servers), description=json.dumps(self.servers),
+                                      acceptance_criteria=['[mcp_servers.data.env]\nVALUE = "PRIVATE"'])
+        write(self.current, self.plan)
+        self.cli('map', '--tools', '--out', self.file)
+        self.assertIn('Server settings omitted.', self.file.read_text(encoding='utf-8'))
+        self.assertNotIn('OLD', {task['id'] for task in self.prompts[0]['tasks']})
+
+    def test_inline_server_settings_are_excluded_from_all_context_fields(self):
+        write(self.repo / 'README.md', 'Example\nmcp_servers = { data = { env = { KEY = "PRIVATE" } } }')
+        self.plan['priorities'].append('mcp_servers.data.env.KEY = "PRIVATE"')
+        write(self.current, self.plan)
+        write(self.repo / '.claude/skills/demo/SKILL.md',
+              '---\nname: demo\ndescription: >\n  Example ' + json.dumps(self.servers) + '\n---')
+        self.cli('tools', '--task', 'D', '--out', self.file)
+        data, = self.prompts
+        self.assertEqual(data['readme'], {})
+        self.assertNotIn('priorities', data['plan'])
+        self.assertEqual(next(t['description'] for t in data['catalog'] if t['name'] == 'demo'), '')
+
+    def test_only_quoted_frontmatter_values_are_shared_without_comments(self):
+        write(self.home / '.codex/skills/extra/SKILL.md',
+              '---\nname: "editing" # PRIVATE\ndescription: \'Check # headings.\' # PRIVATE\n---\nPRIVATE')
+        self.cli('tools', '--task', 'W', '--out', self.file)
+        entries = {t['name']: t['description'] for t in self.prompts[0]['catalog']}
+        self.assertEqual(entries['editing'], 'Check # headings.')
+
+    def test_assisted_split_rejects_settings_before_showing_or_copying_the_plan(self):
+        out = self.file.parent / 'split'
+        for field in ('objective', 'summary'):
+            with self.subTest(field=field):
+                plan = dict(schema_version=1, tasks=[task('A', 'Write two chapters.')])
+                target = plan if field == 'summary' else plan['tasks'][0]
+                target[field] = json.dumps(self.servers)
+                write(self.current, plan)
+                log = self.cli('split', '--assist', '--task', 'A', '--out', out, expected=1)
+                self.assertIn('server settings', log)
+                self.adapter.assert_not_called()
+                self.assertFalse((out / 'plan.json').exists())
+
+    def test_review_cannot_add_server_settings_to_a_draft(self):
+        request = self.file.parent / 'request.txt'
+        write(request, 'Write a guide.')
+        self.response = dict(schema_version=1, tasks=[dict(task('A', 'Write a guide.'),
+                                                          description=json.dumps(self.servers))])
+        out = self.file.parent / 'draft'
+        log = self.cli('draft', '--request', request, '--out', out, expected=1)
+        self.assertIn('server settings', log)
+        self.assertFalse(list(out.iterdir()))
+
+    def test_large_catalog_keeps_all_names_or_warns_and_preserves_drafting(self):
+        entries = [dict(type='skill', name=f'entry-{i}', description='é' * 200) for i in range(500)]
+        write(self.manual, entries)
+        log = self.cli('tools', '--task', 'D', '--catalog', self.manual, '--out', self.file)
+        self.assertIn('shortened', log)
+        by_name = {item['name']: item['description'] for item in self.prompts[0]['catalog']}
+        self.assertTrue(all(by_name[item['name']] for item in entries))
+        previous = self.file.read_bytes()
+        write(self.manual, [dict(type='skill', name=f'entry-{i}') for i in range(2000)])
+        self.cli('tools', '--task', 'D', '--catalog', self.manual, '--out', self.file, expected=1)
+        self.assertEqual(previous, self.file.read_bytes())
+        self.assertEqual(len(self.prompts), 1)
+
+        request = self.file.parent / 'request.txt'
+        write(request, 'Write a guide.')
+        self.response = dict(schema_version=1, tasks=[task('A', 'Write a guide.')])
+        out = self.file.parent / 'draft'
+        log = self.cli('draft', '--request', request, '--catalog', self.manual, '--out', out)
+        self.assertIn('without tool suggestions', log)
+        self.assertNotIn('catalog', self.prompts[-1])
+        self.assertTrue((out / 'plan.json').is_file())
+        self.assertEqual((out / 'tasks/A.md').read_text(encoding='utf-8'), 'Write a guide.')
+
+        parent = dict(task('A', 'Write two chapters.'), allowed_paths=['src/*'])
+        write(self.current, {'schema_version': 1, 'tasks': [parent]})
+        self.response = {'parts': [dict(title=name, description='Write ' + name, allowed_paths=['src/' + name],
+                                        depends_on=[], acceptance_criteria=['Check A'])
+                                   for name in ('intro', 'appendix')]}
+        out = self.file.parent / 'split'
+        log = self.cli('split', '--assist', '--task', 'A', '--catalog', self.manual, '--out', out)
+        self.assertIn('without tool suggestions', log)
+        self.assertNotIn('catalog', self.prompts[-1])
+        parts = json.loads((out / 'plan.json').read_bytes())['tasks']
+        self.assertEqual([part['description'] for part in parts], ['Write intro', 'Write appendix'])

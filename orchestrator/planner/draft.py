@@ -118,18 +118,23 @@ def draft(root, request, out, *, catalog=None):
         config = load_config(root.resolve(strict=True))
         out = _destination(config, out)
         locations = {(rid, branch): folder for rid, branch, folder in context.copies(config)}
-        available = Catalog(config, locations.values(), catalog)
+        available = Catalog(config, locations, catalog)
         if request.absolute() in available.private_files:
             raise DraftError('Choose a request file separate from the tool settings.')
         text = context.read_request(request)
-        extra = tools.project_context(config, locations, available) if available.entries else {}
+        extra = tools.project_context(config, locations, available, optional=True) if available.entries else {}
         inputs = context.inputs(config, text, locations, extra, available.private_files)
         plan = reviewer.propose(config, inputs, out)
+        context.check_proposal(plan)
+        sections = []
         if isinstance(plan, dict) and isinstance(plan.get('tasks'), list):
             for task in plan['tasks']:
                 if isinstance(task, dict):
-                    tools.annotate(task, available, task.get('id', ''))
+                    items = tools.take_suggestions(task, available, task.get('id', ''), requested=bool(extra))
+                    sections.append((task, items))
         report = _analyze(config, plan, locations)
+        for task, items in sections:
+            tools.append_section(task, items)
         # Remove private review data first. Another run may have claimed the
         # output folder during review, or a link may now redirect it.
         out = _destination(config, out)

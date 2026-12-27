@@ -8,6 +8,7 @@ from textwrap import wrap
 
 from ..core import state
 from .analysis import main_warnings
+from .context import server_definition
 from .tools import tool_line
 
 WIDTH, HEIGHT = 292, 144
@@ -15,8 +16,14 @@ COLUMN, ROW = WIDTH + 104, HEIGHT + 42
 LEFT, TOP = 56, 64
 
 
+def _display(value):
+    # The map also shows completed tasks that were never sent for review.
+    text = str(value)
+    return 'Server settings omitted.' if server_definition(text) else text
+
+
 def _text(value):
-    return escape(str(value))
+    return escape(_display(value))
 
 
 def _status(task, detail):
@@ -89,7 +96,7 @@ def _node(task, status, position, first, faded):
     classes = f'node {kind}' + (' first' if first else '') + (' faded' if faded else '')
     badge = '<text class="badge" x="274" y="27" text-anchor="end">First start</text>' if first else ''
     name = f'{tid} · {title} · {label} · Priority {priority}' + (' · First start' if first else '')
-    lines = wrap(str(task['title']), width=28, max_lines=2, placeholder='…')
+    lines = wrap(_display(task['title']), width=28, max_lines=2, placeholder='…')
     heading = ''.join(f'<text class="heading" x="18" y="{59 + i * 22}">{_text(line)}</text>'
                       for i, line in enumerate(lines))
     return f'''<g class="{classes}" transform="translate({x} {y})" tabindex="0" role="button"

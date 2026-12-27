@@ -31,6 +31,7 @@ class Draft(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        self.mock('pathlib.Path.home', return_value=self.root / 'home')
         self.repo = self.root / 'repository'
         (self.repo / 'docs').mkdir(parents=True)
         (self.repo / 'docs/a').write_bytes(b'First example')

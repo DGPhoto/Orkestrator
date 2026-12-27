@@ -54,9 +54,25 @@ def check_path(folder, name):
     return path
 
 
-def server_definition(text):
-    """Keep MCP settings out of excerpts and assignments even under a different file name."""
-    return re.search(r'"mcpServers"\s*:', text) is not None
+_SERVER_SETTINGS = re.compile(
+    r'"(?:mcpServers|mcp_servers)"\s*:'
+    r'''|^[ \t]*\[[ \t]*["']?mcp_servers["']?[ \t]*[.\]]'''
+    r'''|^[ \t]*["']?mcp_servers["']?[ \t]*(?:\.[^=\n]*)?=''', re.M)
+
+
+def server_definition(value):
+    """Recognize server settings in text excerpts and decoded JSON proposals."""
+    if isinstance(value, dict):
+        return ('mcpServers' in value or 'mcp_servers' in value
+                or any(server_definition(item) for item in value.values()))
+    if isinstance(value, list):
+        return any(server_definition(item) for item in value)
+    return isinstance(value, str) and _SERVER_SETTINGS.search(value) is not None
+
+
+def check_proposal(value):
+    if server_definition(value):
+        raise DraftError('Remove server settings from the plan or proposal before continuing.')
 
 
 def settings_file(path):
@@ -79,13 +95,13 @@ def read_request(path):
         text = raw.decode('utf-8-sig')
     except UnicodeDecodeError as exc:
         raise DraftError('Save the request as UTF-8 text and try again.') from exc
-    if server_definition(text):
-        raise DraftError('Choose an assignment that does not contain server settings.')
     _check_text(text)
     return text
 
 
 def _check_text(text):
+    if server_definition(text):
+        raise DraftError('Choose an assignment that does not contain server settings.')
     if not text.strip() or '\0' in text or re.search(r'(?<![\w.])\.\.[/\\]', text):
         raise DraftError('Describe the work and use paths inside the repository without ../ in the request.')
 

@@ -30,6 +30,9 @@ class AssistedSplit(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         base = Path(tmp.name).resolve()
+        home = patch.object(Path, 'home', return_value=base / 'home')
+        home.start()
+        self.addCleanup(home.stop)
         self.root, self.repo, self.out = base / 'instance', base / 'repo', base / 'out'
         (self.repo / 'src').mkdir(parents=True)
         self.initial = self.root / 'plan.json'
