@@ -1,0 +1,208 @@
+"""Local file names and past task sizes. Never fetch, check out a branch or create logs."""
+import os
+import re
+import subprocess
+from collections import defaultdict
+from itertools import chain
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
+
+from ..core.gitops import Git, GitError
+from ..core.storage import storage_repository
+from ..core.util import read_json, safe_name
+
+
+class LocalGit(Git):
+    """Keep Git.diff_paths, but capture output in memory even when a command fails."""
+
+    def __init__(self, root):
+        env = {k: os.environ[k] for k in ('PATH', 'SystemRoot', 'WINDIR', 'PATHEXT') if k in os.environ}
+        env.update(GIT_OPTIONAL_LOCKS='0', GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1',
+                   GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0')
+        super().__init__(root, env)
+
+    def run(self, cwd, *args):
+        if args[0] not in ('ls-tree', 'log', 'diff'):
+            raise ValueError('Only local file and history checks are supported.')
+        cmd = ['git', *self.safe, '-c', 'log.showSignature=false', args[0]]
+        if args[0] == 'diff':
+            cmd.extend(['--no-ext-diff', '--no-textconv'])
+        cmd.extend(args[1:])
+        try:
+            result = subprocess.run(cmd, cwd=cwd, env=self.env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    check=True, timeout=self.timeout,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise GitError('Local history unavailable.') from exc
+        return result.stdout.decode('utf-8', errors='replace')
+
+
+def local_folders(config):
+    """Local repository locations from project.json, including the exported project folder."""
+    folders = defaultdict(list)
+    if not config:
+        return folders
+    for rid, repo in config.data['repositories'].items():
+        url = repo['url']
+        if not isinstance(url, str):
+            continue
+        if url.startswith('file://'):
+            try:
+                parsed = urlsplit(url)
+            except ValueError:
+                continue
+            if parsed.netloc not in ('', 'localhost'):
+                continue
+            url = url2pathname(parsed.path)
+        if url and '\0' not in url and '://' not in url and (':' not in url or Path(url).drive):
+            folders[rid].append(config.path(url))
+    project_dir = (config.data.get('storage') or {}).get('project_dir')
+    if project_dir:
+        folders[storage_repository(config.data)].append(config.path(os.path.expanduser(project_dir)))
+    return folders
+
+
+def _past_tasks(root):
+    revisions = root / 'state' / 'plan' / 'revisions'
+    try:
+        paths = sorted(revisions.glob('*.json'))
+    except OSError:
+        return
+    for path in paths:
+        try:
+            if not path.resolve().is_relative_to(root) or not path.is_file():
+                continue
+            revision = read_json(path)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if isinstance(revision, dict):
+            plan = revision.get('plan', revision)
+            if isinstance(plan, dict) and isinstance(plan.get('tasks'), list):
+                yield from (t for t in plan['tasks'] if isinstance(t, dict))
+
+
+def _prefixes(plan, root):
+    # Keep only prefix assignments, even when revisions contain long descriptions.
+    prefixes = {(t['repository'], t['integration_branch']): defaultdict(set) for t in plan['tasks']}
+    for task in chain(plan['tasks'], _past_tasks(root)):
+        key = (task.get('repository'), task.get('integration_branch'))
+        if not all(isinstance(part, str) for part in key) or key not in prefixes:
+            continue
+        tid, prefix = task.get('id'), task.get('commit_prefix', 'feat')
+        if isinstance(tid, str) and isinstance(prefix, str) and prefix.strip():
+            prefixes[key][prefix.strip()].add(tid)
+    return prefixes
+
+
+def _owner(subject, prefixes):
+    # The engine uses "<prefix>: <id> <title>". A unique custom prefix can stand alone.
+    for prefix in prefixes:
+        if not subject.startswith(prefix):
+            continue
+        rest = subject[len(prefix):]
+        if rest and rest[0] not in ': \t' and prefix[-1].isalnum():
+            continue
+        ids = prefixes[prefix]
+        first = rest.lstrip(': ').split(maxsplit=1)
+        if first and first[0] in ids:
+            return first[0]
+        if prefix != 'feat' and len(ids) == 1:
+            return next(iter(ids))
+        return None
+
+
+def _changes(git, folder, ref, prefixes):
+    lookup = dict(sorted(prefixes.items(), key=lambda pair: -len(pair[0])))
+    log = git.run(folder, 'log', '--no-merges', '--format=%H%x09%P%x09%s', ref, '--')
+    changed = defaultdict(set)
+    for line in log.splitlines():
+        fields = line.split('\t', 2)
+        if len(fields) != 3:
+            continue
+        head, base, subject = fields
+        if not re.fullmatch('[0-9a-f]+', head) or not re.fullmatch('[0-9a-f]+', base):
+            continue
+        tid = _owner(subject, lookup)
+        if tid:
+            changed[tid].update(git.diff_paths(folder, base, head))
+    return {tid: len(files) for tid, files in sorted(changed.items()) if files}
+
+
+def _file_names(folder):
+    """Fallback when the branch is unavailable. Read names only, skipping links and metadata."""
+    names = set()
+
+    def failed(error):
+        raise error
+
+    try:
+        for directory, dirs, files in os.walk(folder, onerror=failed):
+            here = Path(directory)
+            dirs[:] = [d for d in dirs if d.lower() != '.git' and not (here / d).is_symlink()]
+            for name in files:
+                names.add((here / name).relative_to(folder).as_posix())
+    except OSError:
+        return None
+    return names
+
+
+def evidence(root, plan, config):
+    """One inventory and one history scan per repository and integration branch."""
+    folders = local_folders(config)
+    result = {}
+    git = LocalGit(root)
+    for (rid, branch), prefixes in _prefixes(plan, root).items():
+        integration = root / 'worktrees' / '_integration' / safe_name(f'{rid}__{branch}')
+        locations = list(folders[rid])
+        try:
+            if integration.resolve().is_relative_to(root):
+                locations.insert(0, integration)
+        except (RuntimeError, OSError):
+            pass
+        ref = f'refs/heads/{branch}'
+        names, changes = None, {}
+        for folder in locations:
+            bare = (folder / 'HEAD').is_file() and (folder / 'objects').is_dir()
+            if bare or (folder / '.git').exists():
+                try:
+                    tree = git.run(folder, 'ls-tree', '-r', '-z', '--name-only', ref, '--')
+                    names = set(filter(None, tree.split('\0')))
+                    changes = _changes(git, folder, ref, prefixes)
+                    break
+                except GitError:
+                    pass
+            if names is None and not bare and folder.is_dir():
+                names = _file_names(folder)
+        result[rid, branch] = names, changes
+    return result
+
+
+# A relative path, a file with an extension, or a known root file without one.
+_TOKEN = re.compile(r'(?<![\w./\\:@*?-])(?:\./)?[\w.+-]+(?:/[\w.+-]+)*(?![\w/\\*?\[])')
+_QUOTED = re.compile(r"""([`"'])([^\n`"']+)\1""")
+
+
+def cited_files(text, known):
+    names = set()
+    text = re.sub(r'\b[\w+.-]+://\S+', '', text)
+
+    def consider(name):
+        name = name.removeprefix('./')
+        if not name or '..' in name.split('/') or name.startswith('/') or name.endswith('/'):
+            return
+        extension = name.rpartition('.')[2] if '.' in name else ''
+        if name in known or '/' in name or (name not in ('e.g', 'i.e') and any(c.isalpha() for c in extension)):
+            names.add(name)
+
+    def quoted(match):
+        name = match[2]
+        if re.fullmatch(r'[\w.+ /-]+', name):
+            consider(name)
+            return ' '
+        return match[0]
+
+    for token in _TOKEN.findall(_QUOTED.sub(quoted, text)):
+        consider(token.rstrip('.'))
+    return sorted(names)
