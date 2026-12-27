@@ -1,12 +1,64 @@
-# Check a plan with Orkestrator Planner
+# Prepare and check a plan with Orkestrator Planner
 
-Use `analyze` before applying a plan to see which tasks can start together and which files might keep them waiting. Run it from the engine folder with Python 3.10 or later.
+Run the Planner from the engine folder with Python 3.10 or later. On Windows you can use `py -3` in place of `python3`.
+
+## Draft a plan from a request
+
+Use `draft` to ask the project's reviewer to divide the work into small tasks. This sends data to the configured AI provider and can use your quota. Use `analyze` below for a local check without an agent.
+
+```text
+python3 -m orchestrator.planner draft --instance DIR --request FILE --out DIR
+```
+
+Write a UTF-8 request of up to 32 KiB. Describe the outcomes, name the files the reviewer should see and explain any required order. Use paths relative to the repository with forward slashes. Quote names containing spaces. For example, save this as `request.txt`.
+
+```text
+In docs/setup.md, add a first-run example and show the expected result.
+In docs/export.md, explain how to export a report and verify its contents.
+The two guides can be updated independently. Keep each example in its own guide.
+```
+
+Choose a new or empty output folder outside the instance, repositories and exported project folder. Use direct paths without `..` or symbolic links for both the request file and the output folder. Use a regular request file with no hard links. Avoid adding files to the output folder during review. The Planner checks it again before saving.
+
+```text
+python3 -m orchestrator.planner draft --instance my-instance --request request.txt --out drafts/guides
+```
+
+The Planner checks the proposed plan against `project.json` and prints the same analysis as `analyze`. Look for two tasks with separate paths and no unnecessary dependencies. A conflict is a warning. A failed review, ambiguous reply, invalid plan or unsafe path returns exit code 1 without publishing a draft. The output folder may remain empty.
+
+On success, review `drafts/guides/plan.json` and the assignments in `drafts/guides/tasks/<id>.md`. Each Markdown file is an exact copy of the task's `description`. Only the JSON goes to the service. Edit the JSON to change the plan. Editing the copies alone has no effect.
+
+**Nothing is applied automatically.** The draft is a complete proposed plan. If the project already has a plan, reconcile the tasks and keep completed work before applying it. Check the dependencies, allowed paths and acceptance criteria. Run the analysis again after edits. When ready, apply the reviewed plan yourself.
+
+```text
+python3 -m orchestrator.planner analyze --instance my-instance --plan drafts/guides/plan.json
+python3 -m orchestrator --instance my-instance plan apply drafts/guides/plan.json --reason "Update the two guides"
+```
+
+### Reviewer settings and data shared
+
+The reviewer selected by `roles.reviewer` must have an explicit `commands.review` in `project.json` and use standard input. The Planner refuses a missing review command, a generic command adapter, wrappers and unrecognized options. These are examples of supported review command lists.
+
+| Adapter | `commands.review` |
+| --- | --- |
+| `codex` | `["codex", "exec", "--sandbox", "read-only", "-"]` |
+| `claude-code` | `["claude", "-p", "--output-format", "json", "--tools", "Read,Glob,Grep"]` |
+
+The Planner also accepts the project wizard's review commands. It runs Codex in a read-only session outside the project and disables Claude's tools for the draft. It keeps the working folder, prompt and adapter logs in temporary storage under the output folder. Use a trusted installation of the reviewer. Checking the command cannot isolate everything the provider program can read or record under your user account.
+
+The reviewer receives the request, repository names, allowed integration branches, a file list and up to 8 KiB of UTF-8 text per cited file. The combined input data is limited to 128 KiB. The Planner prefers the local integration copy, then a local repository or exported project folder. These copies may contain uncommitted changes. Without a local copy it can only supply the request and repository and branch names.
+
+The Planner skips hidden files, links, ignored files, files outside the repository rules and common credential names. File names cannot identify every secret. Only cite files safe to share and keep sensitive data out of the request. The draft must use individual file paths, include acceptance criteria and keep the project's approval and validation settings. Tools cannot verify that the proposed work fully covers your request.
+
+## Analyze an existing plan
+
+Use `analyze` before applying a plan to see which tasks can start together and which files might keep them waiting.
 
 ```text
 python3 -m orchestrator.planner analyze --instance DIR [--plan FILE] [--json OUT]
 ```
 
-On Windows you can use `py -3` in place of `python3`. To try the included example, run
+To try the included example, run
 
 ```text
 python3 -m orchestrator.planner analyze --instance examples/generic

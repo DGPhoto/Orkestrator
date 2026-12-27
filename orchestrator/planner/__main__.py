@@ -1,4 +1,4 @@
-"""Command line for read-only plan analysis."""
+"""Command line for analyzing plans and preparing drafts."""
 import argparse
 import json
 import os
@@ -9,6 +9,7 @@ from pathlib import Path
 from ..core.config import ConfigError, load_config
 from ..core.util import read_json
 from .analysis import analyze, render
+from .draft import draft
 from .evidence import local_folders
 
 
@@ -49,7 +50,16 @@ def main(argv=None):
     check.add_argument('--json', type=Path, metavar='OUT', help='Write a JSON report outside the instance and repositories.')
     check.add_argument('--max-cited', type=_positive, help='Warn above this many distinct cited files.')
     check.add_argument('--scope-ratio', type=_positive, default=3, help='Warn at this scope multiple (default 3).')
+    propose = commands.add_parser('draft', help='Ask the read-only reviewer for a plan and check it.')
+    propose.add_argument('--instance', type=Path, metavar='DIR', required=True,
+                         help='Folder containing the project settings.')
+    propose.add_argument('--request', type=Path, metavar='FILE', required=True,
+                         help='UTF-8 text describing the goals and relevant files.')
+    propose.add_argument('--out', type=Path, metavar='DIR', required=True,
+                         help='New or empty folder outside the instance and repositories.')
     args = parser.parse_args(argv)
+    if args.command == 'draft':
+        return draft(args.instance, args.request, args.out)
     root = args.instance.resolve()
     source = args.plan or root / 'plan.json'
     try:
