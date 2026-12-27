@@ -32,10 +32,12 @@ import ntpath
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -45,6 +47,8 @@ GIT_URL = 'https://git-scm.com/downloads'
 SOURCE = Path(__file__).resolve().parent
 MANIFEST = '.orchestrator-install.json'
 INSTALL_LOCK = '.orchestrator-install.lock'      # held while the installation changes the engine folder
+# Temporary folders made here (mkdtemp) while the files change. Found later: an installation was cut off (V41).
+TEMPORARY = re.compile(r'\.orchestrator-(new|old)-[a-z0-9_]{8}')
 KEPT = 'kept-files'                              # files the installation did not make are moved here
 PYTHON_FILE = 'launchers/python-path'            # the Python checked by the installation, for the launchers
 UPDATE_SETTINGS = 'supervisor.json'              # automatic updates: settings (V11, orchestrator/ui/updates.py)
@@ -326,7 +330,7 @@ def installed_target(c):
     default folder in the home folder. A folder that merely exists in C:\\ is not trusted: it may have been made
     by someone else."""
     saved = _load_settings(c).get('engine_dir')
-    if isinstance(saved, str) and saved.strip() and read_manifest(_resolve(saved)) is not None:
+    if isinstance(saved, str) and saved.strip() and (_resolve(saved) / MANIFEST).is_file():
         return saved
     if not c.windows and read_manifest(_resolve(default_target(c))) is None \
             and read_manifest(_resolve(earlier_target(c))) is not None:
@@ -429,7 +433,12 @@ def target_kind(c, target):
         return 'update'
     # The installation lock file alone (left by a start of an engine removed meanwhile, or ours while
     # the installation holds it) does not make the folder someone else's.
-    return 'new' if not any(p.name != INSTALL_LOCK for p in target.iterdir()) else 'foreign'
+    names = {p.name for p in target.iterdir()} - {INSTALL_LOCK}
+    if temporary_folders(target):
+        # A first installation that was cut off (V41): only what it had already put there.
+        names -= managed_names('new', {}) | {KEPT, MANIFEST + '.tmp'}
+        names -= {folder.name for folder in temporary_folders(target)}
+    return 'foreign' if names else 'new'
 
 
 def project_places(c, target):
@@ -875,13 +884,56 @@ def stage_engine(c, stage):
     return items
 
 
+class HoldInterrupts:
+    """From ``begin`` to the end of the block, Ctrl+C waits: a move of files is never cut in the middle (V41).
+    ``check`` acts on it at a safe point; otherwise it acts at the end of the block."""
+
+    def __init__(self):
+        self.pending = False
+        self.handler = None
+
+    def __enter__(self):
+        return self
+
+    def begin(self):
+        if self.handler is None and threading.current_thread() is threading.main_thread():
+            handler = signal.getsignal(signal.SIGINT)
+            if callable(handler):                       # not ignored, not managed outside Python
+                signal.signal(signal.SIGINT, self._note)
+                self.handler = handler
+
+    def _note(self, *_args):
+        self.pending = True
+
+    def check(self):
+        if self.pending:
+            self.pending = False
+            raise KeyboardInterrupt
+
+    def __exit__(self, kind, *_exc):
+        if self.handler is not None:
+            signal.signal(signal.SIGINT, self.handler)
+            self.handler = None
+        if kind is None:
+            self.check()
+        return False
+
+
 def copy_engine(c, target, previous):
     """Copy the engine into ``target``: first into a temporary folder beside it, then swap item by item.
     ``previous`` is the manifest of the installation being replaced ({} for a new folder).
 
     The previous items go to a temporary folder; afterwards only the files listed, unchanged, in the
     previous inventory (and Python caches) are deleted, everything else is moved to kept-files.
-    If the swap fails, the previous files are put back. Returns (items, files, kept)."""
+    If the swap fails or is stopped (Ctrl+C), the previous files are put back. The manifest with the new
+    inventory is written as the last step of the swap: whenever the computer stops, the manifest describes
+    either the new files or the ones that ``recover_interrupted`` puts back (V41).
+    Returns (items, files, kept)."""
+    with HoldInterrupts() as hold:
+        return _copy_engine(c, target, previous, hold)
+
+
+def _copy_engine(c, target, previous, hold):
     target.mkdir(parents=True, exist_ok=True)
     old_inventory = read_inventory(previous) or {}
     stage = Path(tempfile.mkdtemp(prefix='.orchestrator-new-', dir=str(target)))
@@ -892,23 +944,28 @@ def copy_engine(c, target, previous):
     try:
         items = stage_engine(c, stage)
         files = inventory_of(stage, items)
-        moved, placed = [], []
+        moved, placed = [], []                          # noted before each move: see restore_previous
+        hold.begin()
         try:
             for name in sorted(set(items) | set(_names(previous.get('items')))):
                 old = target / name
                 if old.exists() or old.is_symlink():
-                    os.replace(str(old), str(backup / name))
                     moved.append(name)
+                    os.replace(str(old), str(backup / name))
             for name in items:
-                os.replace(str(stage / name), str(target / name))
                 placed.append(name)
-        except OSError as ex:
+                os.replace(str(stage / name), str(target / name))
+            hold.check()
+            write_manifest(target, dict(previous, version=_engine_version(c.source), platform=c.platform,
+                                        items=items, files=files, in_place=False, replaced=old_inventory))
+        except BaseException as ex:
             if not restore_previous(target, backup, placed, moved, stage):
                 keep_backup = True
-                raise OSError('{} (the previous files are kept in {})'.format(ex, backup))
+                raise OSError('{} (the previous files are kept in {})'.format(str(ex) or 'stopped', backup))
             raise
         return items, files, kept
     finally:
+        hold.begin()
         if files is not None:
             if not prune(stage, files):
                 kept.take_all(stage)
@@ -922,19 +979,112 @@ def copy_engine(c, target, previous):
 def restore_previous(target, backup, placed, moved, stage):
     """Put the previous files back after a failed swap; the new items go back to ``stage``. Tries every
     item even if one fails; returns False if something could not be put back (the backup folder must
-    then be kept)."""
+    then be kept). The last name of ``placed`` or ``moved`` may not have been moved: it is still where it was."""
     complete = True
     for name in placed:
+        if os.path.lexists(str(stage / name)):
+            continue
         try:
             os.replace(str(target / name), str(stage / name))
         except OSError:
             complete = False
     for name in moved:
+        if not os.path.lexists(str(backup / name)):
+            continue
         try:
             os.replace(str(backup / name), str(target / name))
         except OSError:
             complete = False
     return complete
+
+
+# --- an installation or a removal that was cut off (V41) --------------------------------------
+
+def temporary_folders(target):
+    try:
+        return sorted(p for p in target.iterdir()
+                      if TEMPORARY.fullmatch(p.name) and p.is_dir() and not p.is_symlink())
+    except OSError:
+        return []
+
+
+def _source_inventory(c):
+    """The files that this download puts in an engine folder."""
+    files = inventory_of(c.source, ENGINE_ITEMS)
+    for name in ROOT_LAUNCHERS:
+        if 'launchers/' + name in files:
+            files[name] = files['launchers/' + name]
+    text = python_path_text(c)
+    if text:
+        files[PYTHON_FILE] = _sha256_text(text)
+    return files
+
+
+def _belongs_back(target, folder, name, manifest):
+    """True if ``name`` in the temporary folder is the one that the manifest describes, and the one in the
+    engine folder is not."""
+    inventory = read_inventory(manifest) or {}
+    rels = [rel for rel in inventory if rel == name or rel.startswith(name + '/')]
+    if not rels:                                        # not recorded: fill a gap, unless the swap was complete
+        return 'replaced' not in manifest and not os.path.lexists(str(target / name))
+    there = [_sha256(folder / rel) for rel in rels]
+    here = [_sha256(target / rel) for rel in rels]
+    if None in there:                                   # already being deleted when it was cut off
+        return False
+    return (sum(a == inventory[rel] for a, rel in zip(there, rels))
+            > sum(a == inventory[rel] for a, rel in zip(here, rels)))
+
+
+def recover_interrupted(s, target, kind, manifest):
+    """Power off or a closed window while the files were changing leaves the temporary folders. Under the
+    installation lock nobody else uses them: first the previous files go back if the engine folder lacks
+    them, then the folders are removed. As always, only known unchanged files are deleted; the others are
+    moved to kept-files. It can be cut off too: the next run does the rest."""
+    c = s.c
+    try:
+        (target / (MANIFEST + '.tmp')).unlink()
+    except OSError:
+        pass
+    folders = temporary_folders(target)
+    if not folders:
+        return
+    inventory = read_inventory(manifest) or {}
+    known = [inventory, read_inventory({'files': manifest.get('replaced')}) or {}, _source_inventory(c)]
+    names = managed_names('update', manifest)           # also when an installed copy runs its own install.py
+    aside = []
+
+    def put_aside(name):
+        if not aside:
+            aside.append(Path(tempfile.mkdtemp(prefix='.orchestrator-new-', dir=str(target))))
+        os.replace(str(target / name), str(aside[0] / name))
+
+    restored = False
+    if kind == 'new':                                   # never finished: start again from an empty folder
+        for name in sorted(names):
+            if os.path.lexists(str(target / name)):
+                put_aside(name)
+    elif manifest.get('in_place') is not True:
+        for folder in folders:
+            for name in sorted(os.listdir(str(folder))) if folder.name.startswith('.orchestrator-old-') else []:
+                if name in names and _belongs_back(target, folder, name, manifest):
+                    if os.path.lexists(str(target / name)):
+                        put_aside(name)
+                    os.replace(str(folder / name), str(target / name))
+                    restored = True
+        if restored and inventory:                      # what only the new version has goes away too
+            for name in sorted(names):
+                if any(rel == name or rel.startswith(name + '/') for rel in inventory):
+                    continue
+                found = [rel for rel in walk_files(target, [name]) if not _generated(rel)]
+                if found and all(rel in known[2] and _sha256(target / rel) == known[2][rel] for rel in found):
+                    put_aside(name)
+    s.say('An earlier installation or removal of Orkestrator was interrupted. {}'.format(
+        'The previous files were put back first.' if restored else 'Its temporary files are removed now.'))
+    for folder in folders + aside:
+        if not any(prune(folder, files) for files in known):
+            kept = Kept(c, target)
+            kept.take_all(folder)
+            kept.report(s)
 
 
 def retire(c, target, rels, inventory):
@@ -1632,6 +1782,11 @@ def guide_agents(s):
     s.step('AI assistants (they write and review the code)')
     agents = agent_installers(c)
     found = [a[0] for a in agents if c.which(a[0])]
+    if not found:                                       # installed, but not yet in the command list (V41)
+        for agent in agents:
+            if find_agent(s, agent[0]):
+                found.append(agent[0])
+                s.say('{} is installed. A new terminal window may be needed to use it.'.format(agent[1]))
     if found:
         s.say('AI assistants found: ' + ', '.join(found), 'OK')
         s.say('If you have not signed in yet, open a new terminal window, type {} and follow the steps.'
@@ -1709,6 +1864,7 @@ def install(s):
             names = managed_names(kind, previous)
             with ProjectsHeld(c, target, 'installation', check=kind != 'new'), UpdatesHeld(target, 'installation'):
                 check_overlap(target, names, project_places(c, target), 'installation')
+                recover_interrupted(s, target, kind, previous)
                 if kind == 'update':
                     confirm_replacing(s, target, names, previous)
                 manifest = install_files(s, target, kind, previous, version)
@@ -1959,15 +2115,43 @@ def launcher_name(c):
 
 
 def write_manifest(target, data):
+    """The text reaches the disk before the file takes its name (V41): without power, the manifest is the
+    previous one or the new one, never an empty file."""
     path = target / MANIFEST
     tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    os.replace(str(tmp), str(path))
+    try:
+        with open(str(tmp), 'w', encoding='utf-8') as f:
+            f.write(json.dumps(data, indent=2, sort_keys=True) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    if os.name != 'nt':                                 # Windows cannot open a folder for this
+        try:
+            fd = os.open(str(target), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
 
 
 # --- uninstall -------------------------------------------------------------------------------
 
 def not_installed(target):
+    damaged = (target / MANIFEST).is_file()
+    if damaged or temporary_folders(target):            # V41: it is there, but it cannot be removed safely
+        return Refused('{} Run the installation again with --target "{}" to repair it, then remove it. '
+                       'Nothing was changed.'.format(
+                           'Orkestrator is in {}, but the record of its installation ({}) is damaged.'
+                           .format(target, MANIFEST) if damaged else
+                           'An installation of Orkestrator in {} was interrupted.'.format(target), target))
     engine = unmanaged_engine(target)
     if engine:
         return Refused('No Orkestrator installation was found in {}: the folder contains {}, which this program '
@@ -2034,6 +2218,7 @@ def remove_installation(s, target, manifest):
     kept = None
     with ProjectsHeld(c, target, 'removal'), UpdatesHeld(target, 'removal') as updating:
         check_overlap(target, names, project_places(c, target), 'removal')
+        recover_interrupted(s, target, 'update', manifest)
         s.say('This removes Orkestrator from {}, its icons and its entry in your command list (PATH).'
               .format(target))
         s.say('Your projects are kept.')
@@ -2100,6 +2285,13 @@ def tolerant_output(streams):
                 pass
 
 
+def macos_denied(c, ex):
+    """macOS did not let this window use a folder: "Operation not permitted" (V41). The errors of a copy of
+    many files are only a text."""
+    return c.platform == 'darwin' and (ex.errno == errno.EPERM
+                                       or '[Errno {}]'.format(errno.EPERM) in str(ex))
+
+
 def main(argv=None, computer=None):
     if computer is None:
         tolerant_output((sys.stdout, sys.stderr))
@@ -2124,6 +2316,11 @@ def main(argv=None, computer=None):
         return 130
     except OSError as ex:
         s.say('The installation could not finish: {}'.format(ex), 'ERROR')
+        if macos_denied(c, ex):
+            s.say('macOS did not let this window use that folder. Open System Settings, Privacy & Security, '
+                  'Files and Folders, and turn on the folder (for example "Downloads Folder" or "Desktop '
+                  'Folder") for Terminal. Then run the installation again.')
+            return 1
         s.say('Check that the folder can be written, then run the installation again.')
         return 1
 

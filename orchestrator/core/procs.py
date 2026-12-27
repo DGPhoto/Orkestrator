@@ -849,13 +849,23 @@ _CMD_PLAIN = re.compile(r'[A-Za-z0-9#$*+\-./:?@\\_]+')
 _CMD_RUNNER = 'import subprocess,sys;sys.exit(subprocess.call(sys.argv[1],stdin=0,stdout=1,stderr=2))'
 
 
+def system_cmd():
+    """Full path of cmd.exe. With only the name, Windows looks in the current folder first, which is the
+    project's: a file named cmd.exe in the project would run instead (V41)."""
+    root = os.environ.get('SystemRoot')
+    if not isinstance(root, str) or not re.match(r'[A-Za-z]:[\\/]', root) or '"' in root:
+        root = 'C:\\Windows'
+    path = root.rstrip('\\/') + '\\System32\\cmd.exe'
+    return f'"{path}"' if ' ' in path else path
+
+
 class CmdCommand(list):
     """Command for a .cmd/.bat program: its last item is a line already written for cmd.exe."""
 
     def raw_line(self):
         # /s: cmd.exe removes exactly the outer quotes. /e:on is needed by the "%" rule of cmd_quote;
         # /v:off keeps "!" a normal character.
-        return 'cmd.exe /e:on /v:off /d /s /c "' + self[-1] + '"'
+        return system_cmd() + ' /e:on /v:off /d /s /c "' + self[-1] + '"'
 
 
 def cmd_quote(arg, force=False):
@@ -914,6 +924,19 @@ LOG_LABEL = 32       # longest label in a log name
 LOG_NAME_MAX = 22 + 1 + LOG_ID + 1 + LOG_LABEL + len('.stderr.log')
 
 
+WINDOWS_PATH_MAX = 259   # 260 with the final zero
+
+
+def log_label(log_dir, label, windows=None):
+    """The label of a log name. On Windows it gets shorter in a deep folder (long project and task names),
+    so that the whole path stays within the limit (V41); date and random part are always complete."""
+    label = label[:LOG_LABEL]
+    if os.name == 'nt' if windows is None else windows:
+        room = WINDOWS_PATH_MAX - len(str(log_dir)) - 1 - (LOG_NAME_MAX - LOG_LABEL)
+        label = label[:max(0, room)]
+    return label
+
+
 def unique_dir(parent, name):
     """Create a new folder ``parent / name(id)`` with a short random id (V31, V4UX-24) and return it.
 
@@ -935,8 +958,9 @@ def _open_logs(log_dir, label):
 
     Names are short (V31, V4UX-24): Windows may allow only 260 characters for the whole path. The short
     random part is enough because the files are created exclusively: a taken name is never reused."""
+    label = log_label(os.path.abspath(log_dir), label)
     while True:
-        out_path = log_dir / f'{stamp()}-{uuid.uuid4().hex[:LOG_ID]}-{label[:LOG_LABEL]}.log'
+        out_path = log_dir / f'{stamp()}-{uuid.uuid4().hex[:LOG_ID]}-{label}.log'
         err_path = out_path.with_name(out_path.stem + '.stderr.log')
         try:
             out = open(out_path, 'xb')

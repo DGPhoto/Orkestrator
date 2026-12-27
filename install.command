@@ -5,8 +5,6 @@
 
 here=${0%/*}
 [ "$here" = "$0" ] && here=.
-cd "$here" || exit 1
-here=$(pwd)
 url=https://www.python.org/downloads/
 
 finish() {
@@ -15,6 +13,24 @@ finish() {
     read -r answer || true
     exit "$1"
 }
+
+# macOS asks whether Terminal can use the Downloads or Desktop folder. After a "Don't Allow" nothing in
+# it can be read: say what to do instead of closing the window (V41).
+denied() {
+    echo
+    echo "This window cannot read the Orkestrator folder: $here"
+    echo "If macOS asked whether Terminal can access the folder and you did not allow it:"
+    echo "1. Open System Settings, Privacy & Security, Files and Folders."
+    echo "2. Turn on the folder (for example Downloads Folder) for Terminal."
+    echo "3. Double-click install.command again."
+    finish 1
+}
+
+cd "$here" 2>/dev/null || denied
+here=$(pwd)
+if [ -e "$here/install.py" ] && ! (: < "$here/install.py") 2>/dev/null; then
+    denied
+fi
 
 # Folders where the python.org installer and Homebrew put Python, even if not yet in PATH.
 extra=${ORCH_PYTHON_DIRS-/Library/Frameworks/Python.framework/Versions/Current/bin:/opt/homebrew/bin:/usr/local/bin}
