@@ -117,6 +117,24 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
     3. R04 a gruppi e la prima parte di R31;
     4. infine la restrizione dei task iniziati e il recupero dei conflitti.
 
+## Decisioni dell'operatore (28/12/2026)
+
+- **D23.** Il **menu interattivo resta sempre aperto** e diventa il punto di controllo: da lì si vedono **stato,
+  avanzamento, ETA, log e tutto il resto di ogni progetto**, e si danno istruzioni senza uscire. Note di Claude:
+  - **Panoramica** di tutti i progetti, aggiornata da sola ogni pochi secondi: stato, task in corso e fase,
+    avanzamento ed ETA, domande e approvazioni in attesa, quota degli agenti, ultimi errori.
+  - **Dettaglio di un progetto:** elenco dei task, log dell'attività che scorre dal vivo, report (V13), cronologia
+    delle review e delle domande.
+  - **Azioni dal menu**, con le stesse opzioni della riga di comando (parità di V10): rispondere alle domande,
+    approvare, pausa, ripresa e stop, nuovo task, priorità, interruzione e ripartenza di un task (D21), impostazioni.
+    Ogni azione nomina il progetto su cui agisce e finisce nel log come comando dell'operatore.
+  - **Il menu non è il motore:** chiuderlo non ferma il lavoro, riaprirlo riprende la vista. Più menu aperti insieme
+    sono sicuri: ogni menu resta sul progetto scelto (come corretto in V14) e le conferme nominano il progetto.
+  - L'aggiornamento della vista non blocca mai la tastiera e non perde una risposta che si sta scrivendo.
+  - Solo libreria standard: vista a schermo intero dove il terminale lo permette, altrimenti ripiego a testo
+    semplice (anche su Windows).
+  - Base già presente nella 4.0 rc2: `progress --watch` e `report` (V13), più progetti contemporanei (V14).
+
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
 - **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
@@ -146,7 +164,8 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   R24 pilota (Python incluso) e R25 minimo (controllo delle risorse), come da D9.
 - **B — integrazione più rapida:** R04 a gruppi, R13, R14, R16, riserva statica di R21; C61, C62, C64.
 - **C — configurazione sicura:** R06, R07, R03 (contratto delle capacità, anche per il planner esterno).
-- **D — operatività:** R08, R10, R12, R15, R09, resto di R11 e voci C59–C75 classificate 4.1.
+- **D — operatività:** R08, R10, R12, R15, R09, resto di R11, menu sempre aperto come punto di controllo (D23) e
+  voci C59–C75 classificate 4.1.
 - **Prodotto separato:** Project Planner (R01, R02), in parallelo, con rilascio proprio.
 - **4.2:** R21 dinamico, R22, R23, R26 (lavoratori remoti, D10).
 
