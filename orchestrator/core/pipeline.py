@@ -998,7 +998,8 @@ class Pipeline:
             if t.get('mandate_changed'):
                 return True  # the task changed: the same version is checked again
             if asked.get('step') in (STEP_PUBLISH, STEP_REVIEW, STEP_INTEGRATE):
-                t['step'] = asked['step']
+                if t['step'] == STEP_DEVELOP:  # otherwise an interrupted update was just adopted: it is checked first
+                    t['step'] = asked['step']
                 self.ctx.log.info('TASK', f'{tid}: {source} has no new version; work goes on with {sha[:12]}', task=tid,
                                   event='resumed')
                 return False
@@ -1290,13 +1291,15 @@ class Pipeline:
             raise Interrupted(f'{tid}: preparation of the checks interrupted by a stop')
         if pre and pre[-1]['exit'] != 0:
             t['validation'] = pre
+            if outside:
+                self.checks_refused(t, repo, g, f"The preparation of the checks failed on {head}: {pre[-1]['command']}")
             raise TaskBlocked('technical', f"Preparation of the checks failed: {pre[-1]['command']} (log {pre[-1]['log']})",
                               topic='check_setup_failed', command=pre[-1]['command'])
-        if pre and outside and not g.clean(repo):
-            changed = sorted({x for part in g.working_changes(repo) for x in part})
+        changed = self.changed_by_checks(repo, g, head) if pre and outside else None
+        if changed:
             t['validation'] = pre
-            self.checks_refused(t, 'The preparation of the checks changes files that must be part of the outside work: '
-                                + ', '.join(changed)[:1000])
+            self.checks_refused(t, repo, g, 'The preparation of the checks changes files that must be part of the outside work: '
+                                + changed, f'the preparation of the checks changes files: {changed}')
         if pre:
             paths, _ = g.changed(repo, perim, prune=False)
         before = fingerprint(repo, paths)
@@ -1322,7 +1325,7 @@ class Pipeline:
                               task=tid, event='validation_failed',
                               check={'name': failed.get('name'), 'command': str(failed['command'])[:500],
                                      'exit': failed.get('exit'), 'tail': str(failed.get('tail') or '')[-1500:]})
-            self.checks_refused(t, f'The checks failed on {head}')
+            self.checks_refused(t, repo, g, f'The checks failed on {head}')
         if not ok:
             failed = results[-1] if results else {'command': '-', 'log': ''}
             # Persist the residual failing IDs. A focused infrastructure
@@ -1353,6 +1356,10 @@ class Pipeline:
             return
         clear_progress(t)
         t.pop('failed_test_retry', None)
+        changed = self.changed_by_checks(repo, g, head) if outside else None
+        if changed:
+            self.checks_refused(t, repo, g, f'The checks passed on {head}, but they changed or left files that the project '
+                                f'does not ignore: {changed}', f'the checks changed or left files: {changed}')
         now, _ = g.changed(repo, perim, prune=False)
         if now != paths or fingerprint(repo, paths) != before:
             raise TaskBlocked('technical', 'The checks changed the files they had to check: look at the working copy', topic='checks_changed_files')
@@ -1380,6 +1387,8 @@ class Pipeline:
             t.pop('publish_journal', None)
         candidate = g.sha(repo)
         total = g.diff_paths(repo, t['base'], candidate)
+        if outside and not total:
+            self.nothing_left(t, candidate)
         if not total or any(not perim.allowed(x) or (repo / x).is_symlink() for x in total):
             raise TaskBlocked('technical', f'The whole change is empty or outside the allowed paths: {total[:20]}',
                               topic='out_of_scope' if total else 'no_result')
@@ -1399,9 +1408,26 @@ class Pipeline:
         self.note(t, f'candidate {candidate[:12]}')
         self.ctx.log.info('TASK', f'{tid}: candidate {candidate[:12]} published on {br}; review comes next', task=tid, event='published')
 
-    def checks_refused(self, t, reason):
-        t.update(step=STEP_DEVELOP, regate=False)
-        external.result(t, 'checks failed')
+    def nothing_left(self, t, sha):
+        """The same change was merged in the meantime: only a new version of the outside work can go on."""
+        t.update(step=STEP_DEVELOP, regate=False, validation_ok=False, validation_mandate=None)
+        external.result(t, 'no change left compared with the project')
+        self.unusable(t['delivery']['branch'], 'it contains no change compared with the project', sha)
+
+    @staticmethod
+    def changed_by_checks(repo, g, head):
+        """Names of the files that the checks of outside work changed, left or committed, or None."""
+        if g.sha(repo) == head and g.clean(repo):
+            return None
+        names = sorted({x for part in g.working_changes(repo, head) for x in part})
+        return ', '.join(names)[:1000] or 'only the version history'
+
+    def checks_refused(self, t, repo, g, reason, result='checks failed'):
+        """The outside work did not pass: the task waits for a new version, whatever the checks did to the copy."""
+        if g.branch(repo) == t['branch'] and g.sha(repo) != t['expected_head']:
+            g.run(repo, 'reset', '--hard', t['expected_head'])  # a check made a commit: it is not part of the version
+        t.update(step=STEP_DEVELOP, regate=False, validation_ok=False, validation_mandate=None)
+        external.result(t, result)
         raise TaskBlocked('human', reason, {'kind': 'delivery_checks', 'context': self.failed_checks(t)},
                           branch=t['delivery']['branch'])
 
@@ -1669,6 +1695,8 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             raise TaskBlocked('technical', 'The candidate does not contain the version that was taken', topic='working_copy')
         perim = self.perimeter(task)
         paths = g.diff_paths(repo, t['base'], t['expected_head'])
+        if delivery and not paths:
+            self.nothing_left(t, t['expected_head'])
         if not paths or any(not perim.allowed(x) or (repo / x).is_symlink() for x in paths):
             raise TaskBlocked('technical', f'{tid}: the change is empty or outside the allowed paths: {paths[:20]}',
                               topic='out_of_scope' if paths else 'no_result')

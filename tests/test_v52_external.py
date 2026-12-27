@@ -6,6 +6,7 @@ import sys
 import threading
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from helpers import Env, git, read_json, write_json  # noqa: I001  (sets up the test environment first)
@@ -15,6 +16,7 @@ from orchestrator.core import external
 from orchestrator.core.config import ConfigError, load_config
 from orchestrator.core.eventlog import read_events
 from orchestrator.core.gitops import Git
+from orchestrator.core.pipeline import Pipeline
 from orchestrator.core.plan import validate_plan
 from orchestrator.core.service import Job, Service
 from orchestrator.ui import commands
@@ -79,6 +81,14 @@ class ExternalCase(Env):
         for _ in range(6):
             svc.tick()
             if self.tstate(svc, 'T1')['step'] == step:
+                return
+        self.fail(self.tstate(svc, 'T1'))
+
+    def until_running(self, svc, step):
+        """Go on until this step has run and its result is not collected yet."""
+        for _ in range(6):
+            svc.tick()
+            if 'T1' in svc.jobs and svc.jobs['T1'].step == step:
                 return
         self.fail(self.tstate(svc, 'T1'))
 
@@ -258,7 +268,7 @@ class NewDelivery(ExternalCase):
         self.assertEqual((q['kind'], self.tstate(svc, 'T1')['status']), ('delivery_review', 'BLOCKED_HUMAN'))
         report = self.tstate(svc, 'T1')['delivery']['report']
         self.assertIn(report, q['problem'])
-        text = open(report, encoding='utf-8').read()
+        text = Path(report).read_text(encoding='utf-8')
         self.assertIn('Please rename the title.', text)
         self.assertIn(f'branch {SOURCE}, commit {first}', text)
         # A new commit alone changes nothing: a person must ask for it.
@@ -340,6 +350,121 @@ class NewDelivery(ExternalCase):
         self.assertIn('not authorized', self.control(svc, 'task-deliver', who='guest', task='T1')['error'])
 
 
+# Each word in src/a.txt makes the preparation or the check behave in its own way.
+PREPARE = ('import pathlib, sys; text = pathlib.Path("src/a.txt").read_text(); '
+           '"WRITES" in text and pathlib.Path("src/lock.txt").write_text("new"); '
+           'sys.exit("the manifest is not valid" if "INVALID" in text else 0)')
+UNTIDY = ('import pathlib, subprocess; text = pathlib.Path("src/a.txt").read_text(); '
+          '"LEAVES" in text and pathlib.Path("src/left.txt").write_text("x"); '
+          '"ELSEWHERE" in text and pathlib.Path("output.log").write_text("x"); '
+          '"CHANGES" in text and pathlib.Path("src/a.txt").write_text("changed"); '
+          '"COMMITS" in text and subprocess.check_call(["git", "-c", "user.name=check", "-c", "user.email=check", '
+          '"commit", "-q", "--allow-empty", "-m", "by a check"])')
+
+
+class ChecksThatCannotPass(ExternalCase):
+    """Failures caused by the outside work, other than a check that ends with an error."""
+
+    def project(self, **over):
+        data = super().project(**over)
+        data['validation']['pre_steps'] = [{'name': 'prepare', 'when_changed': ['src/a.txt'],
+                                            'command': [sys.executable, '-c', PREPARE]}]
+        data['validation']['steps'].append({'name': 'untidy', 'command': [sys.executable, '-c', UNTIDY]})
+        return data
+
+    def refused_then_corrected(self, text, *details):
+        """The question is about the outside work, --show knows the result, and a new version is enough to go on."""
+        bad = self.deliver(**{'src/a.txt': text})
+        svc = self.service()
+        self.run_ticks(svc, 4)
+        q = self.question(svc)
+        self.assertEqual(q['kind'], 'delivery_checks')
+        for part in details:
+            self.assertIn(part, q['context'])
+        t = self.tstate(svc, 'T1')
+        self.assertIn('check', t['delivery']['result'])
+        self.assertFalse(t['validation_ok'])
+        good = self.deliver(**{'src/a.txt': 'good'})
+        self.assertTrue(self.control(svc, 'task-deliver', task='T1')['ok'])
+        self.assertEqual(svc.questions.open_for('T1'), [])
+        self.run_ticks(svc)
+        t = self.tstate(svc, 'T1')
+        self.assertEqual((t['status'], self.remote_sha('dev')), ('DONE', good))
+        self.assertEqual([d['sha'] for d in t['deliveries']], [bad])
+        self.assertEqual(len(self.prompts('review')), 1)
+
+    def test_preparation_that_fails(self):
+        self.refused_then_corrected('INVALID', 'Failed check "prepare"', 'the manifest is not valid')
+
+    def test_preparation_that_changes_files(self):
+        self.refused_then_corrected('WRITES', 'src/lock.txt')
+
+    def test_check_that_leaves_a_file(self):
+        self.refused_then_corrected('LEAVES', 'src/left.txt')
+
+    def test_check_that_leaves_a_file_outside_the_task(self):
+        self.refused_then_corrected('ELSEWHERE', 'output.log')
+
+    def test_check_that_changes_a_file(self):
+        self.refused_then_corrected('CHANGES', 'src/a.txt')
+
+    def test_check_that_makes_a_commit(self):
+        self.refused_then_corrected('COMMITS', 'only the version history')
+
+    def test_a_request_during_the_step_that_fails_is_not_lost(self):
+        for text in ('INVALID', 'LEAVES'):
+            with self.subTest(text):
+                self.setUp()
+                self.deliver(**{'src/a.txt': text})
+                svc = self.service()
+                self.until_running(svc, 'publish')
+                good = self.deliver(**{'src/a.txt': 'good'})
+                self.assertEqual(self.control(svc, 'task-deliver', task='T1'), {'deferred': True})
+                self.run_ticks(svc)
+                self.assertEqual((self.tstate(svc, 'T1')['status'], self.remote_sha('dev')), ('DONE', good))
+                svc.release()
+
+
+class TechnicalQuestion(ExternalCase):
+    """A technical problem of the task: the new version replaces the answer."""
+
+    def blocked(self, during=None):
+        svc = self.service()
+        with patch.object(Pipeline, 'publish', side_effect=RuntimeError('unexpected')):
+            self.until_running(svc, 'publish')
+        if during:
+            during(svc)
+        svc.tick()
+        return svc
+
+    def test_a_new_version_closes_it(self):
+        svc = self.blocked()
+        self.assertEqual(self.question(svc)['kind'], 'technical_block')
+        good = self.deliver(**{'src/a.txt': 'two'})
+        self.assertTrue(self.control(svc, 'task-deliver', task='T1')['ok'])
+        self.assertEqual(svc.questions.open_for('T1'), [])
+        self.run_ticks(svc)
+        self.assertEqual((self.tstate(svc, 'T1')['status'], self.remote_sha('dev')), ('DONE', good))
+
+    def test_a_request_during_the_step_is_not_lost(self):
+        good = []
+
+        def during(svc):
+            good.append(self.deliver(**{'src/a.txt': 'two'}))
+            self.assertEqual(self.control(svc, 'task-deliver', task='T1'), {'deferred': True})
+        svc = self.blocked(during)
+        self.run_ticks(svc)
+        self.assertEqual((self.tstate(svc, 'T1')['status'], self.remote_sha('dev')), ('DONE', good[0]))
+
+    def test_what_a_new_version_does_not_settle(self):
+        mine = {'kind': 'technical_block', 'task': 'T1', 'topic': 'step_error'}
+        self.assertTrue(external.replaced_by_delivery(mine, 'T1'))
+        for other in (None, {**mine, 'task': None}, {**mine, 'topic': 'process_alive'}, {**mine, 'kind': 'approval'},
+                      {**mine, 'kind': 'service'}, {**mine, 'kind': 'quarantine'}, {**mine, 'kind': 'process_recovery'}):
+            with self.subTest(other):
+                self.assertFalse(external.replaced_by_delivery(other, 'T1'))
+
+
 class RequestAndRunningWork(ExternalCase):
     def test_a_request_during_a_step_waits_and_survives_a_restart(self):
         svc = self.service()
@@ -359,7 +484,7 @@ class RequestAndRunningWork(ExternalCase):
         self.until(svc, 'integrate')
         self.assertTrue(self.control(svc, 'approve', id='OK')['ok'])
         second = self.deliver(**{'src/a.txt': 'two'})
-        self.assertTrue(self.control(svc, 'task-deliver', task='T1')['ok'])
+        self.assertIn('must be given again', self.control(svc, 'task-deliver', task='T1')['message'])
         self.run_ticks(svc, 6)
         t = self.tstate(svc, 'T1')
         self.assertEqual((t['step'], t['candidate'], t['status']), ('integrate', second, 'READY'))
@@ -412,6 +537,31 @@ class ChangedBase(ExternalCase):
         self.assertEqual(len(self.prompts('review')), before + 1)
         self.assertEqual((self.content('src/a.txt'), self.content('src2/b.txt')), ('one', 'second'))
         self.assertEqual(self.remote_sha(SOURCE), t['delivery']['sha'])
+
+    def test_the_same_change_was_merged_in_the_meantime(self):
+        self.deliver('people/second', **{'src/a.txt': 'one'})
+        svc = self.ready_to_merge()
+        self.run_ticks(svc, 4)
+        q = self.question(svc)
+        self.assertEqual(q['kind'], 'delivery_unusable')
+        self.assertIn('no change', q['problem'])
+        self.assertIn('no change left', self.tstate(svc, 'T1')['delivery']['result'])
+
+    def test_a_request_after_an_interrupted_update_skips_no_check(self):
+        svc = self.ready_to_merge()
+        with patch.object(Pipeline, 'adopt_merge', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_ticks(svc, 3)
+        svc.release()
+        svc = self.service(approve=False)
+        self.assertIn('refresh_journal', self.tstate(svc, 'T1'))
+        before = len(self.prompts('review'))
+        self.assertTrue(self.control(svc, 'task-deliver', task='T1')['ok'])
+        self.run_ticks(svc, 5)
+        self.assertEqual(svc.questions.open_for('T1'), [])
+        self.assertEqual(len(self.prompts('review')), before + 1)
+        self.assertTrue(self.control(svc, 'approve', id='OK')['ok'])
+        self.run_ticks(svc)
+        self.assertEqual((self.tstate(svc, 'T1')['status'], self.checked()[-1]), ('DONE', self.remote_sha('dev')))
 
     def test_a_conflict_is_solved_outside(self):
         self.deliver('people/second', **{'src/a.txt': 'other'})

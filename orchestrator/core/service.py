@@ -2220,6 +2220,7 @@ class Service:
         kept = {k: v for k, v in got.items() if not (v.get('task') == tid and v.get('stage') == 'integrate')}
         if kept != got:
             self.store.put('approvals.json', kept)
+        return kept != got
 
     def cmd_deliver(self, tid, who):
         """Take the present version of the source branch of an outside task (V52). While a step is running the
@@ -2243,17 +2244,19 @@ class Service:
             return {'ok': False, 'error': f'{tid} is being merged'}
         q = self.questions.get((t.get('blocked') or {}).get('question'))
         blocked = t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED)
-        if blocked and (q is None or q.get('kind') not in external.QUESTIONS):
+        if blocked and not external.replaced_by_delivery(q, tid):
             return {'ok': False, 'error': f"{tid} waits for the answer to {q['id'] if q else 'a question'}: answer that question first"}
         external.request(t, who, iso(self.clock.now()))
         t.update(status=READY, step=STEP_DEVELOP, blocked=None)
         t.pop('waiting_reason', None)
-        t['counters']['errors'] = 0
-        self.drop_merge_approvals(tid)
+        for k in ('errors', 'agent_errors', 'protocol_errors'):
+            t['counters'][k] = 0
+        dropped = self.drop_merge_approvals(tid)
         self.store.save_task(t)
         if blocked and q['status'] == OPEN:
             self.questions.withdraw(q['id'], f'A new version was asked by {who}')
-        return {'ok': True, 'message': f"the present version of {external.source_branch(task)} will be taken for {tid}"}
+        return {'ok': True, 'message': f"the present version of {external.source_branch(task)} will be taken for {tid}"
+                + ('. The approval of its merge must be given again' if dropped else '')}
 
     @staticmethod
     def _git_pending(t):

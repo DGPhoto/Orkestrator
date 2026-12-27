@@ -143,6 +143,16 @@ def result(t, text, report=None):
             t['delivery']['report'] = str(report)
 
 
+def replaced_by_delivery(q, tid):
+    """True if asking for a new version also settles the question that holds the task: the questions above, and any
+    technical problem of this task alone, because the new version starts from zero. Never an approval, a service, a
+    quarantined branch or a program that is still running."""
+    if not q:
+        return False
+    return q.get('kind') in QUESTIONS or (q.get('kind') == 'technical_block' and q.get('task') == tid
+                                          and q.get('topic') != 'process_alive')
+
+
 def request(t, who, at):
     """A person asked for a new version. ``step``: where the task goes on if there is none."""
     earlier = t.get('delivery_request') or {}
