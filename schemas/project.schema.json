@@ -361,7 +361,25 @@
       "type": "object"
     },
     "notifications": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": ["object", "null"],
+          "description": "V53. Notifications by email, off by default. The password is never here: ork email setup keeps it outside the project, or set the environment variable ORCH_SMTP_PASSWORD.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "default": false},
+            "level": {"enum": ["INFO", "WARN", "ERROR"], "default": "WARN", "description": "Events of this level and of the more serious ones are sent."},
+            "server": {"type": "string", "description": "Name of the SMTP server."},
+            "port": {"type": ["integer", "null"], "minimum": 1, "maximum": 65535, "description": "Default: 587 with starttls, 465 with tls."},
+            "security": {"enum": ["starttls", "tls"], "default": "starttls"},
+            "user": {"type": "string", "description": "User name for the server; empty: no sign-in."},
+            "from": {"type": "string"},
+            "to": {"type": "array", "items": {"type": "string"}},
+            "group_minutes": {"type": "number", "minimum": 1, "maximum": 1440, "default": 15, "description": "An equal event is not sent again before this time; then one summary says how many times it happened."}
+          }
+        }
+      }
     },
     "monitoring": {
       "type": "object",

@@ -31,6 +31,8 @@ CATALOG = {
     'develop_start': ('INFO', 'Work started.'),
     'develop_timeout': ('WARN', 'Time ran out. Saved work will resume later.'),
     'discarded': ('WARN', 'Changes outside the allowed files were discarded.'),
+    'email_failed': ('WARN', 'The notification emails cannot be sent. The work goes on. Check with: ork email test'),
+    'email_restored': ('OK', 'The notification emails are sent again.'),
     'gate': ('WARN', 'The reviewer requested changes.'),
     'gate_publish_failed': ('WARN', 'The review result could not be shared.'),
     'integrated': ('OK', 'Finished and merged.'),
@@ -279,7 +281,7 @@ def describe(record, tz=None, word='task'):
             n = int(count.group(1))
             phrase = (f'The files in the project folder ({n}) were saved as the first version.' if n
                       else 'The project folder is empty: the project starts from zero.')
-    elif event in ('config_reload_rejected', 'mode_note'):
+    elif event in ('config_reload_rejected', 'mode_note', 'email_failed'):
         phrase = str(data.get('summary') or phrase)
     elif event == 'step_start':
         phrase = {

@@ -21,7 +21,8 @@ in view. Every check is repeated just before the action it protects, because the
 while the person answers (V32; the rules on files are in ``project_files.py``). Then the wizard
 writes the instance folder (project.json, an empty plan.json, English instruction templates),
 checks the settings with the engine's own validation and makes the new project the default one. At the
-end it offers to stop the previous project, if it is still working, and to describe the first task.
+end it offers to stop the previous project, if it is still working, to describe the first task and to set the
+notification emails (V53, see ``emails.py``).
 
 With ``--name`` the wizard asks nothing (scripts and tests): every choice comes from the options
 and every confirmation needs ``--yes`` (``--publish-files`` to put files online,
@@ -45,7 +46,7 @@ from ..core.procs import cmd_command
 from ..core.roles import canonical_role
 from ..core.storage import ENGINE_IDENTITY, folder_name, scan
 from ..core.util import OrchestratorError
-from . import commands, gitobjects, home, project_files, updates
+from . import commands, emails, gitobjects, home, project_files, updates
 from .activity import check_reason, useful_lines
 from .commands import GIT_FIX, GIT_FIX_DEFAULT, Stop, engine_state, one_line, others_running, project_name
 from .project_files import LinkFound, inside, plain_error, shown_names, typed_path
@@ -1590,6 +1591,21 @@ class Wizard:
             self.say(f'The task was not saved: {plain_error(ex) if isinstance(ex, OSError) else ex}', 'WARN')
         return bool(commands.tasks_to_approve(instance))
 
+    def offer_emails(self, here=''):
+        """Offer to set the notification emails. The project exists: nothing here can undo it."""
+        if self.scripted:
+            return
+        instance = self.answers['instance']
+        try:
+            self.say('')
+            if self.yes_no('Do you want to receive an email when this project needs you? You can also do it later with: '
+                           f'ork email setup{here}.'):
+                emails.ask_and_save(self.ctx, instance, {}, self.io)
+        except (EOFError, KeyboardInterrupt):
+            self.say('')
+        except Stop as ex:
+            self.say(f'{ex} Your project is ready; set the emails later with: ork email setup{here}', 'WARN')
+
     def finished(self, dest):
         """Everything after the creation. Whatever happens here, the project was created."""
         self.told = True
@@ -1627,11 +1643,13 @@ class Wizard:
         start = f'Start working: ork start{here}' + (' (or menu choice 1).' if default else '')
         if not self.scripted and self.first_task():
             self.say(f'Next step: {start[0].lower()}{start[1:]}')
+            self.offer_emails(here)
             return 0
         self.say('Next steps:')
         self.say(f'  1. Describe the first piece of work: ork task add{here}'
                  + (' (or ork menu, then choice 6, New task).' if default else ''))
         self.say(f'  2. {start}')
+        self.offer_emails(here)
         return 0
 
 

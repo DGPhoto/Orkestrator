@@ -5,6 +5,7 @@
   ork log [--lines N] [--no-follow]               ork answer Q-007 "text" | --file FILE
   ork menu                                        numbered menu (also: ork alone, in a terminal)
   ork task add                                    describe a new task, step by step (same as menu choice 6)
+  ork email [setup | test | on | off]             notifications by email (V53, see emails.py)
   ork task deliver T1 [--show]                    take the new version of work done outside, or show its review (V52)
   ork new-project [--name N --storage S --project-dir D --github-url U --yes ...]
                                                   create a project step by step (V06, see wizard.py)
@@ -17,6 +18,7 @@ never start a real engine, terminal or AI assistant.
 import argparse
 import difflib
 import errno
+import getpass
 import json
 import os
 import re
@@ -106,6 +108,18 @@ class System:
     @property
     def settings(self):
         return home.settings_path(self.platform, self.env, self.home)
+
+    def read_password(self, prompt):
+        """One line that is not shown while it is typed, and never written again (V53)."""
+        if self.stdin is None or self.output_closed:
+            raise EOFError
+        if self.stdin is sys.stdin and self.stdin.isatty():
+            return getpass.getpass(prompt)
+        self.write(prompt)
+        line = self.stdin.readline()
+        if not line:
+            raise EOFError
+        return line.rstrip('\r\n')
 
     def write(self, text, level=None, err=False, end='\n'):
         stream = self.stderr if err else self.stdout
@@ -1169,7 +1183,9 @@ def cmd_status(a, ctx):
 
     # At most STATUS_LINES lines in all: beyond the room left, the AI services are grouped in one line.
     others = others_running(instance, ctx)
-    room = STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others)
+    from .emails import status_line
+    emails = status_line(instance, _read(instance / 'project.json', {}))
+    room = max(1, STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others) - bool(emails))
     problems = []
     for sid, s in sorted(_read(instance / 'state' / 'services.json', {}).items()):
         if not isinstance(s, dict) or s.get('status') in (None, 'AVAILABLE'):
@@ -1201,6 +1217,8 @@ def cmd_status(a, ctx):
     error = (last_error(instance) or (problem and 'not enough free space on the disk, see the first line')
              or (sudden and 'the last run ended suddenly, see the first line'))
     ctx.write(f'Last error: {error}' if error else 'Last error: none', 'ERROR' if error else None)
+    if emails:
+        ctx.write(emails, 'WARN')
     if others:
         ctx.write(others_note(others), 'WARN')
     return 0
@@ -1329,6 +1347,9 @@ def doctor_checks(ctx, instance=None, project_error=None):
         secrets = secret_env_names(ex)
         if secrets:
             yield 'ERROR', SECRET_ENV_PROBLEM.format(names=', '.join(secrets)), SECRET_ENV_FIX
+        if 'notifications.email.password' in getattr(ex, 'fields', ()):     # V53
+            yield 'ERROR', 'The password of the notification emails is written in the project settings.', \
+                'Remove it from there, then type: ork email setup (it is saved outside the project).'
         yield from doctor.disk_checks(ctx, instance)
         return
     yield 'OK', 'Project settings are valid', None
@@ -1347,6 +1368,8 @@ def doctor_checks(ctx, instance=None, project_error=None):
         if program and not _available(ctx, program):
             yield 'ERROR', f'The AI assistant "{aid}" needs the program "{program}", which was not found.', \
                 PROGRAM_FIX.get(program) or PROGRAM_FIX_DEFAULT.format(path=instance / 'project.json')
+    from . import emails
+    yield from emails.checks(ctx, instance, cfg.data)
     if (cfg.data.get('storage') or {}).get('mode', 'github') != 'github':
         return
     env = {**ctx.env, 'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never'}
@@ -1423,6 +1446,9 @@ HELP_UPDATES = """New versions of Orkestrator:
   ork update          Look for a new version and install it now (--check: only look)
   ork settings        Show or change the automatic updates
                       (--auto-update on|off --update-channel stable|preview)
+Notifications by email (docs/V4-V53.md):
+  ork email           Show the settings (setup: set them, step by step; test: send a test email;
+                      on, off: turn the emails on or off)
 Work done outside Orkestrator, by people or other tools (docs/V4-V52.md):
   ork task deliver T1 Take the new version from the branch of the task T1, then check and review it
                       (--show: show the versions already taken and the last review)
@@ -1447,6 +1473,7 @@ ABOUT = {
             'outside Orkestrator (deliver).',
     'update': 'Look for a new version of Orkestrator and install it now.',
     'settings': 'Show or change the automatic updates.',
+    'email': 'Receive an email when something happens in your project: set it up, try it, turn it on or off.',
 }
 
 
@@ -1544,6 +1571,11 @@ def cmd_settings(a, ctx):
     return run(a, ctx)
 
 
+def cmd_email(a, ctx):
+    from .emails import cmd_email as run
+    return run(a, ctx)
+
+
 def cmd_new_project(a, ctx):
     from .wizard import cmd_new_project as run_wizard
     return run_wizard(a, ctx)
@@ -1554,7 +1586,7 @@ COMMANDS = {
     'log': cmd_log, 'questions': cmd_questions, 'answer': cmd_answer, 'doctor': cmd_doctor,
     'version': cmd_version, 'help': cmd_help,
     'menu': cmd_menu, 'new-project': cmd_new_project, 'task': cmd_task,
-    'update': cmd_update, 'settings': cmd_settings,
+    'update': cmd_update, 'settings': cmd_settings, 'email': cmd_email,
 }
 # Planned for 4.0 rc2: they are recognised, so the answer is clear (V40).
 LATER = {'progress': not_available('"ork progress"'), 'report': not_available('"ork report"')}
@@ -1603,6 +1635,8 @@ def parser():
     sp.add_argument('--auto-update', choices=('on', 'off'), help='install the new versions automatically, or not')
     sp.add_argument('--update-channel', choices=('stable', 'preview'),
                     help='which versions: only finished ones, or also previews')
+    from . import emails
+    emails.add_options(add('email'))
     from .wizard import add_options
     add_options(add('new-project'))
     sp = add('task')

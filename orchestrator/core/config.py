@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from .util import OrchestratorError, safe_name
-from . import external, modes
+from . import email_notify, external, modes
 from . import storage as _storage
 from .plan import AUTONOMY_LEVELS
 from .roles import AUTHOR, EARLIER_AUTHOR, ROLE_NAMES, canonical_keys, canonical_role, two_names
@@ -323,6 +323,9 @@ class ProjectConfig:
         """Configurazione da registrare all'avvio: nessun valore di variabili d'ambiente."""
         d = copy.deepcopy(self.data)
         d.get('env', {}).pop('set', None)
+        email = d['notifications'].get('email')
+        if isinstance(email, dict):     # V53: no address of a person in the log
+            d['notifications']['email'] = {k: email[k] for k in ('enabled', 'level') if k in email}
         return d
 
     def instructions_path(self, role, mode):
@@ -603,6 +606,7 @@ class ProjectConfig:
         labels = d['review']['verdict_labels']
         if set(labels) != set(VERDICTS) or len(set(labels.values())) != len(VERDICTS):
             errors.append('review.verdict_labels: a different label for each verdict')
+        errors.extend(email_notify.problems(d['notifications'].get('email')))
         humans = d['governance']['humans']
         for hid in humans:
             if not _ID.match(hid):

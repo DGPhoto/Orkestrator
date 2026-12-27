@@ -23,6 +23,7 @@ from . import diskspace
 from . import external, modes
 from .config import ConfigError, ReloadBlocked, load_config
 from .diskspace import is_disk_full
+from .email_notify import EmailNotices
 from .eventlog import LEVELS, EventLog, read_events
 from .gitops import GitError, IntegrityError, StopRequested
 from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
@@ -144,6 +145,8 @@ class Service:
         self.log, self.store, self.services, self.questions = log, store, services, questions
         self.svc, self.plan, self._adapters = svc, plan, {}
         self.pipeline = Pipeline(self)
+        self.mail = EmailNotices(self)       # V53: inactive without notifications.email
+        self.log.listeners.append(self.mail.listen)
         # V05: inattivo senza `storage` in project.json. The way to find Google Drive belongs to this
         # computer, not to the project: a second read keeps it.
         self.storage = Storage(self, getattr(getattr(self, 'storage', None), 'detector', None))
@@ -738,6 +741,7 @@ class Service:
         if self._unsaved:
             self._if_space(self._save_finished)
         self._if_space(self.drain_accounting)
+        self.mail.close()
         # A stopped engine holds nothing back: the lines about waiting tasks would no longer be true.
         self.svc.pop('waiting_tasks', None)
         self.svc.pop('disk_low', None)
@@ -969,6 +973,7 @@ class Service:
         self._if_space(lambda: self.process_control(only_stop=True))
         self._if_space(self.reap)
         self._if_space(self.update_status)
+        self.mail.flush()
         self.heartbeat()
         self._if_space(self.save_svc)
 
@@ -1090,6 +1095,7 @@ class Service:
             # (le approvazioni restano visibili nel menu e in `ork questions`).
             pass
         self.update_status()
+        self.mail.flush()
         self.heartbeat()
         self.reports()
         self.save_svc()
@@ -1715,7 +1721,8 @@ class Service:
                     st, reason = SVC_IDLE, 'no task can start now'
         waiting = [f'{tid} {why}' for tid, why in self.waiting_tasks().items()]
         self.svc['status'] = st
-        self.svc['status_reason'] = '\n  '.join([reason] + waiting)  # `status` prints it: one line per task
+        notes = waiting + ([self.mail.problem] if self.mail.problem else [])
+        self.svc['status_reason'] = '\n  '.join([reason] + notes)  # `status` prints it: one line per task
         # An engine that stays idle writes again only when what it waits for has changed.
         news = st == SVC_IDLE and waiting and waiting != self.svc.get('waiting_tasks')
         # The person can end their own pause while the disk is still full: say why work does not continue.
@@ -1746,6 +1753,7 @@ class Service:
                     and s.get('alarmed_since') != s.get('since')):
                 s['alarmed_since'] = s.get('since')
                 self.services.save()
+                self.mail.add('service_long_wait', agent=sid)
                 self.notify('service_requires_human', f"wait:{sid}:{s.get('since')}", f'{sid} has been waiting for more than {alarm_h} hours. Check it with: ork status')
 
     def used_services(self):

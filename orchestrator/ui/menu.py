@@ -448,9 +448,12 @@ class Menu:
         policy = updates.read_policy(self.ctx.engine)
         if policy:
             self.say('Automatic updates of Orkestrator (all projects): ' + updates.policy_text(policy))
+        from . import emails
+        self.say(emails.describe(emails.current(cfg.data))[0].partition(' Turn')[0])
         while True:
             choice = self.read('Type 1 to change how much Orkestrator asks you, '
                                + ('2 to change the automatic updates, ' if policy else '')
+                               + '3 to set the notification emails, '
                                + 'or press Enter to go back: ')
             if not choice:
                 return 0
@@ -458,6 +461,8 @@ class Menu:
                 return self.change_autonomy(instance, level)
             if choice == '2' and policy:
                 return self.change_updates(policy)
+            if choice == '3':
+                return emails.ask_and_save(self.ctx, instance, cfg.data, self)
             self.say(f'"{one_line(choice, 40)}" is not a choice here.', 'ERROR')
 
     def change_updates(self, policy):
