@@ -20,7 +20,7 @@ from typing import NamedTuple
 from ..adapters import make_adapter
 from ..adapters.provider_limits import describe
 from . import diskspace
-from . import modes
+from . import external, modes
 from .config import ConfigError, ReloadBlocked, load_config
 from .diskspace import is_disk_full
 from .eventlog import LEVELS, EventLog, read_events
@@ -438,10 +438,10 @@ class Service:
         self._last_report = 0.0
 
     def check_plan(self, new_plan):
+        done = [tid for tid, s in self.store.tasks().items() if s.get('status') == DONE]
         errors, warnings = validate_plan(new_plan, self.config, self.config.data['workers']['development'],
-                                         previous=self.plan)
+                                         previous=self.plan, done=done)
         if self.plan:
-            done = [tid for tid, s in self.store.tasks().items() if s.get('status') == DONE]
             errors += compare_revisions(self.plan, new_plan, done)
             # Un task avviato non può cambiare repository o branch: il lavoro parziale vive lì.
             old = tasks_by_id(self.plan)
@@ -451,6 +451,8 @@ class Service:
                     for f in ('repository', 'integration_branch', 'development_branch'):
                         if old[tid].get(f) != n.get(f):
                             errors.append(f'{tid} has started: {f} cannot change')
+                    if external.is_external(old[tid]) != external.is_external(n) and s.get('status') != DONE:
+                        errors.append(f'{tid} has started: it cannot change between an AI author and an outside source (add a new task)')
                     removed = set(old[tid].get('allowed_paths', [])) - set(n.get('allowed_paths', []))
                     if removed and s.get('status') != DONE:
                         errors.append(f"{tid} has started: its allowed paths can only grow (removed {sorted(removed)}), or partial work would be discarded")
@@ -827,7 +829,8 @@ class Service:
     def check_reload(self, candidate):
         """Checks that need more than project.json: the installed plan, the adapters, the instructions files."""
         if self.plan is not None:
-            errors, _ = validate_plan(self.plan, candidate, candidate.data['workers']['development'])
+            done = [tid for tid, s in self.store.tasks().items() if s.get('status') == DONE]
+            errors, _ = validate_plan(self.plan, candidate, candidate.data['workers']['development'], done=done)
             if errors:
                 raise ReloadBlocked('The installed plan does not fit these settings: ' + '; '.join(errors))
         for aid, agent in candidate.agents.items():
@@ -852,7 +855,8 @@ class Service:
         if roles_changed:
             for t in self.store.tasks().values():
                 # Work of an earlier version has no author recorded: until now it was of the author in charge.
-                if t.get('started') and t.get('status') != DONE and not t.get('developed_by'):
+                if (t.get('started') and t.get('status') != DONE and not t.get('developed_by')
+                        and not external.is_external(self.task(t['id']))):
                     t['developed_by'] = old.role_agent('author')
                     self.store.save_task(t)
         self.config = candidate
@@ -1104,6 +1108,11 @@ class Service:
         lim.update(self.svc.get('budget_overrides') or {})
         return lim
 
+    @staticmethod
+    def _acquires(job):
+        """The step only takes a version of outside work: no AI and no author slot (V52)."""
+        return job.step == STEP_DEVELOP and external.is_external(job.task)
+
     def budget_reason(self, step):
         """Limite raggiunto per un passo che consuma agenti (None se si può procedere)."""
         found = self._budget(step)
@@ -1123,7 +1132,7 @@ class Service:
         if lim.get('reviews') is not None and step == STEP_REVIEW and scope.get('reviews', 0) + sum(j.step == STEP_REVIEW for j in self.jobs.values()) >= lim['reviews']:
             return f"limit of {lim['reviews']} reviews reached", f"the limit of {lim['reviews']} reviews is reached"
         sessions = scope.get('sessions', 0) if scope is w else sum((c.get('sessions') or {}).values())
-        if lim.get('agent_sessions') is not None and sessions + sum(j.step in AGENT_STEPS for j in self.jobs.values()) >= lim['agent_sessions']:
+        if lim.get('agent_sessions') is not None and sessions + sum(j.step in AGENT_STEPS and not self._acquires(j) for j in self.jobs.values()) >= lim['agent_sessions']:
             return (f"limit of {lim['agent_sessions']} sessions reached",
                     f"the limit of {lim['agent_sessions']} AI sessions is reached")
         if lim.get('cost_usd') is not None and scope.get('cost_usd', 0.0) >= lim['cost_usd']:
@@ -1250,7 +1259,7 @@ class Service:
                 return
             running_steps = [j.step for j in self.jobs.values()]
             hold = (self.blocking_reason(task, s, step, states, anc, running_steps, workers, probe)
-                    or self.quota_hold(s, step, probe))
+                    or (None if external.is_external(task) else self.quota_hold(s, step, probe)))
             yield tid, task, s, step, hold
 
     def waiting_tasks(self, states=None):
@@ -1332,9 +1341,12 @@ class Service:
 
     def _step_lane(self, task, step, running_steps, workers):
         """Hold se i posti per questo tipo di passo sono occupati."""
-        if step == STEP_DEVELOP:
+        if step == STEP_DEVELOP and external.is_external(task):
+            if any(self._acquires(j) for j in self.jobs.values()):
+                return Hold('busy', 'another version is being taken', 'waits: the version of another task is being taken')
+        elif step == STEP_DEVELOP:
             limit = int(workers.get('development', 1))
-            if running_steps.count(step) >= limit:
+            if running_steps.count(step) - sum(self._acquires(j) for j in self.jobs.values()) >= limit:
                 return Hold('busy', 'development workers busy', f'waits for a free development slot (limit: {limit})')
         elif step == STEP_PUBLISH:
             limit = int(workers.get('validation', 1))
@@ -1368,8 +1380,8 @@ class Service:
         if self.quarantined(rid, ib):
             return Hold(WAITING_SERVICE, f'branch {ib} in quarantine',
                         f'waits: branch {ib} must be checked first, see the open questions')
-        role = AGENT_STEPS.get(step)
-        agent = self.pipeline.agent_for(step, s)
+        agent = self.pipeline.agent_for(step, s, task)
+        role = AGENT_STEPS.get(step) if agent else None
         step_lane = self._step_lane(task, step, running_steps, workers)
         agent_lane = self._agent_lane(agent)
         unverified = None
@@ -1443,7 +1455,7 @@ class Service:
     # ------------------------------------------------------------------ esecuzione
     def launch(self, task, s, step):
         tid = task['id']
-        agent = self.pipeline.agent_for(step, s)
+        agent = self.pipeline.agent_for(step, s, task)
         if agent:
             self.services.note_attempt(agent)
         if not s.get('started') and 'autonomy' not in s:
@@ -1459,7 +1471,8 @@ class Service:
         job.extra['service_generations'] = {sid: self.services.get(sid).get('generation', 0)
                                             for sid in (agent, f"network:{task['repository']}") if sid}
         self.jobs[tid] = job
-        self.log.info('SCHEDULER', f'{tid}: step {step} started' + (f' with {agent}' if agent else ''), task=tid, agent=agent, event='step_start', step=step)
+        self.log.info('SCHEDULER', f'{tid}: step {step} started' + (f' with {agent}' if agent else ''), task=tid, agent=agent, event='step_start',
+                      step='acquire' if self._acquires(job) else step)
         if self.inline:
             self._run_job(job)
         else:
@@ -1508,7 +1521,7 @@ class Service:
         tid = task['id']
         kind, ex = job.outcome
         dur = self.clock.monotonic() - job.started
-        key = SECONDS_KEY.get(job.step)
+        key = None if self._acquires(job) else SECONDS_KEY.get(job.step)
         if key:
             self.count(key, dur)
         t['job'] = None
@@ -1589,7 +1602,8 @@ class Service:
                 self.block(t, 'technical', f'Error in the step {job.step}: {type(ex).__name__}: {ex}', {
                     'context': detail[-3000:], 'topic': 'missing_program' if isinstance(ex, CommandNotFound) else 'step_error',
                     'values': {'program': str(ex).removeprefix('Program not found: ').split('. Check', 1)[0],
-                               'step': STEP_WORDS.get(job.step)}}, save=False)
+                               'step': 'while a version of the outside work was being taken' if self._acquires(job)
+                               else STEP_WORDS.get(job.step)}}, save=False)
             else:
                 t['status'] = READY
         if job.agent and agent_ok and kind not in ('interrupted',):
@@ -2001,6 +2015,9 @@ class Service:
         if cmd == 'task-redevelop':
             need(op)
             return self.cmd_redevelop(a['task'], a.get('reason'), who)
+        if cmd == 'task-deliver':
+            need(op)
+            return self.cmd_deliver(a['task'], who)
         if cmd == 'task-complete-manual':
             need(op)
             t = self.task(a['task'])
@@ -2055,6 +2072,9 @@ class Service:
             return {'ok': False, 'error': f"{who!r} cannot answer this question. Use --as with the recipient ({q['recipient']}), an identity with that role, or an operator."}
         if q.get('storage') and parse_choice(a.get('text')) is None:
             return {'ok': False, 'error': 'Answer with 1 (import my changes), 2 (discard my changes) or 3 (pause).'}
+        if q.get('kind') in external.QUESTIONS and action is None:
+            # Other words could mean "not yet": a version is taken only when a person clearly asks for it.
+            return {'ok': False, 'error': 'The answer to this question must be the number of one of the choices.'}
         if action == PAUSE and not self.config.is_operator(who):
             raise RoleDenied(self.config.role_error(who, self.config.data['governance']['operator_roles']))
         affected = set(q.get('blocked_tasks') or [])
@@ -2141,6 +2161,9 @@ class Service:
                 if action == HOLD:
                     self.hold_task(t)
                     continue
+                if q.get('kind') in external.QUESTIONS and action in external.TAKES_VERSION:
+                    external.request(t, who, q['answered_at'])
+                    self.drop_merge_approvals(tid)
                 t['last_block'] = t.get('blocked')
                 t['step'] = (t.get('blocked') or {}).get('resume_step') or t.get('step') or STEP_DEVELOP
                 t['blocked'] = None
@@ -2191,6 +2214,47 @@ class Service:
         held = t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL)
         return q if held and q and q['status'] == OPEN and q.get('kind') == 'integration_conflict' else None
 
+    def drop_merge_approvals(self, tid):
+        """An approval of the merge was given for the version seen then, never for the next one (V52)."""
+        got = self.store.get('approvals.json', {})
+        kept = {k: v for k, v in got.items() if not (v.get('task') == tid and v.get('stage') == 'integrate')}
+        if kept != got:
+            self.store.put('approvals.json', kept)
+
+    def cmd_deliver(self, tid, who):
+        """Take the present version of the source branch of an outside task (V52). While a step is running the
+        request stays in its folder, so that neither a stop nor a restart can lose it."""
+        task = self.task(tid)
+        if not task:
+            return {'ok': False, 'error': 'the task does not exist'}
+        if not external.is_external(task):
+            return {'ok': False, 'error': f'{tid} has no outside source: its work is done by the AI author'}
+        if task.get('status', 'approved') != 'approved':
+            return {'ok': False, 'error': f'{tid} is not approved to run: reactivate the task first'}
+        t = self.store.task(tid) or new_task_state(tid)
+        if t.get('status') == DONE:
+            return {'ok': False, 'error': f'{tid} is already completed'}
+        if tid in self._process_holds:
+            return {'ok': False, 'error': 'Earlier processes of this task have not ended yet: try again later'}
+        if tid in self.jobs:
+            self._held.add(tid)
+            return {'ok': True, 'deferred': True}
+        if t.get('integration_journal'):
+            return {'ok': False, 'error': f'{tid} is being merged'}
+        q = self.questions.get((t.get('blocked') or {}).get('question'))
+        blocked = t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED)
+        if blocked and (q is None or q.get('kind') not in external.QUESTIONS):
+            return {'ok': False, 'error': f"{tid} waits for the answer to {q['id'] if q else 'a question'}: answer that question first"}
+        external.request(t, who, iso(self.clock.now()))
+        t.update(status=READY, step=STEP_DEVELOP, blocked=None)
+        t.pop('waiting_reason', None)
+        t['counters']['errors'] = 0
+        self.drop_merge_approvals(tid)
+        self.store.save_task(t)
+        if blocked and q['status'] == OPEN:
+            self.questions.withdraw(q['id'], f'A new version was asked by {who}')
+        return {'ok': True, 'message': f"the present version of {external.source_branch(task)} will be taken for {tid}"}
+
     @staticmethod
     def _git_pending(t):
         return any(t.get(key) for key in ('publish_journal', 'refresh_journal', 'integration_journal'))
@@ -2203,6 +2267,8 @@ class Service:
             return {'ok': False, 'error': 'a reason is required'}
         if task.get('status') in ('manual', 'proposed'):
             return {'ok': False, 'error': 'this task cannot be run'}
+        if who and external.is_external(task):
+            return {'ok': False, 'error': f'the work of {tid} is done outside: when its new version is ready, use task deliver'}
         if tid in self._process_holds:
             return {'ok': False, 'error': 'earlier processes may still be running'}
         t = self.store.task(tid) or new_task_state(tid)

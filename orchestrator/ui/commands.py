@@ -5,6 +5,7 @@
   ork log [--lines N] [--no-follow]               ork answer Q-007 "text" | --file FILE
   ork menu                                        numbered menu (also: ork alone, in a terminal)
   ork task add                                    describe a new task, step by step (same as menu choice 6)
+  ork task deliver T1 [--show]                    take the new version of work done outside, or show its review (V52)
   ork new-project [--name N --storage S --project-dir D --github-url U --yes ...]
                                                   create a project step by step (V06, see wizard.py)
 
@@ -31,6 +32,7 @@ from ..core import modes
 from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, STRUCTURE_ERRORS, ConfigError, IdentityError,
                            ModeNotUsable, load_config)
 from ..core.diskspace import WHAT_TO_DO, free_bytes, low_text, min_free
+from ..core.external import is_external, source_branch
 from ..core.questions import ONLY_CHOICES, resolve, upgrade
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
@@ -1421,6 +1423,9 @@ HELP_UPDATES = """New versions of Orkestrator:
   ork update          Look for a new version and install it now (--check: only look)
   ork settings        Show or change the automatic updates
                       (--auto-update on|off --update-channel stable|preview)
+Work done outside Orkestrator, by people or other tools (docs/V4-V52.md):
+  ork task deliver T1 Take the new version from the branch of the task T1, then check and review it
+                      (--show: show the versions already taken and the last review)
 More about one command: ork COMMAND --help, for example: ork start --help"""
 
 # One line for each command, in "ork COMMAND --help".
@@ -1438,7 +1443,8 @@ ABOUT = {
     'help': 'Show all the commands.',
     'menu': 'Open the menu with numbered choices.',
     'new-project': 'Create a new project, step by step. With --name nothing is asked.',
-    'task': 'Describe a new task, step by step, and add it to the plan.',
+    'task': 'Describe a new task, step by step, and add it to the plan (add), or take the new version of a task done '
+            'outside Orkestrator (deliver).',
     'update': 'Look for a new version of Orkestrator and install it now.',
     'settings': 'Show or change the automatic updates.',
 }
@@ -1476,8 +1482,50 @@ def cmd_menu(a, ctx):
     return run_menu(a, ctx)
 
 
+def show_deliveries(ctx, instance, task):
+    """The versions taken for an outside task and the last review, for the person who does the work (V52)."""
+    state = _read(instance / 'state' / 'tasks' / f"{task['id']}.json", {})
+    ctx.write(f"Task {task['id']} \"{task.get('title') or ''}\", work done on the branch {source_branch(task)}")
+    versions = [d for d in [*(state.get('deliveries') or []), state.get('delivery')] if isinstance(d, dict)]
+    if not versions:
+        ctx.write('No version was taken yet.')
+    for d in versions:
+        ctx.write(f"  {d.get('n')}. {d.get('sha')} from {d.get('branch')}, taken {_when(d.get('at'), ctx)}: "
+                  f"{d.get('result') or 'not finished yet'}")
+    report = next((d['report'] for d in reversed(versions) if d.get('report')), None)
+    if report:
+        ctx.write('')
+        ctx.write(f'Last review ({report}):')
+        try:
+            ctx.write(Path(report).read_text(encoding='utf-8'))
+        except (OSError, UnicodeError):
+            ctx.write('This file cannot be read.', 'WARN')
+    return 0
+
+
+def cmd_deliver(a, ctx):
+    instance = find_instance(a, ctx)
+    if not a.task:
+        raise Stop('Write the number of the task, for example: ork task deliver T1')
+    tasks = [t for t in _read(instance / 'state' / 'plan' / 'current.json', {}).get('tasks') or [] if isinstance(t, dict)]
+    task = next((t for t in tasks if str(t.get('id')).casefold() == a.task.casefold()), None)
+    if task is None:
+        raise Stop(f'The task {a.task} is not in the plan in use.', 1)
+    if not is_external(task):
+        raise Stop(f'The task {task["id"]} is done by the AI, not outside Orkestrator: there is no version to take.', 1)
+    if a.show:
+        return show_deliveries(ctx, instance, task)
+    return request(ctx, instance, 'task-deliver', {'task': task['id']}, 'operator_roles',
+                   f'The present version of the branch {source_branch(task)} will be taken, checked and reviewed.',
+                   'Orkestrator is not running. The version will be taken when it starts.')
+
+
 def cmd_task(a, ctx):
-    """``ork task add``: the same steps as menu choice 6."""
+    """``ork task add``: the same steps as menu choice 6. ``ork task deliver``: see ``cmd_deliver``."""
+    if a.action == 'deliver':
+        return cmd_deliver(a, ctx)
+    if a.task or a.show:
+        raise Stop('To add a task type only: ork task add')
     from .menu import Menu
     try:
         return Menu(a, ctx).do_new_task()
@@ -1557,7 +1605,12 @@ def parser():
                     help='which versions: only finished ones, or also previews')
     from .wizard import add_options
     add_options(add('new-project'))
-    add('task').add_argument('action', nargs='?', choices=('add',), default='add', help='add a task')
+    sp = add('task')
+    sp.add_argument('action', nargs='?', choices=('add', 'deliver'), default='add',
+                    help='add: describe a new task; deliver: take the new version of work done outside')
+    sp.add_argument('task', nargs='?', metavar='TASK', help='number of the task, only for deliver')
+    sp.add_argument('--show', action='store_true',
+                    help='only for deliver: show the versions taken and the last review')
     sp = add('log')
     sp.add_argument('--lines', type=int, default=20, metavar='N', help='lines shown first (without it: 20)')
     sp.add_argument('--no-follow', action='store_true', help='show the last lines and end')

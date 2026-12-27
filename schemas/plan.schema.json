@@ -80,6 +80,13 @@
           "development_branch": {
             "type": "string"
           },
+          "source": {
+            "type": "object",
+            "description": "V52. The work is done outside Orkestrator, on this branch of the same repository. The engine takes one exact version of it, then checks, reviews and merges it; it never writes on the branch. See docs/V4-V52.md.",
+            "required": ["branch"],
+            "additionalProperties": false,
+            "properties": {"branch": {"type": "string", "minLength": 1, "maxLength": 200}}
+          },
           "allowed_paths": {
             "type": "array",
             "items": {

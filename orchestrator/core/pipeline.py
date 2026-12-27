@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 
 from ..adapters.protocol import ProtocolError, check_recovered_code
-from . import modes
+from . import external, modes
 from .diskspace import DiskFull, GitLogs, full_text, git_limits, min_free, size_text
 from .gitops import (Git, GitError, IntegrityError, NetworkUnavailable, Perimeter, conflict_marks, fingerprint,
                      git_config_fingerprint)
@@ -223,11 +223,14 @@ class Pipeline:
     def labels(self):
         return self.cfg.data['review']['verdict_labels']
 
-    def agent_for(self, step, t):
+    def agent_for(self, step, t, task=None):
         """Agent that does this step of the task now (V12), None for a step without an agent.
 
         Roles can change while a task is under way. The reviewer never judges a change it wrote itself: if the
-        last change was written by the agent that is now the reviewer, the present author reviews it."""
+        last change was written by the agent that is now the reviewer, the present author reviews it.
+        Taking a version of an outside ``task`` needs no agent (V52)."""
+        if step == STEP_DEVELOP and external.is_external(task):
+            return None
         if step == STEP_DEVELOP:
             return self.cfg.role_agent('author')
         if step != STEP_REVIEW:
@@ -470,8 +473,9 @@ class Pipeline:
 
     def commit_identity(self, agent_id, g, repo):
         """Who signs a commit (V48): the ``git_identity`` of the agent, else the person git knows on this computer
-        (None: git uses it by itself), else the engine. A name guessed by git from the computer is never used."""
-        identity = self.cfg.agents[agent_id].get('git_identity')
+        (None: git uses it by itself), else the engine. A name guessed by git from the computer is never used.
+        ``agent_id`` None: no agent wrote it."""
+        identity = None if agent_id is None else self.cfg.agents[agent_id].get('git_identity')
         if identity:
             return identity
         known = all(g.rc(repo, '-c', 'user.useConfigOnly=true', 'var', name) == 0
@@ -523,7 +527,8 @@ class Pipeline:
         False if there is a conflict: the coder combines the two changes in the next step."""
         tid, ib = task['id'], task['integration_branch']
         self.fetch_base(repo, g, d, ib, self.repo_cfg(task), current)
-        ident = self.commit_identity(self.cfg.role_agent('author'), g, repo)
+        outside = external.is_external(task)
+        ident = self.commit_identity(None if outside else self.cfg.role_agent('author'), g, repo)
         pre = ['-c', f"user.name={ident['name']}", '-c', f"user.email={ident['email']}"] if ident else []
         # The settings of the computer must not change the form of the markers or reuse an old solution.
         pre += ['-c', 'merge.conflictStyle=merge', '-c', 'rerere.enabled=false']
@@ -550,6 +555,8 @@ class Pipeline:
             raise GitError(f'The update merge with {ib} ({current[:12]}) failed without conflicts: '
                            f'log {r.stdout_path} / {r.stderr_path}\n{r.stderr[-800:]}')
         tree, files = found
+        if outside:
+            self.outside_conflict(task, t, repo, g, current, files)
         others = self.merged_tasks(task, t, repo, g, current, files)
         t['conflict_journal'] = {**t.pop('refresh_journal'), 'branch': ib, 'tree': tree, 'files': files, 'others': others,
                                  'best': sum(marks[3] * 3 for marks in files.values())}
@@ -923,7 +930,8 @@ class Pipeline:
              'references': ', '.join(task.get('references', [])) or '-',
              'allowed_paths': ', '.join(task['allowed_paths']), 'gate_report': self.gate_window(t) or '-',
              'last_validation': self.evidence(t), 'base': t.get('base') or '', 'candidate': t.get('candidate') or '',
-             'agent_status': t.get('agent_status') or 'CANDIDATE', 'branch': t.get('branch') or '',
+             'agent_status': external.proof(t['delivery']) if external.delivered(task, t)
+             else t.get('agent_status') or 'CANDIDATE', 'branch': t.get('branch') or '',
              'stream': task.get('stream', ''), 'priority': task.get('priority', ''),
              'decisions': '\n'.join(f"- {d['question']} ({d['at']}, {d['by']}): {d['answer']}" for d in t.get('decisions', [])[-20:]) or '-',
              'verdicts': ', '.join(self.labels().values()), 'status_protocol': STATUS_PROTOCOL,
@@ -944,8 +952,127 @@ class Pipeline:
                                   path=self.cfg.path(ref), why=str(ex))
         return text
 
+    # --- work done outside (V52)
+    def acquire(self, task, t):
+        """The first step of an outside task: take one exact version of the source branch, or check again the one
+        already taken. Nothing is ever written on the source branch."""
+        tid = task['id']
+        if not t.get('started') or not self.repo_dir(tid).exists():
+            if t.get('started'):
+                raise TaskBlocked('technical', 'The working copy of the task is missing: the recorded work is not on the disk', topic='copy_missing')
+            self.initialize(task, t)
+            self.ctx.save_task(t)
+        if t.get('delivery_journal'):
+            self.place_delivery(t)  # chosen before an interruption: the same version, whatever the branch is now
+        else:
+            repo, g, _ = self.check_repo(task, t)
+            if not t.get('delivery') or t.get('delivery_request'):
+                if not self.take_delivery(task, t, repo, g):
+                    return
+            elif t['step'] != STEP_DEVELOP:
+                return  # an update merge made before an interruption was adopted
+            elif not t.get('mandate_changed'):
+                raise TaskBlocked('human', f'{tid}: waiting for a new version', {'kind': 'delivery_waiting'},
+                                  branch=external.source_branch(task))
+        self.check_delivery(task, t, self.repo_dir(tid), self.git(tid))
+        t.update(step=STEP_PUBLISH, mandate_changed=False, regate=False, verdict=None, last_review=None,
+                 validation=[], validation_ok=False, validation_mandate=None, gate_mandate=None)
+        t.pop('feedback', None)
+
+    def take_delivery(self, task, t, repo, g):
+        """Read the source branch once and move the task to that commit, on a new branch of its own: earlier
+        versions stay where they are and nothing is overwritten. False if the task goes on as it was."""
+        tid, rid, ib = task['id'], task['repository'], task['integration_branch']
+        source, old = external.source_branch(task), t.get('delivery')
+        n = (old or {}).get('n', 0) + 1
+        asked = t.get('delivery_request') or {}
+        with self.clone_lock(self.integration_dir(rid, ib)):
+            current = self._integration_head(rid, ib)
+            self.fetch_base(repo, g, self.integration_dir(rid, ib), ib, self.repo_cfg(task), current)
+        sha = g.take_branch(repo, source, f'refs/orkestrator/delivery-{n}')
+        t.pop('delivery_request', None)  # carried out: from here on there is a result to show
+        if sha is None:
+            raise TaskBlocked('human', f'The branch {source} does not exist in the online copy', {'kind': 'delivery_missing'},
+                              branch=source)
+        if old and sha == old['sha']:
+            if t.get('mandate_changed'):
+                return True  # the task changed: the same version is checked again
+            if asked.get('step') in (STEP_PUBLISH, STEP_REVIEW, STEP_INTEGRATE):
+                t['step'] = asked['step']
+                self.ctx.log.info('TASK', f'{tid}: {source} has no new version; work goes on with {sha[:12]}', task=tid,
+                                  event='resumed')
+                return False
+            self.unusable(source, 'it still has the version that was already checked', sha)
+        base = g.common_base(repo, current, sha)
+        if base is None:
+            self.unusable(source, 'it has no common history with the project', sha)
+        if not g.diff_paths(repo, base, sha):
+            self.unusable(source, 'it contains no change compared with the project', sha)
+        prefix, sources, k = f'{self.dev_branch(task)}-delivery', self.source_branches(rid), n
+        while (f'{prefix}{k}'.casefold() in sources or g.run(repo, 'branch', '--list', f'{prefix}{k}')
+               or g.remote_ref(repo, f'{prefix}{k}')):
+            k += 1
+        t['delivery_journal'] = {'old_branch': t['branch'], 'work_branch': f'{prefix}{k}', 'base': base,
+                                 'delivery': {'n': n, 'sha': sha, 'branch': source, 'at': iso(self.ctx.clock.now()),
+                                              'by': asked.get('by') or 'plan'}}
+        self.ctx.save_task(t)  # durable before anything moves
+        self.place_delivery(t)
+        return True
+
+    def unusable(self, source, why, sha):
+        raise TaskBlocked('human', f'{source} at {sha}: {why}', {'kind': 'delivery_unusable'}, branch=source, why=why)
+
+    def source_branches(self, rid):
+        return {external.source_branch(x).casefold() for x in self.ctx.tasks()
+                if external.is_external(x) and x.get('repository') == rid}
+
+    def place_delivery(self, t):
+        """Put the version of the journal in the working copy. Can be repeated after a stop."""
+        tid, plan = t['id'], t['delivery_journal']
+        new = plan['delivery']
+        self.git(tid).restart_branch(self.repo_dir(tid), plan['old_branch'], plan['work_branch'], new['sha'])
+        if t.get('delivery'):
+            t['deliveries'] = (t.get('deliveries') or [])[1 - external.KEEP_DELIVERIES:] + [t['delivery']]
+        # ``report`` stays: the next review reads the remarks of the one before.
+        t.update(delivery=new, base=plan['base'], expected_head=new['sha'], branch=plan['work_branch'], candidate=None,
+                 agent_status=None, step=STEP_DEVELOP, mandate_changed=True)  # still to be checked, also after a stop
+        for key in ('delivery_journal', 'refresh_journal', 'conflict_journal', 'refresh_needed', 'coder_report',
+                    'protocol_recovery'):
+            t.pop(key, None)
+        t['counters'].update(protocol_errors=0, agent_errors=0, fix_rounds=0)
+        self.note(t, f"version {new['sha'][:12]} taken from {new['branch']}")
+        self.ctx.save_task(t)
+        self.ctx.log.info('TASK', f"{tid}: version {new['sha']} taken from the branch {new['branch']} (base {plan['base'][:12]}, asked by {new['by']})",
+                          task=tid, event='develop_done', sha=new['sha'], branch=new['branch'])
+
+    def check_delivery(self, task, t, repo, g):
+        """Allowed files, before any command runs on the outside work."""
+        perim = self.perimeter(task)
+        links = set(g.linked_paths(repo, t['base'], t['expected_head']))
+        bad = [x for x in g.diff_paths(repo, t['base'], t['expected_head']) if x in links or not perim.allowed(x)]
+        if bad:
+            t.update(step=STEP_DEVELOP, mandate_changed=False)
+            external.result(t, 'files outside the allowed ones: ' + ', '.join(bad)[:500])
+            raise TaskBlocked('human', f"{t['delivery']['sha']}: files outside the allowed paths, or links: {', '.join(bad)[:2000]}",
+                              {'kind': 'delivery_scope'}, branch=t['delivery']['branch'])
+
+    def outside_conflict(self, task, t, repo, g, current, files):
+        """Orkestrator does not write on outside work: the merge is undone and the person who did it combines them."""
+        g.restore(repo, keep=())
+        t.pop('refresh_journal', None)
+        t.update(step=STEP_DEVELOP, verdict=None, validation=[], validation_ok=False)
+        external.result(t, f"conflict with {task['integration_branch']} in: " + ', '.join(files)[:500])
+        raise TaskBlocked('human', f"Conflict with {task['integration_branch']} ({current[:12]}) in: {', '.join(files)[:2000]}",
+                          {'kind': 'delivery_conflict'}, branch=t['delivery']['branch'])
+
+    def finished(self, task, t):
+        """The author said DONE, or an exact version was taken from outside."""
+        return external.delivered(task, t) is not None if external.is_external(task) else t.get('agent_status') == 'DONE'
+
     # --- sviluppo
     def develop(self, task, t, cancel):
+        if external.is_external(task):
+            return self.acquire(task, t)
         tid = task['id']
         if not t.get('started') or not self.repo_dir(tid).exists():
             if t.get('started') and not self.repo_dir(tid).exists():
@@ -1100,6 +1227,11 @@ class Pipeline:
     def mandate(self, task, t=None):
         """Fingerprint of what is asked for the task. ``t``, its state, says who reviews it."""
         from .plan import plan_hash, same_role_names
+        if external.is_external(task):  # no author: its instructions do not count, nor does the name of the branch
+            return plan_hash({'task': {k: v for k, v in same_role_names(task).items()
+                                       if k not in ('priority', 'status', 'stream', 'source')},
+                              'description': self.task_description(task), 'validation': self.cfg.data['validation'],
+                              'reviewer': self.reviewer_template(t)})
         # The key 'coder' is part of the fingerprint of the work already checked: never rename it (V50).
         return plan_hash({'task': {k: v for k, v in same_role_names(task).items() if k not in ('priority', 'status', 'stream')},
                           'description': self.task_description(task), 'validation': self.cfg.data['validation'],
@@ -1139,6 +1271,9 @@ class Pipeline:
         if t.get('redevelop_pending'):
             return
         perim = self.perimeter(task)
+        outside = external.is_external(task)
+        if outside and not g.clean(repo):
+            g.restore(repo)  # left by interrupted checks: nothing is ever added to the version taken
         paths, bad = g.changed(repo, perim, prune=True)
         if bad:
             t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
@@ -1149,13 +1284,19 @@ class Pipeline:
             return
         vcfg = self.cfg.data['validation']
         vlog = self.log_dir(tid, 'validation')
-        pre = run_pre_steps(vcfg, repo, paths, vlog, self.cfg.data['env'], cancel=cancel) if paths else []
+        touched = g.diff_paths(repo, t['base'], head) if outside else paths
+        pre = run_pre_steps(vcfg, repo, touched, vlog, self.cfg.data['env'], cancel=cancel) if touched else []
         if cancel is not None and cancel.is_set():
             raise Interrupted(f'{tid}: preparation of the checks interrupted by a stop')
         if pre and pre[-1]['exit'] != 0:
             t['validation'] = pre
             raise TaskBlocked('technical', f"Preparation of the checks failed: {pre[-1]['command']} (log {pre[-1]['log']})",
                               topic='check_setup_failed', command=pre[-1]['command'])
+        if pre and outside and not g.clean(repo):
+            changed = sorted({x for part in g.working_changes(repo) for x in part})
+            t['validation'] = pre
+            self.checks_refused(t, 'The preparation of the checks changes files that must be part of the outside work: '
+                                + ', '.join(changed)[:1000])
         if pre:
             paths, _ = g.changed(repo, perim, prune=False)
         before = fingerprint(repo, paths)
@@ -1175,6 +1316,13 @@ class Pipeline:
         ok = validation_ok(results, steps)
         t['validation_ok'] = ok
         t['validation_mandate'] = mandate if ok else None
+        if not ok and outside:
+            failed = results[-1] if results else {'command': '-'}
+            self.ctx.log.warn('VALIDATOR', f"{tid}: checks failed ({failed['command']}) on {head[:12]}. Log {failed.get('log')}",
+                              task=tid, event='validation_failed',
+                              check={'name': failed.get('name'), 'command': str(failed['command'])[:500],
+                                     'exit': failed.get('exit'), 'tail': str(failed.get('tail') or '')[-1500:]})
+            self.checks_refused(t, f'The checks failed on {head}')
         if not ok:
             failed = results[-1] if results else {'command': '-', 'log': ''}
             # Persist the residual failing IDs. A focused infrastructure
@@ -1240,6 +1388,9 @@ class Pipeline:
         rc = self.repo_cfg(task)
         self.promotion_guard(cancel)
         if rc.get('push', True):
+            never = self.source_branches(task['repository']) if outside else set()
+            if br.casefold() in never:
+                raise IntegrityError(f'{br} is the source of outside work: nothing is written on it')
             g.push(repo, br, [br], rc.get('protected_branches', []))
         # Solo una pubblicazione riuscita consuma il rapporto, anche nei regate.
         report = t.pop('pending_coder_report', '')
@@ -1247,6 +1398,12 @@ class Pipeline:
         t.update(candidate=candidate, expected_head=candidate, step=STEP_REVIEW, regate=False)
         self.note(t, f'candidate {candidate[:12]}')
         self.ctx.log.info('TASK', f'{tid}: candidate {candidate[:12]} published on {br}; review comes next', task=tid, event='published')
+
+    def checks_refused(self, t, reason):
+        t.update(step=STEP_DEVELOP, regate=False)
+        external.result(t, 'checks failed')
+        raise TaskBlocked('human', reason, {'kind': 'delivery_checks', 'context': self.failed_checks(t)},
+                          branch=t['delivery']['branch'])
 
     # --- review
     def review_prompt(self, task, t, agent_cfg):
@@ -1411,8 +1568,10 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if g.sha(repo) != candidate or not g.clean(repo) or (rc.get('push', True) and g.remote_ref(repo, br) != candidate):
             raise TaskBlocked('technical', 'The version changed during the review', topic='changed_during_review')
         label = self.labels()[verdict]
+        delivery = external.delivered(task, t)
+        origin = f'- Version {external.proof(delivery)}\n' if delivery else ''
         report = (f'# Automatic review ({agent_id})\n\n- Task: {tid}\n- SHA: `{candidate}`\n- UTC: {iso(self.ctx.clock.now())}\n'
-                  f'- Task version: `{mandate}`\n- Verdict: **{label}**\n- This is not a human approval, nor a permission to merge.\n\n' + data['report'] + '\n')
+                  f'- Task version: `{mandate}`\n- Verdict: **{label}**\n{origin}- This is not a human approval, nor a permission to merge.\n\n' + data['report'] + '\n')
         gate_dir = self.root / 'reports' / 'gates' / safe_name(tid)
         gate_path = gate_dir / f'{candidate[:12]}-{stamp(self.ctx.clock.now())}.md'
         write_text_atomic(gate_path, report)
@@ -1431,12 +1590,18 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         self.note(t, f'review {label} on {candidate[:12]}')
         lvl = 'INFO' if verdict == 'APPROVED' else 'WARN'
         self.ctx.log.emit(lvl, 'REVIEW', f'{tid}: review {label} on {candidate[:12]}', task=tid, agent=agent_id, event='gate', verdict=verdict, sha=candidate)
+        if delivery:
+            external.result(t, f'review: {label}', gate_path)
+        if delivery and verdict != 'APPROVED':
+            t['step'] = STEP_DEVELOP
+            raise TaskBlocked('human', f'Review {label} on {candidate}: {gate_path}',
+                              {'kind': 'delivery_review', 'context': data['report'][-3000:]}, branch=delivery['branch'], path=gate_path)
         if verdict == 'STOP':
             raise TaskBlocked('human', f'The reviewer asked to stop the task: read the review {gate_path}',
                               {'context': data['report'][-3000:], 'kind': 'reviewer_stop'})
         if verdict == 'APPROVED':
             t['counters']['fix_rounds'] = 0
-            t['step'] = STEP_INTEGRATE if t.get('agent_status') == 'DONE' else STEP_DEVELOP
+            t['step'] = STEP_INTEGRATE if self.finished(task, t) else STEP_DEVELOP
             return
         t['counters']['fix_rounds'] += 1
         t['step'] = STEP_DEVELOP
@@ -1499,6 +1664,9 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             raise TaskBlocked('technical', 'The local candidate has uncommitted changes', topic='working_copy')
         if not g.ancestor(repo, t['base'], t['expected_head']):
             raise TaskBlocked('technical', 'The candidate does not descend from the starting version of the task', topic='working_copy')
+        delivery = external.delivered(task, t)
+        if delivery and not g.ancestor(repo, delivery['sha'], t['expected_head']):
+            raise TaskBlocked('technical', 'The candidate does not contain the version that was taken', topic='working_copy')
         perim = self.perimeter(task)
         paths = g.diff_paths(repo, t['base'], t['expected_head'])
         if not paths or any(not perim.allowed(x) or (repo / x).is_symlink() for x in paths):
@@ -1515,7 +1683,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if not journal and (t.get('gate_mandate') != self.mandate(task, t) or t.get('validation_mandate') != self.mandate(task, t)):
             t.update(step=STEP_DEVELOP, mandate_changed=True, verdict=None, last_review=None, validation_ok=False, agent_status=None)
             return
-        if t.get('verdict') != 'APPROVED' or t.get('last_review') != t.get('candidate') or t.get('agent_status') != 'DONE' or not t.get('validation_ok'):
+        if t.get('verdict') != 'APPROVED' or t.get('last_review') != t.get('candidate') or not self.finished(task, t) or not t.get('validation_ok'):
             raise TaskBlocked('technical', 'The review of the task is not valid for the merge', topic='gate_invalid')
         missing = self.ctx.missing_approvals(task, 'integrate')
         if missing:
@@ -1585,6 +1753,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         self.ctx.store.save_integration(rid, ib, rec)
         t.pop('integration_journal', None)
         t.update(status=DONE, step=None, integrated_sha=candidate, done_at=iso(self.ctx.clock.now()))
+        external.result(t, 'merged')
         self.note(t, f'merged {candidate[:12]} into {ib}')
         self.ctx.log.info('INTEGRATOR', f'{tid}: merged {candidate[:12]} into {ib}', task=tid, event='integrated', sha=candidate, branch=ib)
         self.ctx.record_progress(task, t)
@@ -1605,7 +1774,13 @@ def resume_checks(pipeline, task, t, keep_partial=True):
     tid = task['id']
     if not pipeline.repo_dir(tid).exists():
         return
+    if t.get('delivery_journal'):
+        return  # the next step puts that version in place
     repo, g, br = pipeline.check_repo(task, t)
+    if external.is_external(task):
+        if not g.clean(repo):
+            g.restore(repo)
+        return
     if not g.ancestor(repo, t['base'], t['expected_head']):
         raise TaskBlocked('technical', 'The recorded work does not descend from its starting version', topic='working_copy')
     if t.get('conflict_journal'):

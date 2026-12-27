@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from .util import OrchestratorError, safe_name
-from . import modes
+from . import external, modes
 from . import storage as _storage
 from .plan import AUTONOMY_LEVELS
 from .roles import AUTHOR, EARLIER_AUTHOR, ROLE_NAMES, canonical_keys, canonical_role, two_names
@@ -530,7 +530,11 @@ class ProjectConfig:
             errors.append(_problem('roles.reviewer', 'the author and the reviewer must be two different agents (independent review)'))
         w = d['workers']
         for field in ('development', 'validation'):
-            if int(w.get(field, 1)) < 1:
+            if field == 'development' and type(w.get(field)) is int and w[field] == 0:
+                why = external.no_author_problem(self.root)  # V52: only checks, reviews and merges
+                if why:
+                    errors.append(_problem('workers.development', f'workers.development: {why}'))
+            elif int(w.get(field, 1)) < 1:
                 errors.append(_problem(f'workers.{field}', f'workers.{field} >= 1'))
         if type(w['max_unreviewed_candidates']) is not int or w['max_unreviewed_candidates'] < 0:
             errors.append('workers.max_unreviewed_candidates: a whole number, zero or more')

@@ -231,7 +231,11 @@
       }
     },
     "workers": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "development": {"type": "integer", "minimum": 0, "default": 1, "description": "AI authors at the same time. 0 (V52) only if every task still to be done has a source in the plan: Orkestrator then only checks, reviews and merges."},
+        "validation": {"type": "integer", "minimum": 1, "default": 1}
+      }
     },
     "develop": {
       "type": "object",

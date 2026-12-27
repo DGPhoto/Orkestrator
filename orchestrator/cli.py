@@ -10,6 +10,7 @@
   python -m orchestrator --instance DIR plan validate [FILE] | plan apply FILE [--as ID] --reason TEXT | plan status
   python -m orchestrator --instance DIR scope add TASK PATH... [--as ID] --reason TEXT
   python -m orchestrator --instance DIR task suspend|reactivate|redevelop TASK [--as ID] --reason TEXT
+  python -m orchestrator --instance DIR task deliver TASK [--as ID]    (take the new version of outside work, V52)
   python -m orchestrator --instance DIR task priority TASK P2 [--as ID] --reason TEXT
   python -m orchestrator --instance DIR task complete-manual TASK [--as ID] [--note TEXT]
   python -m orchestrator --instance DIR budget set KEY VALUE [--as ID]
@@ -38,6 +39,7 @@ from pathlib import Path
 from . import __version__
 from .core.config import STRUCTURE_ERRORS, ConfigError, IdentityError, load_config
 from .core.eventlog import format_event, match, read_events
+from .core.external import done_tasks
 from .core.plan import plan_hash, validate_plan
 from .core import controlauth
 from .core.util import acquire_stable, iso, is_locked, pid_alive, read_json, stamp, write_json
@@ -259,7 +261,7 @@ def cmd_plan(instance, a):
         path = Path(a.file) if a.file else instance / 'plan.json'
         cfg = load_config(instance)
         plan = read_json(path)
-        errors, warnings = validate_plan(plan, cfg, cfg.data['workers']['development'])
+        errors, warnings = validate_plan(plan, cfg, cfg.data['workers']['development'], done=done_tasks(instance))
         for w in warnings:
             print('warning:', w)
         for e in errors:
@@ -456,7 +458,7 @@ def main(argv=None):
     sp.add_argument('--reason', required=True)
     who(sp)
     sp = sub.add_parser('task')
-    sp.add_argument('action', choices=['suspend', 'reactivate', 'redevelop', 'priority', 'complete-manual'])
+    sp.add_argument('action', choices=['suspend', 'reactivate', 'redevelop', 'deliver', 'priority', 'complete-manual'])
     sp.add_argument('task')
     sp.add_argument('value', nargs='?')
     sp.add_argument('--reason', default='')
@@ -568,6 +570,8 @@ def main(argv=None):
         if a.cmd == 'task':
             if a.action == 'complete-manual':
                 return send(instance, 'task-complete-manual', a.who, {'task': a.task, 'note': a.note})
+            if a.action == 'deliver':
+                return send(instance, 'task-deliver', a.who, {'task': a.task})
             if not a.reason:
                 p.error('--reason is required')
             if a.action == 'priority':

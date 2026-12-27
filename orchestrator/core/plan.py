@@ -9,7 +9,7 @@ import fnmatch
 import json
 import re
 
-from . import modes
+from . import external, modes
 from .roles import AUTHOR, EARLIER_AUTHOR, canonical_role
 from .util import OrchestratorError, canonical_json, sha256_bytes
 
@@ -211,11 +211,12 @@ def concurrent_conflicts(plan):
     return out
 
 
-def validate_plan(plan, config=None, workers=1, previous=None):
+def validate_plan(plan, config=None, workers=1, previous=None, done=()):
     """Restituisce (errori, avvisi). Nessuna eccezione: chi chiama decide.
 
     `previous` è la revisione installata: gli avvisi sulle coppie in conflitto compaiono solo per
-    quelle che non lo erano già (senza `previous`, tutte)."""
+    quelle che non lo erano già (senza `previous`, tutte). `done`: completed tasks, which need no author even
+    with 0 workers (V52)."""
     errors, warnings = [], []
     if not isinstance(plan, dict):
         return ['the plan must be a JSON object'], []
@@ -238,6 +239,10 @@ def validate_plan(plan, config=None, workers=1, previous=None):
     idset = set(ids)
     prios = plan.get('priorities') or []
     branches = set()
+    if workers == 0:
+        for tid in external.tasks_for_authors(tasks, done):
+            errors.append(f'{tid}: an AI author is needed, but workers.development is 0: add "source" to the task or '
+                          'set workers.development to 1')
     for t in tasks:
         tid = t.get('id')
         for f in REQUIRED:
@@ -264,6 +269,10 @@ def validate_plan(plan, config=None, workers=1, previous=None):
         for p in paths:
             if not isinstance(p, str) or not p or p.startswith(('/', '.')) or '..' in p.split('/') or '\\' in p or ':' in p:
                 errors.append(f'{tid}: path not valid {p!r}')
+        if 'source' in t:
+            problem = external.source_problem(t)
+            if problem:
+                errors.append(f'{tid}: {problem}')
         if not isinstance(t.get('acceptance_criteria', []), list):
             errors.append(f'{tid}: acceptance_criteria must be a list')
         for ap in t.get('approval_required', []):
@@ -292,6 +301,16 @@ def validate_plan(plan, config=None, workers=1, previous=None):
             for svc in t.get('required_roles', []):
                 if canonical_role(svc) not in config.data.get('roles', {}):
                     errors.append(f'{tid}: role not configured {svc}')
+    if config is not None:
+        # V52: the engine writes on these branches, so none of them can be the source of outside work.
+        for t in filter(external.is_external, tasks):
+            repo = config.data['repositories'].get(t.get('repository')) or {}
+            merged = repo.get('integration_branches') or {}
+            written = ({b for rid, b in branches if rid == t.get('repository')} | {b.casefold() for b in merged}
+                       | {str(b['reports_branch']).casefold() for b in merged.values() if b.get('reports_branch')})
+            branch = external.source_branch(t)
+            if isinstance(branch, str) and branch.casefold() in written:
+                errors.append(f"{t.get('id')}: source.branch {branch} is a branch that Orkestrator writes on: use another one")
     # cicli
     graph = {t.get('id'): [d for d in t.get('depends_on', []) if d in idset] for t in tasks}
     color = {}

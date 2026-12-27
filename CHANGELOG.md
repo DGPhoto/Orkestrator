@@ -27,6 +27,11 @@ merge. The notes for users, with the known limits and what comes in rc2, are in
 - **Safer work**: a pause when the disk is almost full, clean-up of old git logs, secrets refused in `env.set`, stronger
   recovery of requests, questions and processes after a sudden stop.
 
+- **Work done outside Orkestrator.** A task can name a branch where people or other tools publish their work
+  (`"source": {"branch": "..."}`): Orkestrator takes one exact version, checks it, reviews it and merges it, and never
+  writes on that branch. `ork task deliver T1` takes the next version. With only such tasks, `workers.development` can
+  be 0. See [V52](docs/V4-V52.md).
+
 ### The role `coder` is now `author`
 
 The AI assistant that does the work is called **author**, because Orkestrator is not only for code.
