@@ -179,21 +179,38 @@ def evidence(root, plan, config):
     return result
 
 
-# A relative path, a file with an extension, or a known root file without one.
+# A slash between two words alone is ambiguous. Use directory names from the
+# inventory and task scope as well as common folders for new projects.
+_FOLDERS = frozenset("""
+    app bin build cmd config data doc docs examples include lib packages public
+    scripts source src static templates test tests tools
+""".split())
+_EXTENSIONS = frozenset("""
+    c cc cpp cxx h hh hpp hxx cs fs go java kt kts scala swift m mm rs
+    js jsx cjs mjs ts tsx vue svelte html htm css scss sass less
+    py pyi pyw rb php pl lua r dart ex exs erl hs sql sh bash zsh fish ps1 cmd bat
+    md mdx markdown rst txt adoc tex ipynb feature spec snap
+    cfg conf config ext ini json jsonc json5 toml xml yaml yml properties
+    env lock gradle cmake mk mod sum proto graphql
+""".split())
 _TOKEN = re.compile(r'(?<![\w./\\:@*?-])(?:\./)?[\w.+-]+(?:/[\w.+-]+)*(?![\w/\\*?\[])')
 _QUOTED = re.compile(r"""([`"'])([^\n`"']+)\1""")
 
 
-def cited_files(text, known):
+def cited_files(text, known, patterns=()):
     names = set()
     text = re.sub(r'\b[\w+.-]+://\S+', '', text)
+    folders = {p.partition('/')[0] for p in chain(known, patterns) if '/' in p}
 
     def consider(name):
+        explicit = name.startswith('./')
         name = name.removeprefix('./')
         if not name or '..' in name.split('/') or name.startswith('/') or name.endswith('/'):
             return
-        extension = name.rpartition('.')[2] if '.' in name else ''
-        if name in known or '/' in name or (name not in ('e.g', 'i.e') and any(c.isalpha() for c in extension)):
+        folder, slash, rest = name.partition('/')
+        extension = name.rsplit('/', 1)[-1].rpartition('.')[2].lower()
+        path = slash and (explicit or '/' in rest or folder in folders or folder.lower() in _FOLDERS)
+        if name in known or path or extension in _EXTENSIONS:
             names.add(name)
 
     def quoted(match):

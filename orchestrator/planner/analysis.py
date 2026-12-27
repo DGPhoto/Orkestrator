@@ -1,11 +1,41 @@
-"""Deterministic plan checks and an estimate for an empty queue."""
+"""Deterministic plan checks and an estimate of which tasks can start together."""
 import math
+from collections import Counter
 from pathlib import Path
 from statistics import median
 
 from ..core import plan as engine
 from ..core.gitops import Perimeter
+from ..core.state import DONE
+from ..core.util import read_json, safe_name
 from .evidence import cited_files, evidence
+
+
+def _remaining(plan, root, warnings):
+    """Read task state without constructing a Store, which would create folders."""
+    completed = set()
+    for task in plan['tasks']:
+        tid = task['id']
+        path = root / 'state' / 'tasks' / f'{safe_name(tid)}.json'
+        try:
+            if not path.resolve().is_relative_to(root):
+                raise ValueError
+            state = read_json(path)
+            if not isinstance(state, dict) or state.get('id', tid) != tid:
+                raise ValueError
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RuntimeError):
+            warnings.append(f'Cannot verify {path.name} in state/tasks. Keeping {tid} in the analysis.')
+            continue
+        merged = state.get('integrated_sha')
+        if state.get('status') == DONE or (isinstance(merged, str) and merged.strip()):
+            completed.add(tid)
+    if not completed:
+        return plan
+    tasks = [{**task, 'depends_on': [d for d in task.get('depends_on', []) if d not in completed]}
+             for task in plan['tasks'] if task['id'] not in completed]
+    return {**plan, 'tasks': tasks}
 
 
 def _first_start(plan, tasks, predecessors, conflicts, config):
@@ -39,23 +69,26 @@ def _mandate(root, task):
     return text, True
 
 
+def _size_limit(max_cited, typical):
+    return max_cited if max_cited is not None else max(10, math.ceil(2 * (typical or 0)))
+
+
 def _task_report(root, task, predecessors, repo, names, changes, max_cited, scope_ratio):
     tid = task['id']
     patterns = task['allowed_paths']
     perimeter = Perimeter(repo, patterns)
     literals = {p for p in patterns if not any(c in p for c in '*?[')}
-    known = literals.union(names or ())
     allowed = None
     if literals == set(patterns):
         allowed = sum(perimeter.allowed(p) for p in literals)
     elif names is not None:
-        allowed = sum(perimeter.allowed(p) for p in known)
+        allowed = sum(perimeter.allowed(p) for p in literals.union(names))
 
     warnings = []
     text, complete = _mandate(root, task)
     if not complete:
         warnings.append(f"Cannot read {task['description_file']}. Check the task description file inside the instance.")
-    cited = cited_files(text, known)
+    cited = cited_files(text, names or (), patterns)
     outside = [p for p in cited if not perimeter.allowed(p)]
     if not cited and complete:
         warnings.append('No file names found. Add the files to the task description if known.')
@@ -65,13 +98,14 @@ def _task_report(root, task, predecessors, repo, names, changes, max_cited, scop
            'repository': task['repository'], 'integration_branch': task['integration_branch'],
            'allowed_paths': patterns, 'allowed_count': allowed, 'depends_on': task.get('depends_on', []),
            'ancestors': sorted(predecessors), 'cited_files': cited, 'cited_count': len(cited) or None,
-           'mandate_complete': complete, 'outside_scope': outside, 'warnings': warnings}
+           'mandate_complete': complete, 'outside_scope': outside, 'warnings': warnings,
+           'changed_count': changes.get(tid)}
     sample = [{'id': other, 'changed_count': size} for other, size in changes.items() if other != tid]
     typical = None
     if sample:
         typical = median(item['changed_count'] for item in sample)
         row['history'] = {'sample': sample, 'median_changed': typical}
-    limit = max_cited if max_cited is not None else max(10, math.ceil(2 * (typical or 0)))
+    limit = _size_limit(max_cited, typical)
     row['thresholds'] = {'max_cited': limit, 'scope_ratio': scope_ratio}
     if len(cited) > limit:
         warnings.append(f'Large task. More than {limit} files are cited. Consider splitting the work.')
@@ -108,7 +142,7 @@ def _validate(plan, config):
     return errors
 
 
-def analyze(plan, root, config=None, *, max_cited=None, scope_ratio=3):
+def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, scope_ratio=3):
     """Analyze an in-memory plan without installing it. The caller loads the optional configuration."""
     root = Path(root).resolve()
     report = {'errors': _validate(plan, config), 'warnings': [], 'conflicts': [], 'tasks': [], 'first_start': None}
@@ -117,20 +151,48 @@ def analyze(plan, root, config=None, *, max_cited=None, scope_ratio=3):
                                   'and slot limits cannot be checked. Supply the project settings to check them.')
     if report['errors']:
         return report
-    tasks = engine.tasks_by_id(plan)
-    predecessors = engine.ancestors(plan)
-    conflicts = engine.concurrent_conflicts(plan)
+    # Draft and split simulate complete plans. Only the instance check reads task states.
+    work = _remaining(plan, root, report['warnings']) if remaining_only else plan
+    tasks = engine.tasks_by_id(work)
+    report['excluded_completed'] = len(plan['tasks']) - len(tasks)
+    predecessors = engine.ancestors(work)
+    conflicts = engine.concurrent_conflicts(work)
     report['conflicts'] = [
         {'tasks': [a, b], 'reason': engine.conflict_text(tasks[a], tasks[b]), 'reasons': reasons}
         for a, b, reasons in conflicts.values()]
     report['first_start'] = _first_start(plan, tasks, predecessors, conflicts, config)
-    sources = evidence(root, plan, config)
+    # Completed tasks still identify past commits on the integration branch.
+    sources = evidence(root, plan, config) if tasks else {}
+    report['baselines'] = []
+    branches = set()
     for tid, task in tasks.items():
         repo = config.repo(task['repository']) if config else {}
-        names, changes = sources[task['repository'], task['integration_branch']]
+        key = task['repository'], task['integration_branch']
+        names, changes = sources[key]
+        if key not in branches:
+            branches.add(key)
+            typical = median(changes.values()) if changes else None
+            report['baselines'].append({'repository': key[0], 'integration_branch': key[1],
+                                        'sample_size': len(changes), 'median_changed': typical,
+                                        'max_cited': _size_limit(max_cited, typical), 'scope_ratio': scope_ratio})
         report['tasks'].append(_task_report(root, task, predecessors[tid], repo, names, changes,
                                             max_cited, scope_ratio))
     return report
+
+
+def _main_warnings(report):
+    counts = Counter()
+    for row in report['tasks']:
+        for warning in row['warnings']:
+            if warning.startswith('Wide scope'):
+                counts['Wide scope'] += 1
+            elif warning.startswith('Cannot read'):
+                counts['Missing description file'] += 1
+            else:
+                counts[warning.partition('.')[0]] += 1
+    if report['warnings']:
+        counts['General warnings'] = len(report['warnings'])
+    return ', '.join(f'{name} ({n})' for name, n in counts.most_common(3)) or 'none'
 
 
 def render(report):
@@ -140,14 +202,29 @@ def render(report):
     def count(value):
         return 'unknown' if value is None else str(value)
 
-    lines = ['Plan analysis']
-    lines.extend(f'Warning  {w}' for w in report['warnings'])
+    lines = ['Plan analysis' + (f"  {report['plan_file']}" if 'plan_file' in report else '')]
     if report['errors']:
+        lines.extend(f'Warning  {w}' for w in report['warnings'])
         lines.extend(f'Error  {error}' for error in report['errors'])
         lines.append('Correct the plan and run the analysis again.')
         return '\n'.join(lines)
     start = report['first_start']
-    lines += ['', 'Estimated first start with an empty queue',
+    label = 'Tasks in plan' if report.get('include_completed') else 'Tasks remaining'
+    lines += [f"{label}  {len(report['tasks'])}  |  {report['excluded_completed']} completed excluded",
+              f"Can start now  {count(start['limited_count'])} with available slots"
+              f"  |  {start['theoretical_count']} without slot limits",
+              f"Conflicting pairs  {len(report['conflicts'])}",
+              f"Main warnings  {_main_warnings(report)}"]
+    lines.extend(f'Warning  {w}' for w in report['warnings'])
+    for baseline in report['baselines']:
+        history = 'No past changes found'
+        if baseline['sample_size']:
+            history = (f"{baseline['median_changed']} changed files per task "
+                       f"(median, sample size {baseline['sample_size']})")
+        lines += ['', f"History and limits  {baseline['repository']} / {baseline['integration_branch']}",
+                  f"  {history}  |  Size limit {baseline['max_cited']} cited files"
+                  f"  |  Scope ratio {baseline['scope_ratio']}x"]
+    lines += ['', 'Estimated first start',
               f"  Theoretical ({start['theoretical_count']}) {listed(start['theoretical'])}"]
     if start['limited'] is not None:
         lines.append(f"  With available slots ({start['limited_count']}) {listed(start['limited'])}"
@@ -158,7 +235,6 @@ def render(report):
     if report['conflicts']:
         lines.append('  Narrow the paths or order the tasks if they must share a resource.')
     for row in report['tasks']:
-        thresholds = row['thresholds']
         lines += ['', f"{row['id']}  {row['status']}  {row['priority']}  "
                       f"{row['repository']} / {row['integration_branch']}",
                   f"  Depends on {listed(row['depends_on'])}  |  All predecessors {listed(row['ancestors'])}",
@@ -167,10 +243,7 @@ def render(report):
                   f"  {count(row['allowed_count'])} allowed, {count(row['cited_count'])} cited"]
         if row['outside_scope']:
             lines.append(f"  Outside the allowed paths  {listed(row['outside_scope'])}")
-        if 'history' in row:
-            history = row['history']
-            sample = ', '.join(f"{s['id']} ({s['changed_count']})" for s in history['sample'])
-            lines.append(f"  {history['median_changed']} changed (median, sample size {len(history['sample'])})  {sample}")
-        lines.append(f"  Size limit {thresholds['max_cited']} cited files  |  Scope ratio {thresholds['scope_ratio']}x")
+        if row['changed_count'] is not None:
+            lines.append(f"  Files changed by this task  {row['changed_count']}")
         lines.extend(f'  Warning  {w}' for w in row['warnings'])
     return '\n'.join(lines)

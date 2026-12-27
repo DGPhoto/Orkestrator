@@ -47,7 +47,9 @@ def main(argv=None):
     check = commands.add_parser('analyze', help='Check a plan and estimate which tasks can start together.')
     check.add_argument('--instance', type=Path, metavar='DIR', required=True,
                        help='Folder containing the project settings.')
-    check.add_argument('--plan', type=Path, metavar='FILE', help='Plan to check. Defaults to plan.json in the instance.')
+    check.add_argument('--plan', type=Path, metavar='FILE',
+                       help='Plan to check. Defaults to state/plan/current.json, then plan.json in the instance.')
+    check.add_argument('--all', action='store_true', help='Include completed tasks and ignore saved task states.')
     check.add_argument('--json', type=Path, metavar='OUT', help='Write a JSON report outside the instance and repositories.')
     check.add_argument('--max-cited', type=_positive, help='Warn above this many distinct cited files.')
     check.add_argument('--scope-ratio', type=_positive, default=3, help='Warn at this scope multiple (default 3).')
@@ -70,18 +72,28 @@ def main(argv=None):
     if args.command == 'split':
         return split(args.instance, args.task, args.out)
     root = args.instance.resolve()
-    source = args.plan or root / 'plan.json'
+    source = args.plan or root / 'state' / 'plan' / 'current.json'
     try:
         config = load_config(root)
     except (OSError, ConfigError):
         config = None
     try:
+        if args.plan is None:
+            try:
+                source.lstat()
+            except FileNotFoundError:
+                source = root / 'plan.json'
+            if not source.resolve().is_relative_to(root) or not source.is_file():
+                raise ValueError
         plan = read_json(source)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RuntimeError):
         report = {'errors': [f'Cannot read {source}. Choose a valid JSON plan.'], 'warnings': [],
                   'tasks': [], 'conflicts': [], 'first_start': None}
     else:
-        report = analyze(plan, root, config, max_cited=args.max_cited, scope_ratio=args.scope_ratio)
+        report = analyze(plan, root, config, remaining_only=not args.all,
+                         max_cited=args.max_cited, scope_ratio=args.scope_ratio)
+    report['plan_file'] = str(source)
+    report['include_completed'] = args.all
     print(render(report))
     if args.json:
         try:

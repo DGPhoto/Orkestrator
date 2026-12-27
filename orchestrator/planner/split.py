@@ -146,8 +146,9 @@ def _show(label, plan, report, ids):
             print(f'    - {criterion}')
 
 
-def _suggest(plan, selected, config):
+def _suggest(plan, selected, config, destination):
     before = analysis.analyze(plan, config.root, config)
+    before['plan_file'] = str(config.root / 'plan.json')
     if before['errors']:
         raise DraftError(analysis.render(before))
     tasks = engine.tasks_by_id(plan)
@@ -170,6 +171,7 @@ def _suggest(plan, selected, config):
             continue
         proposal = _replace(plan, tid, goals)
         after = analysis.analyze(proposal, config.root, config)
+        after['plan_file'] = str(destination)
         if after['errors']:
             raise DraftError(f'Cannot split {tid}. ' + analysis.render(after))
         ids = [task['id'] for task in proposal['tasks'] if task['id'] not in tasks]
@@ -194,7 +196,7 @@ def split(root, selected, out):
             plan = strict_json((config.root / 'plan.json').read_text(encoding='utf-8-sig'))
         except (OSError, ValueError, RecursionError) as exc:
             raise DraftError('Check plan.json in the selected instance. Use valid JSON with unique fields.') from exc
-        proposal = _suggest(plan, selected, config)
+        proposal = _suggest(plan, selected, config, out / 'plan.json')
         if proposal is None:
             print('No proposal saved. The original plan is unchanged.')
             return 0
