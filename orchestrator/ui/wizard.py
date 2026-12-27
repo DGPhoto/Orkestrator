@@ -135,7 +135,9 @@ def add_options(sp):
     sp.add_argument('--authors', '--coders', action=SameOption, type=int, metavar='N',
                     help='how many tasks can be written at the same time (--coders is the earlier name)')
     sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS, help='how often your permission is asked')
-    sp.add_argument('--mode', metavar='NAME', help='kind of work: coding (default), writing, or a mode of your own')
+    sp.add_argument('--mode', metavar='NAME[:VERSION]',
+                    help='kind of work: coding (default), writing, or a mode of your own. The newest version is used, '
+                         'or the one written after :, for example coding:1.0')
     sp.add_argument('--validation', metavar='COMMAND', help='command run on every change')
     sp.add_argument('--auto-update', choices=('on', 'off'), help='let Orkestrator install its new versions by itself')
     sp.add_argument('--update-channel', choices=updates.CHANNELS, help='versions to install by itself')
@@ -743,14 +745,17 @@ class Wizard:
     # kind of work (V51): Coding, unless --mode or the last question says otherwise
     def step_mode(self):
         """``--mode`` is checked before anything else. The others can be chosen at the end (``summary``)."""
-        self.modes, problems = modes.available()
+        self.modes, problems = modes.versions()     # the newest version of each mode comes first
         for problem in problems:
             self.say(problem, 'WARN')
         wanted = self.opt('mode') or modes.DEFAULT
-        chosen = next((m for m in self.modes if m.name == wanted), None)
+        name, colon, version = wanted.partition(':')
+        same = [m for m in self.modes if m.name == name]
+        chosen = next((m for m in same if not colon or m.version == version), None)
         if chosen is None:
-            raise Stop(f'There is no mode "{one_line(wanted, 40)}" that can be used. Choose one of: '
-                       + ', '.join(m.name for m in self.modes) + '. Nothing was created.', 2)
+            names = [f'{m.name}:{m.version}' for m in same] or dict.fromkeys(m.name for m in self.modes)
+            raise Stop(f'There is no mode "{one_line(wanted, 60)}" that can be used. Choose one of: '
+                       + ', '.join(names) + '. Nothing was created.', 2)
         self.answers['mode'] = chosen
 
     def show_mode(self):
@@ -766,10 +771,18 @@ class Wizard:
                  f'  Does the work: {author}   Checks the work: {reviewer}')
 
     def choose_mode(self):
-        names = {m.name: m for m in self.modes}
-        self.answers['mode'] = names[self.choose('What kind of work is this project?',
-                                                 [(m.name, f"{m.title}: {m.data['description']}") for m in self.modes],
-                                                 self.answers['mode'].name)]
+        now, groups = self.answers['mode'], {}
+        for m in self.modes:
+            groups.setdefault(m.name, {})[m.version] = m
+        newest = [next(iter(group.values())) for group in groups.values()]
+        name = self.choose('What kind of work is this project?',
+                           [(m.name, f"{m.title}: {m.data['description']}") for m in newest], now.name)
+        group = groups[name]
+        version = now.version if name == now.name else next(iter(group))
+        if len(group) > 1:
+            version = self.choose('Which version?', [(v, f"{m.label}: {m.data['description']}") for v, m in group.items()],
+                                  version)
+        self.answers['mode'] = group[version]
         self.show_mode()
         self.show_agents()
 
@@ -1427,7 +1440,8 @@ class Wizard:
             return False
         if self.scripted:
             return True
-        others = [m.title for m in self.modes if m is not ans['mode']]
+        others = (list(dict.fromkeys(m.title for m in self.modes if m.name != ans['mode'].name))
+                  or [m.label for m in self.modes if m is not ans['mode']])
         if others:
             self.say(f"  For another kind of work ({', '.join(others[:4])}), type mode at the next question.")
         while True:

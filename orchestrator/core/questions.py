@@ -141,6 +141,11 @@ TOPICS = {
         'The AI cannot start without it. ' + ON_HOLD,
         (('I have put the file back: try again.', RETRY), PAUSE_ALL),
         'Put the file back, or remove it from "instructions" in project.json, then choose 1.'),
+    'text_unusable': Topic(
+        'A text file for the AI cannot be used: {path}. The reason: {why}.',
+        'The AI cannot start without it. ' + ON_HOLD,
+        (('I have corrected the file: try again.', RETRY), PAUSE_ALL),
+        'Correct the file, then choose 1.'),
     'check_setup_failed': Topic(
         'A command that prepares the automatic checks failed: {command}',
         'The work cannot be checked without it. ' + ON_HOLD,
@@ -261,7 +266,7 @@ OWN_TEXT = ('storage_changes',)
 ONLY_CHOICES = ('quarantine', 'process_recovery')
 
 DEFAULTS = {'who': 'The AI assistant', 'n': 'several', 'branch': 'of this task', 'program': 'unknown', 'path': 'unknown',
-            'command': 'unknown', 'step': 'while it was running', 'signin': 'Sign in again in its program.'}
+            'why': 'see the details', 'command': 'unknown', 'step': 'while it was running', 'signin': 'Sign in again in its program.'}
 STEP_WORDS = {'develop': 'while the AI was working on it', 'publish': 'during the automatic checks',
               'review': 'during the review', 'integrate': 'during the merge into the project'}
 

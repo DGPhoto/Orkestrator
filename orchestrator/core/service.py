@@ -132,10 +132,14 @@ class Service:
         questions = Questions(self.instance, self.clock, config.project_id)
         svc = store.service()
         plan = store.get('plan/current.json', None)
-        config.mode_for(plan)  # V51: ConfigError if the mode of the plan cannot be used
+        mode = config.mode_for(plan)  # V51: ConfigError if the mode chosen cannot be used
+        used = self._mode_choice(svc.get('mode'))
+        if used != config.chosen_mode(plan) and self._half_way(store, plan):
+            mode = config.find_mode(used) if used else None     # changed while stopped: see ``settle_mode``
         # Everything was readable: replace the old values all together.
         self.config, self._checked_source, self._read_error = config, config.source, None
-        self._mode = None      # (settings, plan, mode found for them)
+        self.mode = mode         # the one in use, or None (Coding as before V51)
+        self._mode_waits = None  # the choice already reported as waiting
         self._rejected = None  # last refusal written in the log: (content of project.json, reason)
         self.log, self.store, self.services, self.questions = log, store, services, questions
         self.svc, self.plan, self._adapters = svc, plan, {}
@@ -170,24 +174,57 @@ class Service:
             self.save_svc()
 
     # ------------------------------------------------------------------ modalità (V51)
-    @property
-    def mode(self):
-        """Mode in use, or None. Settings and plan are replaced, never changed in place, and only while no step that
-        depends on the mode is running."""
-        config, plan, found = self.config, self.plan, self._mode
-        if found is None or found[0] is not config or found[1] is not plan:
-            found = self._mode = (config, plan, config.mode_for(plan))
-        return found[2]
+    @staticmethod
+    def _mode_choice(value):
+        """{"name", "version"} of the mode recorded in the state, or None."""
+        return {k: value.get(k) for k in ('name', 'version')} if isinstance(value, dict) else None
 
-    def accept_mode(self, config, plan):
-        """Keep a copy of the mode before it is used: its files can then change without changing this project."""
-        mode = config.mode_for(plan)
+    @staticmethod
+    def _half_way(store, plan, jobs=()):
+        """Tasks of the plan started and not merged yet. A state that cannot be read counts as one."""
+        states = store.tasks()
+        return [t['id'] for t in (plan or {}).get('tasks', [])
+                if t['id'] in jobs or store.task_path(t['id']).name in store.corrupt
+                or (states.get(t['id'], {}).get('started') and states[t['id']].get('status') != DONE)]
+
+    def _mode_refusal(self, half_way):
+        used = f'{self.mode.name} {self.mode.version}' if self.mode else 'the instructions it had'
+        more = f' and {len(half_way) - 8} more' if len(half_way) > 8 else ''
+        return ('The mode cannot be changed while tasks are started and not merged yet. Finish the running tasks first '
+                f'({", ".join(half_way[:8])}{more}) and pause the ones not started yet. Until then the project goes on '
+                f'with {used}.')
+
+    def settle_mode(self):
+        """Use the mode chosen in the settings or in the plan, but only while no task is half way: the work, the
+        checks, the review and the approval of a task always follow the same mode. Until then the choice waits.
+        True if the mode changed."""
+        chosen = self.config.chosen_mode(self.plan)
+        if chosen == self._mode_choice(self.svc.get('mode')):
+            self._mode_waits = None
+            return False
+        half_way = self._half_way(self.store, self.plan, self.jobs)
+        if half_way:
+            if self._mode_waits != chosen:
+                self._mode_waits = chosen
+                text = self._mode_refusal(half_way) + ' The new choice is then used by itself.'
+                self.log.warn('CONFIG', text, event='mode_note', summary=text)
+            return False
+        self._use_mode(self.config.mode_for(self.plan))
+        self._mode_waits = None
+        return True
+
+    def _use_mode(self, mode):
+        """Keep a copy of the mode before it is used: its files can then change without changing this project. The
+        choice is saved before any step follows it."""
+        if mode is not None:
+            modes.accept(self.store.state_dir, mode)
+        self.mode = mode
         if mode is None:
             self.svc.pop('mode', None)
         else:
-            modes.accept(self.store.state_dir, mode)
             self.svc['mode'] = mode.words()
         self.log.task_word = mode.words()['task'] if mode else 'task'
+        self.save_svc()
 
     def mode_notes(self):
         """One line for each thing a person should know about the mode: changed files, newer version, own texts."""
@@ -198,13 +235,13 @@ class Service:
         for role, kind in (('author', 'code'), ('reviewer', 'review')):
             path = self.config.instructions_path(role, kind)
             try:
-                own = path is not None and not modes.standard(role, path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
+                own = path is not None and not modes.standard(role, modes.read_own(path))
+            except (OSError, modes.ModeProblem):
                 continue        # the step itself reports it
             if own:
                 found.append(('WARN', f'The {mode.role_name(role)} follows the instructions of the project in {path}, '
-                                      f'not the ones of the mode {mode.label}. To use the mode, remove "instructions" '
-                                      'from project.json.'))
+                                      f'not the ones of the mode {mode.label}. The skills of the mode are still '
+                                      'added. To use its instructions, remove "instructions" from project.json.'))
         for level, text in found:
             self.log.emit(level, 'CONFIG', text, event='mode_note', summary=text)
 
@@ -366,7 +403,6 @@ class Service:
         cur_sha = plan_hash(cur) if cur else None
         if cur_sha not in (j['old_sha'], j['new_sha']):
             raise OrchestratorError('The installed plan is not the one expected by the record')
-        self.accept_mode(self.config, new_plan)
         write_json(self.store.state_dir / 'plan' / 'revisions' / f"{j['new_rev']:04d}.json",
                    {k: v for k, v in j.items() if k != 'text'} | {'plan': new_plan})
         if cur_sha != j['new_sha']:
@@ -393,6 +429,7 @@ class Service:
         self.plan = new_plan
         self.svc['plan'] = {'rev': j['new_rev'], 'sha': j['new_sha'], 'installed': j['utc'], 'by': j['by']}
         self.save_svc()
+        self.settle_mode()
         (self.store.state_dir / 'plan' / 'journal.json').unlink(missing_ok=True)
         d = j['delta']
         self.log.info('PLAN', f"Plan revision {j['new_rev']} installed by {j['by']} ({(j['old_sha'] or '-')[:12]} -> {j['new_sha'][:12]}); "
@@ -420,6 +457,11 @@ class Service:
             for tid, fields in delta(self.plan, new_plan)['changed'].items():
                 if set(fields) - {'priority', 'status', 'stream'} and (self.store.task(tid) or {}).get('integration_journal'):
                     errors.append(f'{tid}: an interrupted merge must be completed before the task can change')
+            chosen = self.config.chosen_mode(new_plan)
+            if chosen not in (self.config.chosen_mode(self.plan), self._mode_choice(self.svc.get('mode'))):
+                half_way = self._half_way(self.store, self.plan, self.jobs)     # V51
+                if half_way:
+                    errors.append(self._mode_refusal(half_way))
         return errors, warnings
 
     def verify_installed_plan(self):
@@ -607,7 +649,8 @@ class Service:
                 self._discard_carried_out()
             self.log.info('ORCHESTRATOR', f'Service started, project {self.config.project_id}, pid {os.getpid()}', event='start',
                           config=self.config.redacted())
-            self.accept_mode(self.config, self.plan)
+            if not self.settle_mode():
+                self._use_mode(self.mode)   # its copy may have been deleted
             controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
             self.refresh_process_holds(recover=True)
             with process_scope(self.process_registry, '_recovery'):
@@ -653,15 +696,13 @@ class Service:
                 for sid, agent in self.config.agents.items()
             })
             self.release_agents()
-            for t in self.store.tasks().values():
-                if self._drop_outdated_reply(t):  # V51: the instructions changed while Orkestrator was stopped
-                    self.store.save_task(t)
             if managed_token:
                 from .managed import probation
                 if not probation(self, managed_token):
                     raise StartupRefused('Managed probation aborted')
             self.pipeline.git_logs.sweep(self.inline)
-            self.mode_notes()
+            if not self._mode_waits:
+                self.mode_notes()
         except Exception:
             self.release()
             raise
@@ -781,8 +822,6 @@ class Service:
         if changes:
             self.log.info('CONFIG', 'project.json updated: ' + ', '.join(changes),
                           event='config_reloaded', changes=changes)
-            if any(c.startswith('mode') for c in changes):
-                self.mode_notes()
         return True
 
     def check_reload(self, candidate):
@@ -799,9 +838,10 @@ class Service:
             if path is None or path == self.config.instructions_path(role, mode):
                 continue
             try:
-                path.read_text(encoding='utf-8')
-            except (OSError, ValueError) as ex:
-                raise ReloadBlocked(f'Instructions file not readable for roles.{role}: {path} ({type(ex).__name__})') from ex
+                modes.read_own(path)
+            except (OSError, modes.ModeProblem) as ex:
+                why = str(ex) if isinstance(ex, modes.ModeProblem) else type(ex).__name__
+                raise ReloadBlocked(f'Instructions file not readable for roles.{role}: {path} ({why})') from ex
 
     def apply_config(self, candidate):
         """Adopt valid settings while no step is running; the waiting work goes to the agents now in charge (V12)."""
@@ -815,7 +855,6 @@ class Service:
                 if t.get('started') and t.get('status') != DONE and not t.get('developed_by'):
                     t['developed_by'] = old.role_agent('author')
                     self.store.save_task(t)
-        self.accept_mode(candidate, self.plan)
         self.config = candidate
         self.pipeline.cfg = candidate
         self._adapters.clear()
@@ -861,23 +900,17 @@ class Service:
                 t.pop('development_wait', None)
             if agents_changed:
                 t['counters'].update(agent_errors=0, protocol_errors=0)  # they were about the agents before
-            self._drop_outdated_reply(t)
+            pending, task = t.get('protocol_recovery'), self.task(t['id'])
+            if pending and task:
+                try:
+                    same = pending.get('mandate') == self.pipeline.mandate(task, t)
+                except TaskBlocked:
+                    same = True  # instructions already missing before this edit: the step itself reports it
+                if not same:
+                    # A reply given for other instructions is not repaired: the step is done again on the same work.
+                    self.pipeline.clear_protocol(t)
             if t != before:
                 self.store.save_task(t)
-
-    def _drop_outdated_reply(self, t):
-        """A reply given for other instructions is not repaired: the step is done again on the same work. Files, open
-        questions and blocks of the task stay as they are. True if there was one."""
-        pending, task = t.get('protocol_recovery'), self.task(t['id'])
-        if not pending or not task or t.get('status') == DONE:
-            return False
-        try:
-            if pending.get('mandate') == self.pipeline.mandate(task, t):
-                return False
-        except TaskBlocked:
-            return False  # instructions already missing before this edit: the step itself reports it
-        self.pipeline.clear_protocol(t)
-        return True
 
     def _reroute_questions(self):
         """An open question for a role that nobody has any more goes to the role now in charge of its category."""
@@ -1042,6 +1075,8 @@ class Service:
                 if self.storage.ready:
                     self.storage.sync()
                 if self._reload_config():
+                    if self.settle_mode():
+                        self.mode_notes()
                     self.dispatch()
         self.drain_accounting()
         try:
@@ -2254,8 +2289,6 @@ class Service:
         touched = set(d['changed']) | set(d['removed'])
         if touched & set(self._process_holds):
             return {'ok': False, 'error': 'Earlier processes must end before their tasks can change'}
-        if self.jobs and (self.plan or {}).get('mode') != new.get('mode'):
-            touched |= {t['id'] for t in self.tasks()}  # V51: the mode is about every task
         if touched & set(self.jobs):
             self._held |= touched  # nessun nuovo passo per questi task finché la modifica non è applicata
             return {'ok': True, 'deferred': True}
@@ -2270,7 +2303,6 @@ class Service:
                 self.store.save_task(s)
         self._branch_cache = {}
         if 'mode' in d['top_level']:
-            self._requeue_waiting(False)  # a reply given for the earlier instructions is not repaired
             self.mode_notes()
         return {'ok': True, 'message': f"revision {self.svc['plan']['rev']}", 'warnings': warnings}
 

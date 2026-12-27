@@ -304,9 +304,13 @@ class ProjectConfig:
     def mode_for(self, plan=None):
         """Mode in use: the one of the plan, else the one of project.json, else None (Coding as before V51: the
         instructions of the project, or the ones in the engine)."""
-        return self._find_mode(plan['mode']) if isinstance(plan, dict) and 'mode' in plan else self.mode
+        return self.find_mode(plan['mode']) if isinstance(plan, dict) and 'mode' in plan else self.mode
 
-    def _find_mode(self, chosen):
+    def chosen_mode(self, plan=None):
+        """The choice that ``mode_for`` follows, {"name", "version"} or None, without reading the mode."""
+        return plan['mode'] if isinstance(plan, dict) and 'mode' in plan else self.data.get('mode')
+
+    def find_mode(self, chosen):
         try:
             return modes.find(chosen, self.root)
         except modes.ModeProblem as ex:
@@ -609,7 +613,7 @@ class ProjectConfig:
                 errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET} (it reads {v})')
         if errors:
             raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
-        self.mode = self._find_mode(d['mode']) if 'mode' in d else None     # null is a mistake, not a choice
+        self.mode = self.find_mode(d['mode']) if 'mode' in d else None     # null is a mistake, not a choice
 
 
 # Errors that malformed but syntactically valid JSON can raise while settings are merged and checked.

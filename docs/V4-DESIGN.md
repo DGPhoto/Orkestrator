@@ -170,7 +170,8 @@ ricontrolla che l'istanza sia ancora un'istanza Orkestrator e ancora ferma.
 Una **modalità** è una cartella con `mode.json` e un file di istruzioni per ruolo: solo istruzioni, skill e vocabolario.
 Passi, controlli, review, integrazione e regole di sicurezza restano al motore. Incluse: Coding (predefinita, stessi
 prompt della rc1) e Writing. Il progetto sceglie nome e versione in `project.json` o `plan.json` e conserva la copia
-accettata in `state/modes/`. Formato ed esempio in `docs/V4-V51.md`.
+accettata in `state/modes/`. La modalità non cambia mentre un task è iniziato e non ancora integrato. Formato
+ed esempio in `docs/V4-V51.md`.
 
 ### Installazione (V07)
 - L'utente scarica lo zip della release da GitHub, lo estrae, e fa doppio clic su

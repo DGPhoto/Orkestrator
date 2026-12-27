@@ -29,6 +29,7 @@ FILE = 'mode.json'
 FORMAT = 1
 DEFAULT = 'coding'
 MAX_BYTES = 200_000
+MAX_OWN_BYTES = 2_000_000     # texts of the project itself: the earlier versions had no limit
 # The accepted copy holds the three files in one JSON, where a character can take six times its space.
 MAX_COPY_BYTES = 3 * 6 * MAX_BYTES + 10_000
 # SHA-256 of the texts of every version of Coding, written in templates/ by the project wizard. They are here, and not
@@ -139,6 +140,10 @@ class Mode:
             missing = [added for mark, added in SECTIONS[role] if mark not in text]
             if missing:
                 text = '\n\n'.join([text.rstrip('\n'), *missing]) + '\n'
+        return self.with_skills(text, role, adapter)
+
+    def with_skills(self, text, role, adapter=None):
+        """``text``, from the mode or from the project, with the skills of ``role`` for this kind of assistant."""
         tools = (self.data['roles'][role].get('skills') or {}).get(ASSISTANTS.get(adapter)) or {}
         lines = [f'{label}: ' + ', '.join(tools[key]) for key, label in (('skills', 'Skills'), ('mcp', 'MCP servers'))
                  if tools.get(key)]
@@ -229,10 +234,10 @@ def text_problems(role, name, text):
     return problems
 
 
-def _read_regular(path, limit=MAX_BYTES):
+def _read_regular(path, limit=MAX_BYTES, links=False):
     """At most ``limit`` + 1 bytes of an ordinary file. Pipes and devices are refused before and after opening them:
     reading one could wait for ever, and every folder is read, also those of modes nobody chose."""
-    kind = os.lstat(path).st_mode
+    kind = (os.stat if links else os.lstat)(path).st_mode
     if stat.S_ISLNK(kind):
         raise ModeProblem(f'{path.name} is a link to another place: put the file itself in the folder')
     if stat.S_ISREG(kind):
@@ -259,6 +264,20 @@ def _read_text(path):
         raise ModeProblem(f'the file {path.name} is not saved as UTF-8 text: save it again choosing UTF-8') from ex
 
 
+def read_own(path):
+    """Text of a file that the project names (instructions, description of a task), as ``read_text`` gives it. The
+    engine reads it also outside the steps, so it must never wait or fill the memory. OSError if it is missing or
+    not readable, ModeProblem with the reason if it cannot be used. Links are accepted, as before the modes."""
+    path = Path(path)
+    raw = _read_regular(path, MAX_OWN_BYTES, links=True)
+    if len(raw) > MAX_OWN_BYTES:
+        raise ModeProblem(f'the file {path.name} is too long (at most {MAX_OWN_BYTES // 1_000_000} MB)')
+    try:
+        return raw.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+    except UnicodeDecodeError as ex:
+        raise ModeProblem(f'the file {path.name} is not saved as UTF-8 text: save it again choosing UTF-8') from ex
+
+
 def _read_description(folder):
     try:
         return json.loads(_read_text(Path(folder) / FILE))
@@ -279,9 +298,8 @@ def load(folder):
     except ModeProblem as ex:
         _refuse(folder, [str(ex)])
     problems, texts = description_problems(data), {}
-    own = data.get('name') if isinstance(data, dict) else None
-    if isinstance(own, str) and own in _included_names() and folder.parent != INCLUDED:
-        problems.append(f'the name "{own}" belongs to a mode of Orkestrator: choose another "name" for your copy')
+    if _reserved(data, folder.parent):
+        problems.append(_reserved_text(data['name']))
     roles = data.get('roles') if isinstance(data, dict) else None
     for role in ROLE_NAMES:
         name = (roles.get(role) or {}).get('instructions') if isinstance(roles, dict) \
@@ -311,6 +329,17 @@ def _folders(place):
 
 def _included_names():
     return {p.name.rpartition('-')[0] for p in _folders(INCLUDED)}      # <name>-<version>
+
+
+def _reserved(data, place):
+    """A copy in a folder of the person that still has the name of an included mode. It is never used, and never
+    hides the included one."""
+    name = data.get('name') if isinstance(data, dict) else None
+    return isinstance(name, str) and Path(place) != INCLUDED and name in _included_names()
+
+
+def _reserved_text(name):
+    return f'the name "{name}" belongs to a mode of Orkestrator: choose another "name" for your copy'
 
 
 def places(root=None):
@@ -378,7 +407,9 @@ def search(root, name, version):
                 unreadable.append(f'{folder}: {ex}')
                 continue
             if isinstance(data, dict) and data.get('name') == name:
-                if data.get('version') == version:
+                if _reserved(data, place):
+                    unreadable.append(f'{folder}: {_reserved_text(name)}')
+                elif data.get('version') == version:
                     found.append(folder)
                 else:
                     others.add(str(data.get('version')))
@@ -400,9 +431,9 @@ def find(value, root):
     return accepted(Path(root) / 'state', name, version) or search(root, name, version)
 
 
-def available(root=None):
-    """(newest version of each mode that can be used, Coding first; problems of the others)."""
-    newest, problems = {}, []
+def versions(root=None):
+    """(every version of the modes that can be used, Coding first and the newest first; problems of the others)."""
+    found, problems = {}, []
     for place in places(root):
         for folder in _folders(place):
             try:
@@ -410,10 +441,21 @@ def available(root=None):
             except ModeProblem as ex:
                 problems.append(str(ex))
                 continue
-            known = newest.get(mode.name)
-            if known is None or version_key(mode.version) > version_key(known.version):
-                newest[mode.name] = mode
-    return sorted(newest.values(), key=lambda m: (m.name != DEFAULT, m.title.casefold())), problems
+            found.setdefault((mode.name, mode.version), mode)       # the first place goes before, as in ``search``
+    ordered = sorted(found.values(), key=lambda m: version_key(m.version), reverse=True)
+    title = {}
+    for mode in ordered:
+        title.setdefault(mode.name, mode.title.casefold())          # versions stay together under the newest title
+    return sorted(ordered, key=lambda m: (m.name != DEFAULT, title[m.name], m.name)), problems
+
+
+def available(root=None):
+    """(newest version of each mode that can be used, Coding first; problems of the others)."""
+    found, problems = versions(root)
+    newest = {}
+    for mode in found:
+        newest.setdefault(mode.name, mode)
+    return list(newest.values()), problems
 
 
 def coding():
@@ -438,6 +480,14 @@ def notes(mode, root):
                                 'project goes on with the earlier text. To use the new one, give it a new version.'))
     except ModeProblem:
         pass        # the accepted copy is enough
+    for place in places(root)[:-1]:
+        for folder in _folders(place):
+            try:
+                data = _read_description(folder)
+            except ModeProblem:
+                continue
+            if _reserved(data, place) and data['name'] == mode.name:
+                out.append(('WARN', f'The mode in {folder} is not used: {_reserved_text(mode.name)}.'))
     for other in available(root)[0]:
         if other.name == mode.name and version_key(other.version) > version_key(mode.version):
             out.append(('INFO', f'A newer version of the mode {mode.title} is available: {other.version}. This project '

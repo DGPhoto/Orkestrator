@@ -894,21 +894,27 @@ class Pipeline:
                 out.append(f"Complete output: {result['log']}")
         return '\n'.join(out)
 
-    def template(self, agent_cfg, mode, default, without_mode=False, adapter=None):
+    def template(self, agent_cfg, mode, default, adapter=None):
         """Instructions of the project, else of the mode chosen (V51), else ``default``. A file that still has the
         text of Coding, as the project wizard writes it, is not a choice of the person: the mode comes first.
-        The skills are the ones for ``adapter``, if another agent does the step."""
-        chosen, role = None if without_mode else self.ctx.mode, 'author' if mode == 'code' else 'reviewer'
+        The skills of the mode are added to both: the ones for ``adapter``, if another agent does the step."""
+        chosen, role = self.ctx.mode, 'author' if mode == 'code' else 'reviewer'
+        adapter = adapter or agent_cfg.get('adapter')
         rel = (agent_cfg.get('instructions') or {}).get(mode) or self.cfg.data.get('instructions', {}).get(mode)
         if rel:
             p = self.cfg.path(rel)
             try:
-                text = p.read_text(encoding='utf-8')
+                text = modes.read_own(p)
             except OSError:
                 raise TaskBlocked('technical', f'Instructions file missing: {p}', topic='instructions_missing', path=p)
-            if chosen is None or not modes.standard(role, text):
+            except modes.ModeProblem as ex:
+                raise TaskBlocked('technical', f'Instructions file not usable: {p}: {ex}', topic='text_unusable',
+                                  path=p, why=str(ex))
+            if chosen is None:
                 return text
-        return default if chosen is None else chosen.template(role, adapter or agent_cfg.get('adapter'))
+            if not modes.standard(role, text):
+                return chosen.with_skills(text, role, adapter)
+        return default if chosen is None else chosen.template(role, adapter)
 
     def values(self, task, t, extra=None):
         v = {'project': self.cfg.project_name, 'task_id': task['id'], 'title': task['title'],
@@ -930,9 +936,12 @@ class Pipeline:
         ref = task.get('description_file')
         if ref:
             try:
-                text += '\n\n' + self.cfg.path(ref).read_text(encoding='utf-8')
+                text += '\n\n' + modes.read_own(self.cfg.path(ref))
             except OSError:
                 pass
+            except modes.ModeProblem as ex:
+                raise TaskBlocked('technical', f'Description file not usable: {ref}: {ex}', topic='text_unusable',
+                                  path=self.cfg.path(ref), why=str(ex))
         return text
 
     # --- sviluppo
@@ -965,7 +974,6 @@ class Pipeline:
             if bad:
                 t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
             before = fingerprint(repo, partial)
-            t['author_mandate'] = self.author_mandate(task)
             self.begin_turn(t, agent_id, before)  # before the notices are taken: a crash must not lose them
             if t.get('discarded'):
                 notices.append('SCARTATI: l\'orchestratore ha annullato le modifiche a questi file fuori perimetro: '
@@ -1098,29 +1106,6 @@ class Pipeline:
                           'coder': self.template(self.cfg.agents[self.cfg.role_agent('author')], 'code', DEFAULT_CODER_TEMPLATE),
                           'reviewer': self.reviewer_template(t)})
 
-    def author_mandate(self, task, without_mode=False):
-        """Fingerprint of what the author is asked to do: the task and the instructions of the author (V51)."""
-        from .plan import plan_hash, same_role_names
-        return plan_hash({'task': {k: v for k, v in same_role_names(task).items() if k not in ('priority', 'status', 'stream')},
-                          'description': self.task_description(task),
-                          'author': self.template(self.cfg.agents[self.cfg.role_agent('author')], 'code',
-                                                  DEFAULT_CODER_TEMPLATE, without_mode)})
-
-    def author_must_look_again(self, task, t):
-        """The work waiting for the checks was done with other instructions, for example those of another mode: they
-        changed after the author finished. The author works on the same files with the present ones (V51)."""
-        # Work of an earlier version has no record: modes did not exist, so it was done without one.
-        done_with = t.get('author_mandate') or self.author_mandate(task, without_mode=True)
-        if done_with == self.author_mandate(task):
-            return False
-        t.update(step=STEP_DEVELOP, mandate_changed=True, regate=False, agent_status=None, validation=[],
-                 validation_ok=False, validation_mandate=None, verdict=None, last_review=None,
-                 feedback='The instructions changed after the earlier round. Look at the existing work again with the '
-                          'present instructions, correct what is needed and answer DONE only if it is complete.')
-        self.ctx.log.info('TASK', f"{t['id']}: the instructions changed before the checks; the author looks at the work "
-                          'again, nothing is lost', task=t['id'], event='author_mandate_changed')
-        return True
-
     def promotion_guard(self, cancel):
         if (cancel is not None and cancel.is_set()) or self.ctx.log.failures or self.ctx.svc.get('safe_mode'):
             raise Interrupted('Not promoted: stop requested or technical log not available')
@@ -1151,7 +1136,7 @@ class Pipeline:
         # HEAD invariato oppure commit verificato e adottato. Un eventuale
         # nuovo commit avrà il proprio journal.
         t.pop('publish_journal', None)
-        if t.get('redevelop_pending') or self.author_must_look_again(task, t):
+        if t.get('redevelop_pending'):
             return
         perim = self.perimeter(task)
         paths, bad = g.changed(repo, perim, prune=True)
@@ -1521,23 +1506,14 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
                               topic='out_of_scope' if paths else 'no_result')
         return repo, g, br
 
-    def gate_outdated(self, task, t):
-        mandate = self.mandate(task, t)
-        return t.get('gate_mandate') != mandate or t.get('validation_mandate') != mandate
-
-    @staticmethod
-    def mandate_outdated(t):
-        t.update(step=STEP_DEVELOP, mandate_changed=True, verdict=None, last_review=None, validation_ok=False,
-                 agent_status=None)
-
     def integrate(self, task, t, cancel):
         tid = task['id']
         rid, ib = task['repository'], task['integration_branch']
         rc = self.repo_cfg(task)
         journal = t.get('integration_journal')
         self.promotion_guard(cancel)
-        if not journal and self.gate_outdated(task, t):
-            self.mandate_outdated(t)
+        if not journal and (t.get('gate_mandate') != self.mandate(task, t) or t.get('validation_mandate') != self.mandate(task, t)):
+            t.update(step=STEP_DEVELOP, mandate_changed=True, verdict=None, last_review=None, validation_ok=False, agent_status=None)
             return
         if t.get('verdict') != 'APPROVED' or t.get('last_review') != t.get('candidate') or t.get('agent_status') != 'DONE' or not t.get('validation_ok'):
             raise TaskBlocked('technical', 'The review of the task is not valid for the merge', topic='gate_invalid')
@@ -1576,15 +1552,6 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             if (t.get('redevelop_pending') and current == rec['head'] == base
                     and (not rc.get('push', True) or remote == base)):
                 t.pop('integration_journal')
-                return
-            if (current == rec['head'] == base and (not rc.get('push', True) or remote == base)
-                    and self.gate_outdated(task, t)):
-                # Interrupted before the merge began: the approval was given for other instructions (V51).
-                t.pop('integration_journal')
-                self.mandate_outdated(t)
-                self.ctx.log.info('TASK', f'{tid}: the instructions changed before the interrupted merge began; the '
-                                  'author looks at the work again, nothing is lost', task=tid,
-                                  event='author_mandate_changed')
                 return
         elif current != rec['head'] or (remote is not None and remote != current):
             raise BranchQuarantine(rid, ib, f'{ib} changed from outside')
