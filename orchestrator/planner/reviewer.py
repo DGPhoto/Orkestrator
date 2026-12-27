@@ -120,8 +120,10 @@ The report must be a string containing only a JSON object with one field, "parts
 Each part must contain only title and description (nonempty text with a complete assignment),
 allowed_paths (individual relative file names within the original patterns, no wildcards),
 acceptance_criteria (copy every original criterion verbatim to at least one part) and depends_on.
-Use arrays of strings for all three lists. Give each part files and criteria. Use separate files
-unless a dependency orders the parts. Parts get the original task ID followed by their position
+Use arrays of strings for all three lists. Give each part files and criteria. In each description,
+mark files used only for context as read-only, including files assigned to another part.
+Request changes only to files in that part's allowed_paths. Use separate files unless a
+dependency orders the parts. Parts get the original task ID followed by their position
 starting at 1. In depends_on list only such IDs for necessary prerequisites, otherwise use [].
 If there is no useful split, return an empty parts array."""
 

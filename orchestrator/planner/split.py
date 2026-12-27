@@ -92,18 +92,20 @@ def _goals(task, row, config, folder):
     text, complete = analysis._mandate(config.root, task)
     if not complete or not row['mandate_complete']:
         raise DraftError('Restore the missing description file before splitting this task.')
-    files = set(row['cited_files'])
-    if row['outside_scope'] or set(cited_files(text, files)) != files:
-        raise DraftError('Check the task description and allowed paths before splitting this task.')
     criteria = task['acceptance_criteria']
     if not criteria or not all(isinstance(c, str) and c.strip() for c in criteria):
         raise DraftError('Write clear acceptance criteria before splitting this task.')
+    files = set(row['cited_files'])
+    if set(cited_files(text, files)) != files:
+        raise DraftError('Check the task description and allowed paths before splitting this task.')
+    if row['outside_scope']:
+        raise NoGroups('Check the task description and allowed paths before splitting this task.')
     if len(files) < 2:
         raise NoGroups('Identify separate goals and the files each needs in the task description.')
     for name in sorted(files):
         path = context.check_path(folder, name)
         if path and path.is_dir():
-            raise DraftError('Name individual files for each goal instead of directories.')
+            raise NoGroups('Name individual files for each goal instead of directories.')
 
     parts = _instructions(text, files)
     objectives = _instructions(task['objective'], files)
@@ -152,13 +154,19 @@ def _replace(plan, tid, goals):
     return proposal
 
 
-def _show(label, plan, report, ids):
+def _show(label, plan, report, ids, *, reviewed=False):
     print(label)
     print(analysis.render(report))
     tasks = engine.tasks_by_id(plan)
+    references = {row['id']: row['outside_scope'] for row in report['tasks']}
     for tid in ids:
         task = tasks[tid]
         print(f"\n{tid} goal  {task['objective']}")
+        if reviewed:
+            print(f"  {task['description']}")
+            if references[tid]:
+                print(f"  Warning  {tid} mentions {', '.join(references[tid])} outside its allowed paths. "
+                      "Confirm that these references are read-only.")
         print('  Acceptance criteria')
         for criterion in task['acceptance_criteria']:
             print(f'    - {criterion}')
@@ -178,12 +186,12 @@ def _check_parts(before, after, proposal, tid, ids, reviewed):
     if {row['id'] for row in after['tasks']} != expected | set(ids):
         raise DraftError('Completed tasks changed during the check. Check the task IDs and try again.')
     if reviewed:
-        assist.check_overlap(proposal, ids)
+        assist.check_parts(proposal, ids, after['tasks'])
+        return
     for row in after['tasks']:
         if row['id'] not in ids:
             continue
-        # A prose assignment can have explicit allowed paths without naming them in the text.
-        if row['outside_scope'] or (not reviewed and row['cited_files'] != row['allowed_paths']):
+        if row['outside_scope'] or row['cited_files'] != row['allowed_paths']:
             raise DraftError(f'Cannot split {tid}. Check the files named in each instruction.')
 
 
@@ -233,7 +241,7 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted):
         ids = [task['id'] for task in proposal['tasks'] if task['id'] not in tasks]
         _check_parts(before, after, proposal, tid, ids, reviewed)
         print(f"\nSplit {tid} into {', '.join(ids)}.")
-        _show('After', proposal, after, ids)
+        _show('After', proposal, after, ids, reviewed=reviewed)
         if after['conflicts']:
             print('\nConflicts remain. Check the pairs above before using the proposal.')
         if after['first_start']['limited_count'] <= before['first_start']['limited_count']:

@@ -150,17 +150,21 @@ Both estimates use saved task states by ID. Completed tasks satisfy prerequisite
 
 ### Split a task written in prose
 
-Suppose task A says “Let people search for labels and export the results.” It allows changes under `src/*` and has separate checks for search and export. If the description gives no file names, try
+Suppose task A says “Let people search for labels and export the results. Read settings from `plan.json` and leave it unchanged.” It allows changes under `src/*` and has separate checks for search and export. To request a split, run
 
 ```text
 python3 -m orchestrator.planner split --instance my-instance --task A --assist --out proposals/search
 ```
 
-The Planner tries the local rules first. If they cannot identify separate groups, it asks the configured reviewer for two to four parts. This uses the same read-only command checks, temporary workspace and time limit as `draft` and can use your provider quota. Review the [reviewer settings](#reviewer-settings-and-data-shared) before you start.
+The Planner tries the local rules first. If they cannot identify separate groups, `--assist` asks the configured reviewer for two to four parts. This also works when the description names no files, mentions a folder or refers to a file outside the allowed paths, such as `plan.json` above. The request requires valid acceptance criteria and access to any description file the task specifies.
+
+The request uses the same read-only command checks, temporary workspace and time limit as `draft` and can use your provider quota. Review the [reviewer settings](#reviewer-settings-and-data-shared) before you start.
 
 The reviewer receives the task ID, title, objective, description including any description file, allowed paths and acceptance criteria (up to 32 KiB together). The Planner can add a filtered list of local file names within those paths, up to 128 KiB total. It sends no source excerpts or other assignments. Keep sensitive data out of the selected assignment.
 
 Each part needs a title, instructions, individual files and acceptance criteria. The Planner checks the files against the original paths and project rules. Parts sharing a file must be ordered by a dependency. Each original criterion must appear unchanged in at least one part. Check the assignments and dependencies under **After**.
+
+The reviewer is asked to mark files used for context as read-only. If a part mentions a file outside its own allowed paths, including a file assigned to another part, a warning names the part and file beside the full instructions under **After**. A reference grants no permission to edit the file. The Planner rejects direct edit instructions it recognizes, such as “Change `plan.json`.” Check each warning yourself because wording can vary.
 
 With `--assist`, the Planner saves a proposal only if the number of conflicting pairs falls or more tasks can start with the available slots. If neither improves, it explains why and exits successfully without saving. A failed review or invalid proposal returns exit code 1. The output folder may remain empty. Nothing is applied automatically.
 
@@ -238,7 +242,7 @@ Without `--task`, the Planner looks for tasks with at least two conflicting peer
 
 Describe each independent outcome in a separate sentence or line. Name all the files in the description, group the ones needed together and give each outcome a testable criterion. The Planner looks for separate groups of files in the description, objective and criteria. Each group needs a distinct instruction, objective or criterion after file names, punctuation and numbers are removed. A list of names or repeated labels alone gives no reason to split.
 
-Each cited file must be allowed and belong to one group. In a local project copy, use individual files and avoid paths through links. File-specific requirements stay with their group. Instructions, objectives and criteria without file names go to every child. Each child needs at least one criterion. Missing assignments, unclear groups or a single indivisible goal can leave no proposal. This is a successful check with exit code 0. Invalid input, a failed plan check or a save error returns 1.
+For a local split, each cited file must be allowed and belong to one group. In a local project copy, use individual files and avoid paths through links. File-specific requirements stay with their group. Instructions, objectives and criteria without file names go to every child. Each child needs at least one criterion. Missing assignments, unclear groups or a single indivisible goal can leave no proposal. This is a successful check with exit code 0. Invalid input, a failed plan check or a save error returns 1.
 
 The Planner copies the plan, replaces the selected task and checks the result with the same project settings. Child IDs append numbers starting at 1. An explicit development branch gets a numbered suffix. Check for name collisions. Children keep the original prerequisites, status, approvals, validation settings and shared resources. Each direct dependent waits for all children. The split instructions include the relevant text from `description_file` directly. Other tasks still use their original instance files.
 

@@ -146,6 +146,67 @@ class AssistedSplit(unittest.TestCase):
             self.assertIn(part['allowed_paths'][0], after)
             self.assertIn(part['acceptance_criteria'][0], after)
 
+    def test_external_reference_in_assignment_allows_review_but_never_expands_scope(self):
+        self.parent['description'] += ' Settings come from plan.json, which does not change.'
+        self.parts[0]['description'] += '. Read settings from plan.json.'
+        save(self.current, self.plan)
+        self.assertIn('No split for A', self.run_split('--task', 'A'))
+        self.adapter.assert_not_called()
+        log = self.run_split('--task', 'A', '--assist', saved=True)
+        self.assertRegex(log, r'Warning  A1 .*plan\.json')
+        self.adapter.return_value.run.assert_called_once()
+        self.assertIn('plan.json', self.inputs['description'])
+        self.assertEqual(self.inputs['allowed_paths'], ['src/*'])
+        self.assertEqual(self.proposed()['A1']['allowed_paths'], ['src/a.py'])
+
+    def test_cited_directory_allows_review_but_parts_still_need_files(self):
+        (self.repo / 'src' / 'labels').mkdir()
+        self.parent['description'] = 'Find labels under src/labels. Export with src/b.py.'
+        save(self.current, self.plan)
+        self.assertIn('individual files', self.run_split('--task', 'A'))
+        self.adapter.assert_not_called()
+        self.parts[0]['allowed_paths'] = ['src/labels']
+        self.assertIn('individual files', self.run_split('--task', 'A', '--assist', expected=1))
+        self.parts[0]['allowed_paths'] = ['src/labels/a.py']
+        self.run_split('--task', 'A', '--assist', saved=True)
+        self.assertEqual(self.adapter.return_value.run.call_count, 2)
+        self.assertEqual(self.proposed()['A1']['allowed_paths'], ['src/labels/a.py'])
+
+    def test_external_reference_does_not_bypass_required_inputs(self):
+        self.parent['description'] += ' Read plan.json.'
+        for criteria in ([], [' '], [None]):
+            self.parent['acceptance_criteria'] = criteria
+            save(self.current, self.plan)
+            self.assertIn('clear acceptance criteria', self.run_split('--task', 'A', '--assist'))
+        self.parent.update(acceptance_criteria=self.criteria, description_file='missing.md')
+        save(self.current, self.plan)
+        self.assertIn('missing description file', self.run_split('--task', 'A', '--assist'))
+        self.adapter.assert_not_called()
+
+    def test_context_file_in_part_is_reported_and_preserved(self):
+        self.parts[0]['description'] = 'Edit src/a.py to follow docs/STYLE.md.'
+        after = self.run_split('--task', 'A', '--assist', saved=True).split('\nAfter\n')[1]
+        self.assertRegex(after, r'Warning  A1 .*docs/STYLE\.md')
+        self.assertIn(self.parts[0]['description'], after)
+        self.assertNotIn('A1', after.split('Main warnings')[1].splitlines()[0])
+        part = self.proposed()['A1']
+        self.assertEqual(part['description'], self.parts[0]['description'])
+        self.assertEqual(part['allowed_paths'], ['src/a.py'])
+        prompt = self.adapter.return_value.run.call_args.args[1]
+        self.assertIn('read-only', prompt.split('Input follows as JSON.')[0])
+
+    def test_reference_to_another_part_is_not_a_write_instruction(self):
+        self.parts[1]['description'] += '. Do not touch src/a.py, which belongs to the other part.'
+        after = self.run_split('--task', 'A', '--assist', saved=True).split('\nAfter\n')[1]
+        self.assertRegex(after, r'Warning  A2 .*src/a\.py')
+        self.assertIn('With available slots (2) A1, A2', after)
+        self.assertEqual(self.proposed()['A2']['allowed_paths'], ['src/b.py'])
+
+    def test_explicit_edit_outside_part_names_the_part_and_file(self):
+        self.parts[1]['description'] += '. Update `src/a.py` as well.'
+        log = self.run_split('--task', 'A', '--assist', expected=1)
+        self.assertRegex(log, r'Error  .*A2 .*src/a\.py')
+
     def test_all_explicit_source_and_fallback_stay_local(self):
         self.parent['description'] = 'Find labels in src/a.py. Export from src/b.py.'
         save(self.initial, self.plan)

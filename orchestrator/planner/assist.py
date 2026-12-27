@@ -1,4 +1,5 @@
 """Ask for parts of one assignment. Only the Planner edits the plan copy."""
+import re
 from itertools import combinations
 
 from ..core import plan as engine
@@ -51,9 +52,27 @@ def goals(config, task, folder, out):
     return parts
 
 
-def check_overlap(proposal, ids):
-    """Check even suspended parts, which do not appear in the conflict count."""
+# Only recognize a direct instruction at the start of a sentence or list item.
+# "Do not touch x" and "Edit y to match x" can both cite x as context.
+_DIRECT_EDIT = re.compile(
+    r'(?:^|[.!?;]\s)[ \t]*(?:[-*][ \t]+)?(?:please\s+)?'
+    r'(?:change|edit|modify|update|rewrite|replace|delete|remove|rename|create|touch)\s+'
+    r'''(?:the file\s+)?(?:([`"'])([^\n`"']+)\1|([\w.+/-]+))''', re.I | re.M)
+
+
+def check_parts(proposal, ids, rows):
+    """Check instructions and overlap even for parts absent from the conflict count."""
     tasks = engine.tasks_by_id(proposal)
+    for row in rows:
+        part = row['id']
+        if part not in ids or not row['outside_scope']:
+            continue
+        for match in _DIRECT_EDIT.finditer(tasks[part]['description']):
+            name = (match[2] or match[3].rstrip('.')).removeprefix('./')
+            if name in row['outside_scope']:
+                raise DraftError(f'{part} asks to change {name} outside its allowed paths. '
+                                 'Check the files named in its instructions.')
+
     predecessors = engine.ancestors(proposal)
     for left, right in combinations(ids, 2):
         if left in predecessors[right] or right in predecessors[left]:
