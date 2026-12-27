@@ -90,6 +90,29 @@ Relative command line paths start in the current folder. A task's `description_f
 
 The command neither starts agents nor applies the plan. It uses local information only. Choose a JSON destination outside the instance and its repositories, separate from the plan. The command creates missing output folders and replaces an existing report. Without `--json` it only prints the report.
 
+## Open a plan map offline
+
+Use `map` to see which tasks depend on each other and read their full instructions.
+
+```text
+python3 -m orchestrator.planner map --instance DIR [--plan FILE] [--all] --out FILE.html
+```
+
+For example, from the engine folder, save the included example in a separate folder beside the engine.
+
+```text
+python3 -m orchestrator.planner map --instance examples/generic --out ../reports/plan.html
+```
+
+Open `plan.html` in a current browser. The file works offline and contains the task descriptions, so share it only with people who may read the plan. Run the command again to refresh it. Choose an output file outside the instance, repositories and exported project folder, separate from the source plan. The command creates missing folders and replaces the file in one step. If the plan is invalid or saving fails, the command returns 1 and leaves any previous map in place.
+
+- Follow each arrow from a prerequisite to the task waiting for it. Scroll sideways to see later levels. Hover over a dashed line or tap it to see why two tasks conflict.
+- Select a task to read its description, objective, acceptance criteria, allowed paths, dependencies, conflicts and warnings. The map shows the full text of `description_file` inside the instance when readable and uses `description` otherwise. Use Tab and Enter to open details and Esc to close them.
+- Search by ID or title. Press Enter to move between matches.
+- **First start** marks the group selected by `analyze` with available slots. Without usable settings it shows the estimate without slot limits. The estimate can include work already in progress or on hold.
+
+The map uses the same plan selection, saved states and analysis as `analyze`. By default completed tasks appear dimmed and count as satisfied prerequisites. Add `--all` to show them at full strength and repeat the analysis from the beginning. The task labels and remaining and completed counts still show saved progress. Use `--plan FILE` to inspect another plan.
+
 ## Read the results
 
 The opening summary shows how many tasks remain, how many completed tasks were excluded, how many can start together, the number of conflicting pairs and the most frequent warnings. With `--all` the task count covers the entire plan.

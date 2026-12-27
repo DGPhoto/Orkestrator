@@ -49,13 +49,24 @@ def completed(state):
     return state.get('status') == DONE or (isinstance(merged, str) and bool(merged.strip()))
 
 
-def _remaining(plan, root, warnings):
+def _work_plan(plan, root, report, remaining_only, with_details):
+    """Read each saved state once, retaining only the fields needed by the map."""
+    if not remaining_only and not with_details:
+        return plan
+    if with_details:
+        report['details'] = {}
     done = set()
     for task in plan['tasks']:
         tid = task['id']
         state = task_state(root, tid)
+        if with_details:
+            saved = state or {}
+            report['details'][tid] = dict(completed=completed(saved), status=saved.get('status'),
+                                          started=bool(saved.get('started')), file_text=_description_file(root, task))
+        if not remaining_only:
+            continue
         if state is None:
-            warnings.append(f'Cannot verify {safe_name(tid)}.json in state/tasks. Keeping {tid} in the analysis.')
+            report['warnings'].append(f'Cannot verify {safe_name(tid)}.json in state/tasks. Keeping {tid} in the analysis.')
         elif completed(state):
             done.add(tid)
     if not done:
@@ -82,25 +93,33 @@ def _first_start(plan, tasks, predecessors, conflicts, config):
             'limited_count': len(limited) if limited is not None else None}
 
 
-def _mandate(root, task):
-    text = task['description']
+def _description_file(root, task):
     ref = task.get('description_file')
     if ref:
         try:
             path = (root / ref).resolve()
-            if not path.is_relative_to(root) or not path.is_file():
-                raise ValueError
-            text += '\n' + path.read_text(encoding='utf-8-sig')
+            if path.is_relative_to(root) and path.is_file():
+                return path.read_text(encoding='utf-8-sig')
         except (OSError, ValueError, RuntimeError):
-            return text, False
-    return text, True
+            pass
+    return None
+
+
+def _combined(task, file_text):
+    if file_text is None:
+        return task['description'], not task.get('description_file')
+    return task['description'] + '\n' + file_text, True
+
+
+def _mandate(root, task):
+    return _combined(task, _description_file(root, task))
 
 
 def _size_limit(max_cited, typical):
     return max_cited if max_cited is not None else max(10, math.ceil(2 * (typical or 0)))
 
 
-def _task_report(root, task, predecessors, repo, names, changes, max_cited, scope_ratio):
+def _task_report(task, file_text, predecessors, repo, names, changes, max_cited, scope_ratio):
     tid = task['id']
     patterns = task['allowed_paths']
     perimeter = Perimeter(repo, patterns)
@@ -112,7 +131,7 @@ def _task_report(root, task, predecessors, repo, names, changes, max_cited, scop
         allowed = sum(perimeter.allowed(p) for p in literals.union(names))
 
     warnings = []
-    text, complete = _mandate(root, task)
+    text, complete = _combined(task, file_text)
     if not complete:
         warnings.append(f"Cannot read {task['description_file']}. Check the task description file inside the instance.")
     cited = cited_files(text, names or (), patterns)
@@ -169,7 +188,8 @@ def _validate(plan, config):
     return errors
 
 
-def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, scope_ratio=3):
+def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, scope_ratio=3,
+            with_details=False):
     """Analyze an in-memory plan without installing it. The caller loads the optional configuration."""
     root = Path(root).resolve()
     report = {'errors': _validate(plan, config), 'warnings': [], 'conflicts': [], 'tasks': [], 'first_start': None}
@@ -179,7 +199,7 @@ def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, sc
     if report['errors']:
         return report
     # Validate the full plan before treating completed prerequisites as satisfied.
-    work = _remaining(plan, root, report['warnings']) if remaining_only else plan
+    work = _work_plan(plan, root, report, remaining_only, with_details)
     tasks = engine.tasks_by_id(work)
     report['excluded_completed'] = len(plan['tasks']) - len(tasks)
     predecessors = engine.ancestors(work)
@@ -202,12 +222,13 @@ def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, sc
             report['baselines'].append({'repository': key[0], 'integration_branch': key[1],
                                         'sample_size': len(changes), 'median_changed': typical,
                                         'max_cited': _size_limit(max_cited, typical), 'scope_ratio': scope_ratio})
-        report['tasks'].append(_task_report(root, task, predecessors[tid], repo, names, changes,
+        file_text = report['details'][tid]['file_text'] if with_details else _description_file(root, task)
+        report['tasks'].append(_task_report(task, file_text, predecessors[tid], repo, names, changes,
                                             max_cited, scope_ratio))
     return report
 
 
-def _main_warnings(report):
+def main_warnings(report):
     counts = Counter()
     for row in report['tasks']:
         for warning in row['warnings']:
@@ -241,7 +262,7 @@ def render(report):
               f"Can start now  {count(start['limited_count'])} with available slots"
               f"  |  {start['theoretical_count']} without slot limits",
               f"Conflicting pairs  {len(report['conflicts'])}",
-              f"Main warnings  {_main_warnings(report)}"]
+              f"Main warnings  {main_warnings(report)}"]
     lines.extend(f'Warning  {w}' for w in report['warnings'])
     for baseline in report['baselines']:
         history = 'No past changes found'

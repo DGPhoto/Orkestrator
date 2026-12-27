@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Plan map</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page:#f4f6fa; --paper:#fff; --ink:#18283e; --quiet:#50617a; --line:#cbd5e2;
+  --edge:#586e88; --conflict:#ab4018; --first:#007459; --active:#5f46b4; --focus:#135fc5;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page:#101723; --paper:#1c2839; --ink:#edf3ff; --quiet:#b4c3db; --line:#435570;
+    --edge:#9badc8; --conflict:#ffab81; --first:#67e1bd; --active:#c2aeff; --focus:#8bc0ff;
+  }
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--page); color:var(--ink); font:1rem/1.5 system-ui,sans-serif }
+main { margin:auto; max-width:110rem; padding:clamp(.75rem,3vw,2.5rem) }
+h1,h2,h3,p,dl,dd { margin:0 }
+h1,h2 { line-height:1.2; letter-spacing:-.03em }
+h3 { margin-top:1.3rem; font-size:1rem }
+p,ul { margin-top:.4rem }
+ul { padding-left:1.3rem }
+p,li,dialog { overflow-wrap:anywhere }
+.source,.note,.legend,dt,output { color:var(--quiet); font-size:.9rem }
+dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));
+     margin:1.3rem 0 1rem; gap:1px; border:1px solid var(--line); background:var(--line);
+     border-radius:1rem; overflow:hidden }
+dl div { padding:.9rem 1.2rem; background:var(--paper) }
+dd { font-size:1.8rem; font-weight:650; font-variant-numeric:tabular-nums }
+.starts { color:var(--first) }
+.pairs { color:var(--conflict) }
+.tools,.legend { display:flex; flex-wrap:wrap; gap:.6rem 1.4rem; align-items:center }
+.tools { margin:1.6rem 0 .7rem; justify-content:space-between }
+input,button { border:1px solid var(--edge); border-radius:.6rem; padding:.55rem .8rem;
+               background:var(--paper); color:var(--ink); font:inherit; max-width:100% }
+input { width:20rem }
+button { cursor:pointer }
+button:hover { border-color:var(--focus); color:var(--focus) }
+output { display:block }
+.legend span { display:flex; align-items:center; gap:.45rem }
+.legend span::before { content:""; width:2rem; border-top:2px solid var(--edge) }
+.legend .pairs::before { border-top:2px dashed }
+.legend .starts::before { width:1rem; height:.7rem; border:2px solid; border-radius:.25rem }
+#graph { overflow:auto; max-height:72vh; border:1px solid var(--line); border-radius:1rem;
+         background:radial-gradient(var(--line) .8px,transparent 1px) 0 0/18px 18px }
+svg { display:block; font-size:14px; fill:var(--ink) }
+.level { font-weight:600; fill:var(--quiet) }
+.dependency,.conflict { stroke:var(--edge); stroke-width:2; fill:none }
+#arrow { fill:var(--edge) }
+.conflict { stroke:var(--conflict); pointer-events:stroke }
+.conflict .hit { stroke:transparent; stroke-width:20 }
+.conflict:is(:focus,:hover) path:last-child { stroke-width:4 }
+[role=button] { cursor:pointer }
+.card { fill:var(--paper); stroke:var(--line); stroke-width:1.5 }
+.node { --status:var(--quiet) }
+.active { --status:var(--active) }
+.completed { --status:var(--first) }
+.suspended { --status:var(--conflict) }
+.status,circle { fill:var(--status); font-weight:650 }
+.priority,.identifier { fill:var(--quiet) }
+.identifier,.heading { font-weight:650 }
+.heading { font-size:16px }
+.first .card { stroke:var(--first); stroke-width:3 }
+.badge { fill:var(--first); font-weight:700 }
+.faded .card { fill:var(--page); stroke-width:1 }
+.faded .heading { fill:var(--quiet); font-weight:500 }
+.node.miss { opacity:.25 }
+.node:is(:hover,:focus,.match) { opacity:1 }
+.node:is(:hover,:focus,.match) .card { stroke:var(--focus); stroke-width:4 }
+:focus-visible { outline:3px solid var(--focus); outline-offset:3px }
+dialog { background:var(--paper); color:var(--ink); width:min(42rem,94vw); max-height:88vh;
+         padding:0 clamp(1rem,4vw,2rem) 2rem; border:1px solid var(--line); border-radius:1rem }
+dialog::backdrop { background:#09162899 }
+dialog form { position:sticky; top:0; text-align:right; padding:.7rem 0; background:var(--paper) }
+.description,dialog p,dialog li { white-space:pre-wrap }
+.description { margin-top:.5rem; padding:1rem; background:var(--page); border-radius:.6rem }
+</style>
+</head>
+<body>
+<main>
+<h1>Plan map</h1>
+<p class="source">$source</p>
+<dl>
+<div><dt>Tasks remaining</dt><dd>$remaining</dd></div>
+<div><dt>Completed</dt><dd>$completed</dd></div>
+<div><dt>Can start now</dt><dd class="starts">$starts</dd></div>
+<div><dt>Conflicting pairs</dt><dd class="pairs">$pairs</dd></div>
+</dl>
+<p>$mode $slots</p>
+<p class="note">First start is an estimate based on the plan. It can include work already in progress or on hold.</p>
+<p><strong>Main warnings</strong> · $warnings</p>
+$general
+<div class="tools">
+<div>
+<input type="search" id="search" aria-label="Find a task by ID or title" placeholder="Find a task by ID or title">
+<output for="search" id="result"></output>
+</div>
+<div class="legend">
+<span>Dependency →</span><span class="pairs">Conflict</span><span class="starts">First start</span>
+</div>
+</div>
+<section id="graph" tabindex="0" aria-label="Plan dependencies">
+<svg width="$width" height="$height" role="group" aria-label="Tasks by dependency level">
+<defs>
+<marker id="arrow" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto">
+<path d="M0 0 L7 3.5 L0 7 Z"/>
+</marker>
+</defs>
+$edges
+$nodes
+</svg>
+</section>
+<p class="note">Follow the arrows from each task to the tasks waiting for it. Select a task or a dashed line for details. Use Tab and Enter to open, and Esc to close.</p>
+</main>
+$panels
+<dialog id="reason" aria-label="Conflict">
+<form method="dialog"><button autofocus>Close</button></form>
+<h2>Conflict</h2><p></p>
+</dialog>
+<script>
+const graph = document.getElementById('graph');
+const nodes = Array.from(graph.querySelectorAll('.node'));
+const search = document.getElementById('search');
+const result = document.getElementById('result');
+
+// Fit unusually wide labels. The title and dialog retain the full text.
+for (const label of graph.querySelectorAll('.identifier,.heading,.priority')) {
+  const max = label.matches('.priority') ? 128 : label.matches('.first .identifier') ? 155 : 256;
+  if (label.getComputedTextLength() > max) {
+    const letters = Array.from(label.textContent).slice(0, 40);
+    while (letters.length && label.getComputedTextLength() > max) {
+      letters.pop();
+      label.textContent = letters.join('') + '…';
+    }
+  }
+}
+
+function openDetails(item) {
+  const panel = document.getElementById(item.getAttribute('aria-controls'));
+  if (item.matches('.conflict')) panel.querySelector('p').textContent = item.getAttribute('aria-label');
+  panel.showModal();
+  panel.scrollTop = 0;
+}
+for (const item of graph.querySelectorAll('[role=button]')) {
+  item.addEventListener('click', () => openDetails(item));
+  item.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      openDetails(item);
+    }
+  });
+}
+
+let matches = [];
+let index = 0;
+function locate() {
+  result.textContent = matches.length ? (index + 1) + ' of ' + matches.length + ' · Enter for next' : 'No matches';
+  if (!matches.length) return;
+  const card = matches[index].getBoundingClientRect();
+  const box = graph.getBoundingClientRect();
+  graph.scrollBy(card.left - box.left + (card.width - box.width) / 2,
+                 card.top - box.top + (card.height - box.height) / 2);
+}
+search.addEventListener('input', () => {
+  const term = search.value.trim().toLowerCase();
+  matches = [];
+  index = 0;
+  for (const node of nodes) {
+    const found = node.dataset.id.toLowerCase().includes(term) || node.dataset.title.toLowerCase().includes(term);
+    node.classList.toggle('miss', !found);
+    node.classList.toggle('match', !!term && found);
+    if (term && found) matches.push(node);
+  }
+  if (term) locate();
+  else result.textContent = '';
+});
+search.addEventListener('keydown', event => {
+  if (event.key === 'Enter' && matches.length) {
+    index = (index + 1) % matches.length;
+    locate();
+  }
+});
+</script>
+</body>
+</html>
