@@ -8,6 +8,7 @@ English: what happened, why a decision is needed, numbered choices and a suggest
 text (any language) is kept under "Details" in ``context`` and, complete, in ``technical``.
 """
 import hashlib
+import os
 import re
 from pathlib import PureWindowsPath
 from typing import NamedTuple
@@ -15,6 +16,11 @@ from typing import NamedTuple
 from .util import iso, read_json, write_json, write_text_atomic
 
 OPEN, ANSWERED, WITHDRAWN = 'open', 'answered', 'withdrawn'
+BACKUP = 'questions-earlier-version'  # copy of questions.json made before its questions are rewritten (V54)
+# V54: a question of an earlier version keeps its own fields in the file, so that version still shows it as before.
+# The words of this version are saved next to them, under this name.
+ENGLISH = 'english'
+WORDS = ('topic', 'summary', 'problem', 'context', 'alternatives', 'actions', 'recommendation', 'consequences', 'technical')
 
 # What the engine does with a choice. An answer in the person's own words works like RETRY.
 RETRY = 'retry'      # try the same step again; the answer is given to the AI
@@ -380,6 +386,8 @@ def asked(q):
 
 def upgrade(q):
     """A question saved by an earlier version, in plain English. Others are returned as they are."""
+    if isinstance(q.get(ENGLISH), dict):  # already done: saved next to the original
+        return {**{k: v for k, v in q.items() if k != ENGLISH}, **q[ENGLISH]}
     if (q.get('status') != OPEN or not q.get('kind') or q['kind'] in OWN_TEXT or q.get('technical')
             or q.get('storage')):
         return q
@@ -422,12 +430,54 @@ class Questions:
         self.clock = clock
         self.project = project_id
         self.data = read_json(self.path, {'next': 1, 'items': []})
-        items = [upgrade(q) for q in self.data['items']]
-        self.upgraded = items != self.data['items']  # saved by the service, when it holds the lock
+        items, self.originals, self.upgraded = [], {}, False
+        for old in self.data['items']:
+            q = upgrade(old)
+            if q is not old:
+                self.originals[q['id']] = {k: old[k] for k in WORDS if k in old}
+                self.upgraded = self.upgraded or ENGLISH not in old  # saved by the service, when it holds the lock
+            items.append(q)
         self.data['items'] = items
 
+    def for_file(self, q):
+        """V54: the question as saved: an earlier one has its own fields, and the English words in ``english``."""
+        original = self.originals.get(q['id'])
+        if original is None:
+            return q
+        return {**{k: v for k, v in q.items() if k not in WORDS}, **original, ENGLISH: {k: q[k] for k in WORDS if k in q}}
+
+    def keep_original(self):
+        """V54: the file of the earlier version, byte for byte, before the first rewrite. A copy is never replaced:
+        after a return to that version and a new update, the next one gets a number. If the copy cannot be
+        written the error goes up, and the original is not touched."""
+        try:
+            original = self.path.read_bytes()
+        except FileNotFoundError:
+            return
+        n, copy = 1, self.dir / f'{BACKUP}.json'
+        while copy.exists():
+            if copy.read_bytes() == original:
+                return  # interrupted between the copy and the rewrite
+            n += 1
+            copy = self.dir / f'{BACKUP}-{n}.json'
+        tmp = copy.with_name(copy.name + f'.{os.getpid()}.tmp')
+        try:
+            with open(tmp, 'wb') as f:
+                f.write(original)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, copy)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
     def save(self):
-        write_json(self.path, self.data)
+        if self.upgraded:
+            self.keep_original()
+        write_json(self.path, {**self.data, 'items': [self.for_file(q) for q in self.data['items']]})
         self.upgraded = False
         self.render()
 
