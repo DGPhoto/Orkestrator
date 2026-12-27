@@ -121,7 +121,7 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
 
 - **D23.** Il **menu interattivo resta sempre aperto** e diventa il punto di controllo: da lì si vedono **stato,
   avanzamento, ETA, log e tutto il resto di ogni progetto**, e si danno istruzioni senza uscire. Note di Claude:
-  - **Panoramica** di tutti i progetti, aggiornata da sola ogni pochi secondi: stato, task in corso e fase,
+  - **Panoramica** del progetto, aggiornata da sola ogni pochi secondi: stato, task in corso e fase,
     avanzamento ed ETA, domande e approvazioni in attesa, quota degli agenti, ultimi errori.
   - **Dettaglio di un progetto:** elenco dei task, log dell'attività che scorre dal vivo, report (V13), cronologia
     delle review e delle domande.
@@ -134,6 +134,16 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   - Solo libreria standard: vista a schermo intero dove il terminale lo permette, altrimenti ripiego a testo
     semplice (anche su Windows).
   - Base già presente nella 4.0 rc2: `progress --watch` e `report` (V13), più progetti contemporanei (V14).
+  - **Precisazione dell'operatore (28/12): un menu, un progetto.** All'avvio il menu chiede su quale progetto
+    lavorare, con tre scelte: **creare** un progetto nuovo (procedura guidata), **lanciare** un progetto fermo,
+    **attaccarsi** a un progetto già attivo. Da quel momento quella finestra resta **agganciata a quel progetto**
+    per tutta la sessione: stato, log, avanzamento e azioni riguardano solo lui. Per seguire un altro progetto si
+    apre un'altra finestra di menu. La panoramica di tutti i progetti serve solo come schermata di scelta iniziale.
+    Note di Claude: l'aggancio vale anche se intanto, da un'altra finestra, si avvia o si usa un altro progetto;
+    se il progetto agganciato viene spostato o cancellato, il menu lo dice e torna alla scelta, senza mai
+    passare da solo a un altro progetto; il titolo della finestra e la testata del menu mostrano sempre il nome
+    del progetto; "attaccarsi" non avvia un secondo motore sullo stesso progetto; uscire dal menu non ferma il
+    progetto, a meno di sceglierlo esplicitamente.
 
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
