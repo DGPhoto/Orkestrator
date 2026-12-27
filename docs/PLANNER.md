@@ -117,3 +117,112 @@ Here, 10 cited files are within the limit and 11 trigger a warning. The effectiv
 The JSON contains `errors`, general `warnings`, `conflicts`, `first_start` and `tasks`. Each task includes its own warnings, counts, direct dependencies and all predecessors. Conflicts include both a short explanation and the engine's detailed reasons. The same inputs, local files and history produce the same JSON bytes.
 
 Warnings, including conflicts, return exit code 0 for a valid plan. If the requested output cannot be saved, the command warns on standard error and keeps the plan's exit code. Check that the output was saved before using it. An earlier report may still exist.
+
+## Try a task split
+
+Use `split` to test one change to `DIR/plan.json` without starting an agent or contacting the service.
+
+```text
+python3 -m orchestrator.planner split --instance DIR [--task ID] --out DIR
+```
+
+Supply valid project settings so the Planner can check local folders, project rules and available slots. Use a new or empty output folder outside the instance, repositories and exported project. Choose a direct path without links or `..`. The only file saved is the proposed replacement plan, `plan.json`. The original files stay in place.
+
+### Reproduce the two-slot example
+
+Create an empty folder outside the engine and a subfolder called `instance`. Replace `DEMO` in the commands below with the full path of the empty folder. Save these two UTF-8 files in `instance`. The example uses placeholder commands and needs no repository, service or agent. Use it only with the Planner.
+
+Save the settings as `project.json`.
+
+```json
+{
+  "project": {"id": "example"},
+  "repositories": {"app": {"url": "repository", "integration_branches": {"dev": {}}}},
+  "workers": {"development": 2},
+  "agents": {"one": {"command": ["fake"], "max_sessions": 2}, "two": {"command": ["fake"]}},
+  "roles": {"author": "one", "reviewer": "two"},
+  "validation": {"steps": [{"name": "check", "command": ["fake"]}]}
+}
+```
+
+Save the tasks as `plan.json`.
+
+```json
+{
+  "schema_version": 1,
+  "tasks": [
+    {
+      "id": "A", "title": "Search and export", "objective": "Find and export data independently",
+      "description": "Add search to src/a. Add export to src/x. Keep existing shortcuts.",
+      "stream": "work", "priority": "normal", "repository": "app", "integration_branch": "dev",
+      "allowed_paths": ["src/*"],
+      "acceptance_criteria": ["src/a finds labels", "src/x exports tables", "Checks pass"]
+    },
+    {
+      "id": "B", "title": "Labels", "objective": "Clear labels", "description": "Edit src/b.",
+      "stream": "work", "priority": "normal", "repository": "app", "integration_branch": "dev",
+      "allowed_paths": ["src/b"], "acceptance_criteria": ["Labels are readable"]
+    },
+    {
+      "id": "C", "title": "Dates", "objective": "Consistent dates", "description": "Edit src/c.",
+      "stream": "work", "priority": "normal", "repository": "app", "integration_branch": "dev",
+      "allowed_paths": ["src/c"], "acceptance_criteria": ["Dates use one format"]
+    },
+    {
+      "id": "D", "title": "Guide", "objective": "Explain both features", "description": "Edit doc/d.",
+      "stream": "work", "priority": "normal", "repository": "app", "integration_branch": "dev",
+      "allowed_paths": ["doc/d"], "depends_on": ["A"], "acceptance_criteria": ["Both examples work"]
+    }
+  ]
+}
+```
+
+From the engine folder, run
+
+```text
+python3 -m orchestrator.planner split --instance "DEMO/instance" --task A --out "DEMO/split"
+python3 -m orchestrator.planner analyze --instance "DEMO/instance" --plan "DEMO/split/plan.json"
+```
+
+The first command prints both analyses. The second checks the saved proposal independently.
+
+| What to check | Before | After |
+| --- | --- | --- |
+| Allowed paths for the work | A can change `src/*` | A1 can change `src/a`, A2 can change `src/x` |
+| Conflicting pairs | 2 (A with B and C) | 0 |
+| First start without slot limits | A | A1, A2, B, C |
+| First start with two slots | A | A1, A2 |
+| D waits for | A | A1 and A2 |
+
+Check that A1 keeps the search criterion and A2 keeps the export criterion. Both keep the shortcut instruction and “Checks pass”. Try changing A to a single goal such as “Keep src/a and src/x identical.” with one matching criterion. Run `split` again with a fresh output folder. The report explains why the work stays together.
+
+### How the Planner chooses a split
+
+Without `--task`, the Planner looks for tasks with at least two conflicting peers or more cited files than the analysis size limit. It uses the default limit described above, including the adjustment for past changes. A wide scope alone can often be fixed by narrowing the allowed paths. Candidates are listed by decreasing conflict count, then decreasing cited count, then task ID. The Planner tries them in order and proposes one split per run. Use `--task ID` to examine a specific task even below the thresholds.
+
+Describe each independent outcome in a separate sentence or line. Name all the files in the description, group the ones needed together and give each outcome a testable criterion. The Planner looks for separate groups of files in the description, objective and criteria. Each group needs a distinct instruction, objective or criterion after file names, punctuation and numbers are removed. A list of names or repeated labels alone gives no reason to split.
+
+Each cited file must be allowed and belong to one group. In a local project copy, use individual files and avoid paths through links. File-specific requirements stay with their group. Instructions, objectives and criteria without file names go to every child. Each child needs at least one criterion. Missing assignments, unclear groups or a single indivisible goal can leave no proposal. This is a successful check with exit code 0. Invalid input, a failed plan check or a save error returns 1.
+
+The Planner copies the plan, replaces the selected task and checks the result with the same project settings. Child IDs append numbers starting at 1. An explicit development branch gets a numbered suffix. Check for name collisions. Children keep the original prerequisites, status, approvals, validation settings and shared resources. Each direct dependent waits for all children. The split instructions include the relevant text from `description_file` directly. Other tasks still use their original instance files.
+
+**Check the meaning yourself.** File names cannot prove that two outcomes are independent. Verify that every required file is named, common criteria can be met separately and no step needs the other result first. A shared resource can still prevent simultaneous starts. Compare the remaining conflicts and the estimate with available slots. Neither count predicts total time.
+
+### Apply a reviewed split manually
+
+For a real project, run the split against your own instance. Compare its on-disk plan with the installed revision and check for work already started or completed. The simulation assumes an empty queue. If the plan changed, repeat the check on the current plan in a fresh output folder. Never install the demonstration settings or plan.
+
+```text
+python3 -m orchestrator --instance my-instance plan status
+python3 -m orchestrator.planner split --instance my-instance --task A --out proposals/search
+python3 -m orchestrator.planner analyze --instance my-instance --plan proposals/search/plan.json
+```
+
+Review the complete replacement in `proposals/search/plan.json`. Repeat the analysis after edits. Compare the **Original plan identifier** printed by `split` with the full identifier on the **Installed revision** line from `plan status`. If they match, replace `ORIGINAL_ID` below with that identifier. This lets the service reject the change if another plan was installed during your review. Only when ready, submit the proposal to the running service.
+
+```text
+python3 -m orchestrator --instance my-instance plan apply proposals/search/plan.json --expected-sha ORIGINAL_ID --reason "Separate search and export"
+python3 -m orchestrator --instance my-instance plan status
+```
+
+Check the installed revision again if the service is still finishing work. Applying a plan leaves the instance's `plan.json` unchanged, so the two versions may now differ. If they differ before a new split, reconcile the files with the current plan first.

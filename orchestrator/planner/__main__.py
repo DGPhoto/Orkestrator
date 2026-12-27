@@ -1,4 +1,4 @@
-"""Command line for analyzing plans and preparing drafts."""
+"""Command line for analyzing plans, drafting tasks and checking splits."""
 import argparse
 import json
 import os
@@ -11,6 +11,7 @@ from ..core.util import read_json
 from .analysis import analyze, render
 from .draft import draft
 from .evidence import local_folders
+from .split import split
 
 
 def _positive(value):
@@ -57,9 +58,17 @@ def main(argv=None):
                          help='UTF-8 text describing the goals and relevant files.')
     propose.add_argument('--out', type=Path, metavar='DIR', required=True,
                          help='New or empty folder outside the instance and repositories.')
+    divide = commands.add_parser('split', help='Check a task split on a copy of the plan.')
+    divide.add_argument('--instance', type=Path, metavar='DIR', required=True,
+                        help='Folder containing plan.json and project.json.')
+    divide.add_argument('--task', metavar='ID', help='Check only this task, regardless of size or conflicts.')
+    divide.add_argument('--out', type=Path, metavar='DIR', required=True,
+                        help='New or empty folder outside the instance and repositories.')
     args = parser.parse_args(argv)
     if args.command == 'draft':
         return draft(args.instance, args.request, args.out)
+    if args.command == 'split':
+        return split(args.instance, args.task, args.out)
     root = args.instance.resolve()
     source = args.plan or root / 'plan.json'
     try:
