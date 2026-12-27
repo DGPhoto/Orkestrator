@@ -259,6 +259,82 @@ class Resume(Case):
         self.assertEqual(self.engine_settings()['workers']['development'], 2)
 
 
+class ApprovalsCounted(Case):
+    """The approvals in the summaries follow the level of the session, not only the one of the project."""
+
+    def prepare(self, level):
+        plan = self.example_plan()
+        plan['tasks'] = plan['tasks'][:1]
+        plan['tasks'][0].pop('approval_required', None)     # as ``ork task add`` writes it
+        self.install_plan(plan)
+        self.assertEqual(self.ork('settings', '--autonomy', level), 0, self.text)
+        self.assertEqual(self.project()['autonomy'], level)
+
+    def resume(self, *args):
+        self.out.seek(0)
+        self.out.truncate()
+        self.assertEqual(self.orch_default('--resume', *args), 0, self.text)
+        [line] = [x for x in self.text.splitlines() if 'Approvals waiting for you:' in x]
+        return line.split('Approvals waiting for you: ')[1].split('.')[0]
+
+    def stop(self):
+        from orchestrator.ui import sessions
+        service = json.loads((self.instance / 'state' / 'service.json').read_text(encoding='utf-8'))
+        self.write_state('service.json', {**service, 'status': 'STOPPED'})
+        sessions.finish_current(self.system(), self.instance)
+        self.clock.t += 3600
+        self.assertFalse(self.last()['open'])
+        return self.last()['summary']['approvals']
+
+    def test_session_that_asks_more_than_the_project(self):
+        self.prepare('balanced')
+        self.start('--autonomy', 'supervised')
+        self.assertEqual(self.stop(), 1)
+        self.assertEqual(self.resume(), '1')
+        self.assertEqual(self.engine_settings()['autonomy'], 'supervised')
+
+    def test_session_that_asks_less_than_the_project(self):
+        self.prepare('supervised')
+        self.start('--autonomy', 'autonomous')
+        self.assertEqual(self.stop(), 0)
+        self.assertEqual(self.resume(), 'none')
+
+    def test_session_without_options_uses_the_project(self):
+        self.prepare('supervised')
+        self.start()
+        self.assertEqual(self.stop(), 1)
+        self.assertEqual(self.resume(), '1')
+
+    def test_the_level_given_now_wins(self):
+        self.prepare('balanced')
+        self.start('--autonomy', 'supervised')
+        self.stop()
+        self.assertEqual(self.resume('--autonomy', 'autonomous'), 'none')
+        self.assertEqual(self.stop(), 0)
+        self.assertEqual(self.resume('--autonomy', 'supervised'), '1')
+
+    def test_a_level_changed_after_the_session_wins(self):
+        self.prepare('balanced')
+        self.start('--autonomy', 'supervised')
+        self.stop()
+        self.assertEqual(self.ork('settings', '--autonomy', 'autonomous'), 0, self.text)
+        self.assertEqual(self.resume(), 'none')
+
+    def test_after_a_crash(self):
+        self.prepare('balanced')
+        self.start('--autonomy', 'supervised')
+        (self.instance / 'RUNNING.lock').write_text('{}', encoding='utf-8')
+        self.clock.t += 3600
+        self.assertEqual(self.resume(), '1')
+        self.assertIn('did not end normally', self.text)
+
+    def test_with_the_engine_running(self):
+        self.prepare('balanced')
+        self.start('--autonomy', 'supervised')
+        self.engine_running()
+        self.assertEqual(self.resume('--autonomy', 'autonomous'), '1')      # the option is not applied
+
+
 class AroundTheEngine(Case):
     """``orchestrator supervise`` closes the session, also when nobody waits for the end."""
 

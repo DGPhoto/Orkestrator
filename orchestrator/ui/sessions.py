@@ -72,8 +72,9 @@ def _dict(path):
     return data if isinstance(data, dict) else {}
 
 
-def work(instance):
-    """{'done', 'in_progress', 'blocked', 'questions', 'approvals'}: lists of ids, the last one a number."""
+def work(instance, options=None):
+    """{'done', 'in_progress', 'blocked', 'questions', 'approvals'}: lists of ids, the last one a number.
+    ``options``: see ``effective_settings``."""
     from .commands import BLOCKED, IN_PROGRESS, _questions
     from .menu import waiting_for_you
     out = {'done': [], 'in_progress': [], 'blocked': []}
@@ -88,7 +89,7 @@ def work(instance):
         if key:
             out[key].append(str(task.get('id')))
     out['questions'] = [str(q.get('id')) for q in _questions(instance) if q.get('status') == 'open']
-    out['approvals'] = len(waiting_for_you(instance)[0][1])
+    out['approvals'] = len(waiting_for_you(instance, options)[0][1])
     return out
 
 
@@ -114,7 +115,8 @@ def finish(ctx, instance, sid, code=0, outcome=None):
     ``code``: exit code of the engine, to know how it ended when ``outcome`` is not given."""
     record = session_record(instance)
     mine = record.get('session') == sid
-    now = work(instance)
+    # The engine has already released its locks: the options of its session are given explicitly.
+    now = work(instance, (record.get('options') or {}) if mine else None)
     summary = {'blocked': now['blocked'], 'in_progress': now['in_progress'], 'questions': now['questions'],
                'approvals': now['approvals']}
     before = record.get('done')
@@ -300,8 +302,12 @@ def saved_options(instance, last):
     return options, changed
 
 
-def effective_settings(instance, data):
-    """The settings with the options of the session in progress, for the commands that read project.json."""
+def effective_settings(instance, data, options=None):
+    """The settings with the options of a session, for the commands that read project.json. ``options``: the ones
+    of a session that is ending or about to start ({}: only the project settings). None: those of the session in
+    progress, if the engine is running."""
+    if options is not None:
+        return with_session_options(data, {'options': options})
     from ..core.util import is_locked
     record = session_record(instance)
     if not record or not any((instance / n).exists() and is_locked(instance / n)
@@ -312,11 +318,12 @@ def effective_settings(instance, data):
 
 # --- ork --resume --------------------------------------------------------------------------------
 
-def recap(ctx, instance, last):
-    """What happened in the last session and what is waiting now."""
+def recap(ctx, instance, last, options=None):
+    """What happened in the last session and what is waiting now. ``options``: those of the session about to
+    start, which decide the approvals; None if the engine is running."""
     level, line = history.format_session_header(last, ctx.tz)
     ctx.write('Last session' + line[len('Session'):] + '.', level)
-    now, record = work(instance), session_record(instance)
+    now, record = work(instance, options), session_record(instance)
     finished = last['summary'].get('finished')
     if not isinstance(finished, list) and record.get('session') == last['id'] and isinstance(record.get('done'), list):
         finished = [t for t in now['done'] if t not in record['done']]
@@ -362,11 +369,12 @@ def resume(a, ctx):
         return 0
     settle(ctx, instance)
     last = history.last_session(instance) or last
-    recap(ctx, instance, last)
+    saved, changed = saved_options(instance, last)
+    options = {**saved, **explicit}
+    recap(ctx, instance, last, options)
     if last['outcome'] in ('crash', 'power_off', 'unexpected') and not last['incomplete']:
         ctx.write('The last session did not end normally. The saved work is kept: Orkestrator checks it and continues '
                   'from there.', 'WARN')
-    saved, changed = saved_options(instance, last)
     if last['incomplete'] and not {'autonomy', 'authors'} <= explicit.keys():
         raise Stop('The options of the last session are not known: the line of the history that holds them is lost or '
                    'damaged, so nothing was started. Start with the project settings: ork start. Or say the options '
@@ -383,7 +391,6 @@ def resume(a, ctx):
     if again:
         ctx.write('  Options of the last session used again: '
                   + ', '.join(f'{OPTION_TEXT[k]}: {shown(k, v)}' for k, v in again.items()) + '.')
-    options = {**saved, **explicit}
     window = options.get('log_window', True)
     return cmd_start(argparse.Namespace(
         instance=str(instance), approve_plan=getattr(a, 'approve_plan', False), autonomy=options.get('autonomy'),

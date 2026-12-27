@@ -85,13 +85,14 @@ def open_questions(instance):
     return [q for q in _questions(instance) if q.get('status') == 'open']
 
 
-def waiting_for_you(instance):
-    """(questions, approvals) still to do, and (questions, approvals) already sent but not yet read."""
+def waiting_for_you(instance, options=None):
+    """(questions, approvals) still to do, and (questions, approvals) already sent but not yet read.
+    ``options``: see ``plan_approvals``."""
     requests = queued(instance)
     answered = {r['args'].get('question') for r in requests if r.get('cmd') == 'answer'}
     approved = {(r['args'].get('id'), r['args'].get('task'), r['args'].get('stage'))
                 for r in requests if r.get('cmd') == 'approve'}
-    questions, approvals = open_questions(instance), pending_approvals(instance)
+    questions, approvals = open_questions(instance), pending_approvals(instance, options)
     sent = ([q for q in questions if q.get('id') in answered],
             [ap for ap in approvals if (ap['id'], ap['task'], ap['stage']) in approved])
     todo = ([q for q in questions if q.get('id') not in answered],
@@ -108,18 +109,19 @@ def installed_plan(instance):
     return plan, meta.get('rev'), meta.get('sha')
 
 
-def plan_approvals(instance):
+def plan_approvals(instance, options=None):
     """(given, pending) approvals of the installed plan, for tasks that are not finished.
 
     An approval belongs to one plan revision (same key as the engine). Like the engine, the
     approval to integrate is pending only when the work is finished and ready to go in.
+    ``options``: session options that decide the autonomy level (V10); None: those of the running engine.
     """
     plan, rev, _ = installed_plan(instance)
     if plan is None:
         return [], []
     recorded = _read(instance / 'state' / 'approvals.json', {})
     # Tolerant: the engine checks everything again. With the options of the session in progress (V10).
-    project = sessions.effective_settings(instance, _read(instance / 'project.json', {}))
+    project = sessions.effective_settings(instance, _read(instance / 'project.json', {}), options)
     level, role = project.get('autonomy'), autonomy_role(project)
     given, pending = [], []
     for task in plan.get('tasks') or []:
@@ -143,8 +145,8 @@ def plan_approvals(instance):
     return given, pending
 
 
-def pending_approvals(instance):
-    return plan_approvals(instance)[1]
+def pending_approvals(instance, options=None):
+    return plan_approvals(instance, options)[1]
 
 
 def plan_change_waiting(instance):
