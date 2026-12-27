@@ -164,7 +164,9 @@ The reviewer receives the task ID, title, objective, description including any d
 
 Each part needs a title, instructions, individual files and acceptance criteria. The Planner checks the files against the original paths and project rules. Parts sharing a file must be ordered by a dependency. Each original criterion must appear unchanged in at least one part. Check the assignments and dependencies under **After**.
 
-The reviewer is asked to mark files used for context as read-only. If a part mentions a file outside its own allowed paths, including a file assigned to another part, a warning names the part and file beside the full instructions under **After**. A reference grants no permission to edit the file. The Planner rejects direct edit instructions it recognizes, such as “Change `plan.json`.” Check each warning yourself because wording can vary.
+The reviewer is asked to mark files used for context as read-only. If a part mentions a file outside its own allowed paths, a warning names the part and file beside the full instructions under **After**. This check includes files assigned to another part even if they do not exist yet. A reference grants no permission to edit the file. The Planner rejects direct edit instructions it recognizes, such as “Change `plan.json`.” Check each warning yourself because wording can vary.
+
+For task A, every split needs the IDs A1 and A2. If either is already in the plan, even with different capitalization, the Planner stops before contacting the reviewer. It checks any additional IDs when it validates the proposal. If the plan or the selected task's description file changes during review, the Planner discards the proposal. Check the latest instructions and run the command again.
 
 With `--assist`, the Planner saves a proposal only if the number of conflicting pairs falls or more tasks can start with the available slots. If neither improves, it explains why and exits successfully without saving. A failed review or invalid proposal returns exit code 1. The output folder may remain empty. Nothing is applied automatically.
 

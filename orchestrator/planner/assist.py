@@ -5,6 +5,7 @@ from itertools import combinations
 from ..core import plan as engine
 from ..core.gitops import Perimeter
 from . import context, reviewer
+from .evidence import cited_files
 from .reviewer import DraftError
 
 
@@ -12,9 +13,11 @@ def _text(value):
     return isinstance(value, str) and value.strip() and '\0' not in value
 
 
-def goals(config, task, folder, out):
+def goals(config, task, folder, out, assignment):
     scope = Perimeter(config.repo(task['repository']), task['allowed_paths'])
     inputs = context.split_inputs(config, task, folder, scope)
+    if inputs['description'] != assignment:
+        raise DraftError(f"The description file for {task['id']} changed. Check the assignment and try again.")
     if inputs['truncated']:
         print('Warning  The list of file names was shortened for the reviewer.')
     reply = reviewer.propose(config, inputs, out, split=True)
@@ -63,13 +66,19 @@ _DIRECT_EDIT = re.compile(
 def check_parts(proposal, ids, rows):
     """Check instructions and overlap even for parts absent from the conflict count."""
     tasks = engine.tasks_by_id(proposal)
+    files = {path for tid in ids for path in tasks[tid]['allowed_paths']}
+    references = {}
     for row in rows:
         part = row['id']
-        if part not in ids or not row['outside_scope']:
+        if part not in ids:
             continue
-        for match in _DIRECT_EDIT.finditer(tasks[part]['description']):
+        # A new file assigned to a sibling may not yet be in the local inventory.
+        description = tasks[part]['description']
+        mentioned = files.intersection(cited_files(description, files))
+        references[part] = sorted(set(row['outside_scope']) | (mentioned - set(row['allowed_paths'])))
+        for match in _DIRECT_EDIT.finditer(description):
             name = (match[2] or match[3].rstrip('.')).removeprefix('./')
-            if name in row['outside_scope']:
+            if name in references[part]:
                 raise DraftError(f'{part} asks to change {name} outside its allowed paths. '
                                  'Check the files named in its instructions.')
 
@@ -78,6 +87,7 @@ def check_parts(proposal, ids, rows):
         if left in predecessors[right] or right in predecessors[left]:
             continue
         # The reviewer can only supply literal paths. Protect case-insensitive drives too.
-        files = {path.casefold() for path in tasks[left]['allowed_paths']}
-        if any(path.casefold() in files for path in tasks[right]['allowed_paths']):
+        left_files = {path.casefold() for path in tasks[left]['allowed_paths']}
+        if any(path.casefold() in left_files for path in tasks[right]['allowed_paths']):
             raise DraftError(f'The files for {left} and {right} overlap. Separate them or declare a dependency.')
+    return references

@@ -87,11 +87,8 @@ def _instructions(text, files):
     return [(s, frozenset(cited_files(s, files))) for s in sentences if s.strip()]
 
 
-def _goals(task, row, config, folder):
+def _goals(task, row, text, folder):
     """Keep whole instructions and criteria. Never divide a file list by position."""
-    text, complete = analysis._mandate(config.root, task)
-    if not complete or not row['mandate_complete']:
-        raise DraftError('Restore the missing description file before splitting this task.')
     criteria = task['acceptance_criteria']
     if not criteria or not all(isinstance(c, str) and c.strip() for c in criteria):
         raise DraftError('Write clear acceptance criteria before splitting this task.')
@@ -154,15 +151,14 @@ def _replace(plan, tid, goals):
     return proposal
 
 
-def _show(label, plan, report, ids, *, reviewed=False):
+def _show(label, plan, report, ids, *, references=None):
     print(label)
     print(analysis.render(report))
     tasks = engine.tasks_by_id(plan)
-    references = {row['id']: row['outside_scope'] for row in report['tasks']}
     for tid in ids:
         task = tasks[tid]
         print(f"\n{tid} goal  {task['objective']}")
-        if reviewed:
+        if references is not None:
             print(f"  {task['description']}")
             if references[tid]:
                 print(f"  Warning  {tid} mentions {', '.join(references[tid])} outside its allowed paths. "
@@ -186,8 +182,7 @@ def _check_parts(before, after, proposal, tid, ids, reviewed):
     if {row['id'] for row in after['tasks']} != expected | set(ids):
         raise DraftError('Completed tasks changed during the check. Check the task IDs and try again.')
     if reviewed:
-        assist.check_parts(proposal, ids, after['tasks'])
-        return
+        return assist.check_parts(proposal, ids, after['tasks'])
     for row in after['tasks']:
         if row['id'] not in ids:
             continue
@@ -221,14 +216,23 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted):
         folder = next(path for repo, branch, path in context.copies(config)
                       if (repo, branch) == (task['repository'], task['integration_branch']))
         reviewed = False
+        text, complete = analysis._mandate(config.root, task)
+        if not complete or not row['mandate_complete']:
+            print(f'No split for {tid}. Restore the missing description file before splitting this task.')
+            continue
         try:
-            goals = _goals(task, row, config, folder)
+            goals = _goals(task, row, text, folder)
         except NoGroups as exc:
             if not assisted:
                 print(f'No split for {tid}. {exc}')
                 continue
             print(f'No separate file groups found for {tid}.')
-            goals = assist.goals(config, task, folder, _destination(config, out))
+            # Every possible review needs at least these two IDs.
+            required = {f'{tid}1'.casefold(), f'{tid}2'.casefold()}
+            for existing in tasks:
+                if existing.casefold() in required:
+                    raise DraftError(f'Cannot split {tid}. Task {existing} is already in the plan.')
+            goals = assist.goals(config, task, folder, _destination(config, out), text)
             if not goals:
                 print(f'No split for {tid}. The reviewer found no independent parts.')
                 return None
@@ -239,9 +243,9 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted):
         proposal = _replace(plan, tid, goals)
         after = _analyze(proposal, config, out / 'plan.json', include_completed)
         ids = [task['id'] for task in proposal['tasks'] if task['id'] not in tasks]
-        _check_parts(before, after, proposal, tid, ids, reviewed)
+        references = _check_parts(before, after, proposal, tid, ids, reviewed)
         print(f"\nSplit {tid} into {', '.join(ids)}.")
-        _show('After', proposal, after, ids, reviewed=reviewed)
+        _show('After', proposal, after, ids, references=references)
         if after['conflicts']:
             print('\nConflicts remain. Check the pairs above before using the proposal.')
         if after['first_start']['limited_count'] <= before['first_start']['limited_count']:
@@ -249,15 +253,19 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted):
             if assisted and len(after['conflicts']) >= len(before['conflicts']):
                 print('No improvement in conflicts or starts with available slots.')
                 return None
-        return proposal
+        return proposal, text
     return None
 
 
-def _recheck(root, source, path, plan, proposal):
+def _recheck(root, source, path, plan, proposal, assignment):
     """Check the source again immediately before publication, especially after a slow review."""
     if analysis.load_plan(root, source) != (path, plan):
         raise DraftError('The source plan changed. Check the current plan and try again.')
     changes = engine.delta(plan, proposal)
+    for tid in changes['removed']:
+        task = engine.tasks_by_id(plan)[tid]
+        if analysis._mandate(root, task) != (assignment, True):
+            raise DraftError(f'The description file for {tid} changed. Check the assignment and try again.')
     for tid in changes['changed']:
         state = analysis.task_state(root, tid)
         if state is None or analysis.completed(state) or state.get('integration_journal'):
@@ -275,16 +283,17 @@ def split(root, selected, out, *, source=None, include_completed=False, assist=F
         path, plan = analysis.load_plan(config.root, source)
         if plan is None:
             raise DraftError(f'Cannot read {path}. Use valid JSON with unique fields.')
-        proposal = _suggest(plan, selected, config, path, out, include_completed, assist)
-        if proposal is None:
+        result = _suggest(plan, selected, config, path, out, include_completed, assist)
+        if result is None:
             print('No proposal saved. The original plan is unchanged.')
             return 0
+        proposal, assignment = result
         out = _destination(config, out)
         out.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=out) as tmp:
             staged = Path(tmp) / 'plan.json'
             staged.write_bytes(engine.plan_text(proposal).encode('utf-8'))
-            _recheck(config.root, source, path, plan, proposal)
+            _recheck(config.root, source, path, plan, proposal, assignment)
             _rename_noreplace(staged, out / 'plan.json')
     except DraftError as exc:
         print(f'Error  {exc}\nNo proposal saved.', file=sys.stderr)

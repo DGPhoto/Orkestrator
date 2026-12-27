@@ -207,6 +207,46 @@ class AssistedSplit(unittest.TestCase):
         log = self.run_split('--task', 'A', '--assist', expected=1)
         self.assertRegex(log, r'Error  .*A2 .*src/a\.py')
 
+    def test_planned_file_of_another_part_is_recognized_without_an_inventory(self):
+        self.parent['allowed_paths'] = ['labels/*', 'src/*']
+        self.parts[0]['allowed_paths'] = ['labels/index']
+        save(self.current, self.plan)
+        self.parts[1]['description'] = 'Edit labels/index.'
+        self.assertIn('A2 asks to change labels/index', self.run_split('--task', 'A', '--assist', expected=1))
+        self.parts[1]['description'] = 'Read labels/index for context. Implement export.'
+        log = self.run_split('--task', 'A', '--assist', saved=True)
+        self.assertRegex(log, r'Warning  A2 .*labels/index')
+        self.assertEqual(self.proposed()['A2']['allowed_paths'], ['src/b.py'])
+
+    def test_required_child_ids_are_checked_before_spending_reviewer_quota(self):
+        for existing in ('A1', 'a2'):
+            with self.subTest(existing=existing):
+                save(self.current, {**self.plan, 'tasks': self.tasks + [task(existing, 'other.md')]})
+                log = self.run_split('--task', 'A', '--assist', expected=1)
+                self.assertIn(f'{existing} is already in the plan', log)
+                self.adapter.assert_not_called()
+
+    def test_changed_description_file_during_review_invalidates_the_split(self):
+        self.parent['description_file'] = 'assignment.md'
+        assignment = self.root / 'assignment.md'
+        assignment.write_bytes(b'Keep keyboard shortcuts.')
+        save(self.current, self.plan)
+        self.during_review = lambda: assignment.write_bytes(b'Keep keyboard shortcuts and export filters.')
+        log = self.run_split('--task', 'A', '--assist', expected=1)
+        self.assertIn('description file for A changed', log)
+        self.assertNotIn('export filters', self.inputs['description'])
+
+    def test_description_must_match_analysis_before_request_with_either_line_ending(self):
+        self.parent['description_file'] = 'assignment.md'
+        (self.root / 'assignment.md').write_bytes(b'Keep shortcuts.\r\nKeep filters.\r\n')
+        save(self.current, self.plan)
+        with patch.object(context, 'read_request', return_value='New instructions.'):
+            log = self.run_split('--task', 'A', '--assist', expected=1)
+            self.assertIn('description file for A changed', log)
+            self.adapter.assert_not_called()
+        self.run_split('--task', 'A', '--assist', saved=True)
+        self.assertIn('Keep shortcuts.\nKeep filters.\n', self.inputs['description'])
+
     def test_all_explicit_source_and_fallback_stay_local(self):
         self.parent['description'] = 'Find labels in src/a.py. Export from src/b.py.'
         save(self.initial, self.plan)

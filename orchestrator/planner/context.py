@@ -138,7 +138,8 @@ def split_inputs(config, task, folder, perimeter):
         path = check_path(config.root, ref)
         if any(part.startswith('.') or _PRIVATE.search(part) for part in ref.split('/')):
             raise DraftError('Choose a description file that is safe to share with the reviewer.')
-        data['description'] += '\n' + read_request(path)
+        # Match the universal newlines used when analysis reads the assignment.
+        data['description'] += '\n' + read_request(path).replace('\r\n', '\n').replace('\r', '\n')
     if _size(data) > REQUEST_BYTES:
         raise DraftError('Use a text assignment of at most 32 KiB for assisted splitting.')
     for text in (data['title'], data['objective'], data['description'], *data['acceptance_criteria']):
