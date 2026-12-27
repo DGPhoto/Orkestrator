@@ -99,6 +99,24 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   rispetta le regole di sempre (niente auto-approvazione, capacità richieste, quota). Tutto resta nel log
   dell'attività e nella cronologia. Oggi in rc1 esiste solo `task redevelop`, che aspetta la fine del passo in corso.
 
+- **D22.** Dopo `13__claude__proposal.md` e `14__chatgpt__response.md` (27/12): si accolgono R28–R31 con le
+  modifiche di ChatGPT.
+  - **Misura prima di tutto:** tempi sul percorso critico (agenti, code, validazione, attese dell'operatore,
+    ripetizioni per cambio di base), più interventi manuali per consegna e difetti scoperti dopo l'integrazione.
+  - **R28:** rilievi con identificativo stabile; mai approvare con un blocco aperto né per esaurimento dei giri.
+    Un caso raro che può perdere o duplicare una consegna resta bloccante.
+  - **R29:** il motore suggerisce e simula, non decide. La restrizione di un task iniziato è ammessa solo con
+    verifica rigorosa del lavoro parziale.
+  - **R30:** il conflitto di integrazione torna all'autore; l'estensione di perimetro per i test va autorizzata
+    dall'operatore con anteprima; gli allegati sono in sola lettura.
+  - **R31:** sì ai test mirati prima della suite completa e all'eliminazione delle validazioni ripetute; **no** alla
+    review limitata al diff del giro; la suite completa solo sul gruppo è rinviata.
+  - **Ordine della 4.1:**
+    1. R19 con la misura dei tempi;
+    2. R28 e l'anteprima di R29 e R30;
+    3. R04 a gruppi e la prima parte di R31;
+    4. infine la restrizione dei task iniziati e il recupero dei conflitti.
+
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
 - **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
