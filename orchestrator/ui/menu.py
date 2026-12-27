@@ -19,7 +19,7 @@ from ..core.plan import (AUTONOMY_IDS, AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autono
                          plan_hash, task_approvals, validate_plan)
 from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
-from . import commands, sessions, updates
+from . import commands, projects, sessions, updates
 from .activity import short_command
 from .commands import (Stop, _questions, _read, _when, computer_reason, engine_state, find_instance, identity,
                        one_line, others_running, plan_errors, project_name, settings_problem)
@@ -37,6 +37,8 @@ ITEMS = (  # (key, title, one-line explanation, method)
     ('H', 'History', 'Show the last work sessions: when they began and ended, and what you did.', 'do_history'),
     ('0', 'Exit', 'Close this menu. Orkestrator keeps working in the background.', None),
 )
+# Shown only when there is something to switch to (V14).
+SWITCH = ('S', 'Switch project', 'Choose another project for this menu. The others keep working.', 'do_switch')
 STAGES = {'start': 'permission to start the work on this task',
           'integrate': 'permission to put the finished work into the project'}
 NEW_TASK_REASON = 'New task added from the menu'
@@ -322,10 +324,11 @@ class Menu:
             self.say('Type y for yes or n for no.', 'ERROR')
 
     def args(self, **values):
-        return argparse.Namespace(instance=getattr(self.a, 'instance', None), **values)
+        return argparse.Namespace(instance=getattr(self.a, 'instance', None),
+                                  project=getattr(self.a, 'project', None), **values)
 
-    def project(self):
-        return find_instance(self.a, self.ctx)
+    def project(self, ask=True):
+        return find_instance(self.a, self.ctx, ask)
 
     # main loop
     def run(self):
@@ -348,7 +351,7 @@ class Menu:
                 return
             if not choice:
                 continue  # Enter alone, for example "to go on" after a choice: only the menu again (V28, V4UX-13)
-            item = next((i for i in ITEMS if i[0] == choice.upper()), None)
+            item = next((i for i in (*ITEMS, SWITCH) if i[0] == choice.upper()), None)
             if item is None:
                 self.say(f'"{one_line(choice, 40)}" is not a choice. Type one of the numbers from 0 to 9, or H '
                          'for the history, then press Enter.', 'ERROR')
@@ -370,11 +373,15 @@ class Menu:
 
     def show(self):
         self.say('')
+        known = projects.known(self.ctx)
         try:
-            instance = self.project()
+            instance = self.project(ask=False)
         except Stop:
             instance = None
-        if instance is None:
+        if instance is None and len(known) > 1:
+            self.say('Orkestrator menu (type S to choose one of your projects)')
+            count = ''
+        elif instance is None:
             self.say('Orkestrator menu (no project found: choose 8 to create one)')
             count = ''
         else:
@@ -384,7 +391,50 @@ class Menu:
             count = f' ({n})'
         for key, title, *_ in ITEMS:
             label = title + (count if key == '4' else '')
+            if key == '0' and any(path != instance for _, path in known):
+                self.say(f'  {SWITCH[0]}) {SWITCH[1]}')
             self.say(f'  {key}) {label}', 'QUESTION' if key == '4' and count not in ('', ' (0)') else None)
+        self.show_all(known)
+
+    def show_all(self, known):
+        """With more than one project working: the questions that wait in all of them."""
+        from ..core.multiproject import pending_questions
+        working = [path for _, path in known if engine_state(path, self.ctx) != 'stopped']
+        if len(working) < 2:
+            return
+        waiting = pending_questions(known)
+        names = ', '.join(f'{name}: {n}' for name, n in waiting.by_project.items() if n)
+        self.say(f'{len(working)} projects are working. Questions waiting in all your projects: {waiting.total}'
+                 + (f' ({names})' if names else ''), 'QUESTION' if waiting.total else None)
+        if waiting.unreadable:
+            self.say(f'The questions of these projects could not be read: {", ".join(waiting.unreadable)}', 'WARN')
+
+    def do_switch(self):
+        known = projects.known(self.ctx)
+        if not known:
+            self.say('There are no projects yet. Choose 8 to create one.')
+            return 0
+        try:
+            now = self.project(ask=False)
+        except Stop:
+            now = None
+        self.say('Which project?')
+        for i, (name, path) in enumerate(known, 1):
+            running = '' if engine_state(path, self.ctx) == 'stopped' else ' - running'
+            self.say(f'  {i}) {name}{running}' + (' (this one)' if path == now else ''))
+        while True:
+            text = self.read(f'{numbers_text(len(known))}, or press Enter to go back: ')
+            if not text:
+                return 0
+            number = pick(text, len(known))
+            if number is not None:
+                break
+            self.say(f'"{one_line(text, 40)}" is not in the list. {numbers_text(len(known))}.', 'ERROR')
+        name, path = known[number - 1]
+        self.a.project, self.a.instance = None, str(path)
+        projects.remember(self.ctx, path)
+        self.say(f'This menu now works on the project "{name}".', 'OK')
+        return 0
 
     # choices
     def do_start(self):
@@ -507,7 +557,12 @@ class Menu:
         return 0
 
     def do_new_project(self):
-        return commands.COMMANDS['new-project'](self.args(), self.ctx)
+        before = projects.load(self.ctx).last_used
+        code = commands.COMMANDS['new-project'](self.args(), self.ctx)
+        last = projects.load(self.ctx).last_project()
+        if code == 0 and last and last.name != before:      # the menu goes on with the new project
+            self.a.project, self.a.instance = None, last.instance
+        return code
 
     def do_check(self):
         return commands.cmd_doctor(self.args(), self.ctx)

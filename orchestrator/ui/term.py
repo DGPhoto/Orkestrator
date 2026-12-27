@@ -28,6 +28,25 @@ def supports_color(stream=None):
         return False
 
 
+def set_title(text, stream=None):
+    """Title of the terminal window (V14). Nothing happens if the output is not a window."""
+    stream = sys.stdout if stream is None else stream
+    text = ''.join(c for c in text if c.isprintable())[:120]
+    try:
+        if not stream.isatty():
+            return False
+        if sys.platform == 'win32':
+            import ctypes
+            return bool(ctypes.WinDLL('kernel32').SetConsoleTitleW(ctypes.c_wchar_p(text)))
+        if os.environ.get('TERM', 'dumb') == 'dumb':
+            return False
+        stream.write(f'\033]0;{text}\007')
+        stream.flush()
+        return True
+    except Exception:
+        return False
+
+
 def colorize(text, level, stream=None):
     code = COLORS.get(level)
     if code and supports_color(stream):

@@ -18,10 +18,8 @@ from ..core import history
 from ..core.config import SESSION_ENV, SESSION_FILE, session_record, with_session_options
 from ..core.plan import AUTONOMY_LEVELS
 from ..core.util import read_json, write_json
-from . import home
+from . import home, projects
 
-INDEX_FILE = 'sessions.json'        # next to the user settings: folders of projects kept in unusual places
-INDEX_SIZE = 50
 MAX_AUTHORS = 3                     # as in the project wizard
 OPTION_TEXT = {'autonomy': 'how much Orkestrator asks you', 'authors': 'authors at the same time',
                'log_window': 'activity window'}
@@ -101,7 +99,7 @@ def begin(ctx, instance, options, argv):
     sid = history.open_session(instance, options, ctx.now, tz=ctx.tz, home=ctx.home, command=argv, boot=ctx.boot)
     write_json(instance / 'state' / SESSION_FILE,
                {'session': sid, 'done': done, 'options': {k: options[k] for k in ('autonomy', 'authors') if k in options}})
-    remember(ctx, instance)
+    projects.remember(ctx, instance, active=True)       # for ork --resume (V14)
     return sid
 
 
@@ -185,37 +183,11 @@ def around_engine(instance, argv, run):
 
 # --- the project of the last session -------------------------------------------------------------
 
-def _index(ctx):
-    return ctx.settings.with_name(INDEX_FILE)
-
-
 def _same(a, b):
     try:
         return a.expanduser().resolve() == b.expanduser().resolve()
     except (OSError, RuntimeError):
         return False
-
-
-def _usual_places(ctx):
-    folders = [home.default_instance(ctx.settings)]
-    try:
-        folders += sorted((ctx.engine / 'instances').iterdir())
-    except OSError:
-        pass
-    return [f for f in folders if f]
-
-
-def remember(ctx, instance):
-    """Keep the folder of a project that is not where the others are, so that ``ork --resume`` finds it. Also the
-    default project: another one can become the default later."""
-    if _same(instance.parent, ctx.engine / 'instances'):
-        return
-    try:
-        path = _index(ctx)
-        known = [p for p in _dict(path).get('instances') or [] if isinstance(p, str) and p != str(instance)]
-        write_json(path, {'instances': [str(instance), *known][:INDEX_SIZE]})
-    except (OSError, TypeError):
-        pass
 
 
 def _started(session):
@@ -229,32 +201,27 @@ def _started(session):
 
 
 def find_last(a, ctx):
-    """(project folder, last session). With ``--instance`` (or ORCH_INSTANCE) only that project is considered."""
+    """[(project folder, last session)] of the projects to continue (V14). One, if it is named or the current folder is
+    in it. Otherwise every project that was started and that the person did not stop on its own; if there is none, the
+    one with the most recent session."""
     from .commands import Stop, find_instance
-    if getattr(a, 'instance', None) or ctx.env.get('ORCH_INSTANCE'):
+    if projects.explicit(a, ctx) or projects.choose(a, ctx).source == projects.core.FROM_CURRENT_FOLDER:
         instance = find_instance(a, ctx)
         last = history.last_session(instance)
         if last is None:
             raise Stop(NO_SESSION, 1)
-        return instance, last
-    folders = _usual_places(ctx)
-    more = _dict(_index(ctx)).get('instances')
-    folders += [Path(p) for p in (more if isinstance(more, list) else []) if isinstance(p, str)]
-    found, seen = [], set()
-    for folder in folders:
-        try:
-            path = folder.expanduser().resolve()
-        except (OSError, RuntimeError):
-            continue
-        if path in seen or not (path / 'project.json').is_file():
-            continue
-        seen.add(path)
+        return [(instance, last)]
+    registry = projects.load(ctx)
+    found, active = [], []
+    for name, path in projects.known(ctx, registry):
         last = history.last_session(path)
         if last:
             found.append((path, last))
+            if registry.get(name).extra.get(projects.ACTIVE):
+                active.append((path, last))
     if not found:
         raise Stop(NO_SESSION, 1)
-    return max(found, key=lambda x: (_started(x[1]), x[1]['id']))
+    return active or [max(found, key=lambda x: (_started(x[1]), x[1]['id']))]
 
 
 # --- options -------------------------------------------------------------------------------------
@@ -347,14 +314,33 @@ def _ids(ids):
 
 
 def resume(a, ctx):
-    """``ork --resume``: the work and the options of the last session."""
-    from .commands import Stop, cmd_start, engine_state, open_log, project_name
+    """``ork --resume``: the work and the options of the last session, for every project that was working (V14)."""
+    from .commands import Stop, project_name
     explicit = check_options(a)
-    instance, last = find_last(a, ctx)
+    projects.finish_moves(ctx)
+    found = find_last(a, ctx)
+    if len(found) == 1:
+        return resume_one(a, ctx, *found[0], explicit)
+    ctx.write(f'{len(found)} projects were working: they are continued one after the other. For only one of them: '
+              'ork --resume --project NAME')
+    code = 0
+    for instance, last in found:
+        ctx.write('')
+        ctx.write(f'Project: {project_name(instance)} ({instance})')
+        try:
+            code = resume_one(a, ctx, instance, last, explicit, several=True) or code
+        except Stop as ex:                      # one project never keeps the others from starting
+            ctx.write(str(ex), 'ERROR')
+            code = ex.code
+    return code
+
+
+def resume_one(a, ctx, instance, last, explicit, several=False):
+    from .commands import Stop, cmd_start, engine_state, open_log, project_name
     default = home.default_instance(ctx.settings)
-    if default is None or not _same(default, instance):
+    if not several and (default is None or not _same(default, instance)):
         ctx.write(f'The last session was on the project "{project_name(instance)}" ({instance})'
-                  + ('.' if default is None or getattr(a, 'instance', None) else ', which is not your default project.')
+                  + ('.' if default is None or projects.explicit(a, ctx) else ', which is not your default project.')
                   + ' That project is used.')
     if engine_state(instance, ctx) != 'stopped':
         recap(ctx, instance, last)

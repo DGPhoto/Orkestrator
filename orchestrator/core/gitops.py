@@ -88,13 +88,14 @@ def inside_root(cwd, name):
     return parent == root or root in parent.parents
 
 
-def git_config_fingerprint(repo):
-    """Impronta della configurazione locale del clone: deve restare quella creata dall'orchestratore."""
+def git_config_fingerprint(repo, config=None):
+    """Impronta della configurazione locale del clone: deve restare quella creata dall'orchestratore.
+    ``config``: contenuto (byte) da considerare al posto di `.git/config` (spostamento di un'istanza, V14)."""
     h = hashlib.sha256()
     for rel in ('config', 'info/attributes'):
         p = Path(repo) / '.git' / rel
         h.update(rel.encode())
-        h.update(p.read_bytes() if p.is_file() else b'-')
+        h.update(config if config is not None and rel == 'config' else p.read_bytes() if p.is_file() else b'-')
     return h.hexdigest()
 
 

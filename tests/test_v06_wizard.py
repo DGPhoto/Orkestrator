@@ -16,7 +16,8 @@ from test_v04_menu import Keys
 from orchestrator.core.config import ConfigError, ProjectConfig, load_config
 from orchestrator.core import storage as storage_mod
 from orchestrator.core.plan import validate_plan
-from orchestrator.ui import home, wizard
+from orchestrator.core.projects import projects_dir
+from orchestrator.ui import home, projects, wizard
 
 GITHUB = 'https://github.com/someone/my-app'
 SYMREF = 'ref: refs/heads/main\tHEAD\n' + '1' * 40 + '\tHEAD\n' + '1' * 40 + '\trefs/heads/main\n'
@@ -72,7 +73,7 @@ class WizardCase(V03Case):
 
     @property
     def engine_instances(self):
-        return self.root / 'engine' / 'instances'
+        return projects_dir(projects.family(self.platform), self.env, self.home)    # V14: out of the engine folder
 
     def project(self, pid='my-app'):
         return load_config(self.engine_instances / pid)

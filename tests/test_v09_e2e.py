@@ -21,6 +21,7 @@ from helpers import agent  # noqa: I001  (sets up the test environment first)
 from test_v07_support import ROOT, V07Case
 
 import orchestrator
+from orchestrator.core.projects import projects_dir
 
 DRIVER = r'''
 import io, json, os, subprocess, sys
@@ -227,7 +228,7 @@ class FromInstallationToAFinishedTask(V07Case):
 
         # A local project with its history on this computer, outside the project folder.
         instance = Path(seen['instance']).resolve()
-        self.assertEqual(instance, self.target / 'instances' / 'my-app')
+        self.assertEqual(instance, projects_dir(env=self.environment(), home=self.home).resolve() / 'my-app')
         self.assertEqual(seen['storage']['mode'], 'local')
         self.assertNotEqual(seen['roles']['author'], seen['roles']['reviewer'])
         for url in seen['urls']:

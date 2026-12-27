@@ -532,7 +532,7 @@ Your new project:
   Authors at the same time: 1
   How much it asks you: balanced, also asks your approval before each finished task goes into your project.
   Automatic check: only a very basic check, that Python files have no syntax errors
-  Orkestrator's files for this project: ~/Orkestrator/instances/my-first-project
+  Orkestrator's files for this project: ~/.local/share/orkestrator/projects/my-first-project
   For another kind of work (Writing), type mode at the next question.
 Create the project? Type y for yes, n for no [Y/n]:
 
@@ -642,7 +642,7 @@ Cosa vedi la prima volta (su Linux senza interfaccia grafica):
 The project plan will be approved and installed at the first start.
 Starting Orkestrator...
 Orkestrator is running in the background (process 1632000).
-Could not open a log window on this computer. To follow the activity, open a new terminal window and run: ork log --instance "~/Orkestrator/instances/my-first-project"
+Could not open a log window on this computer. To follow the activity, open a new terminal window and run: ork log --instance "~/.local/share/orkestrator/projects/my-first-project"
 Stop it with: ork stop
 ```
 
@@ -661,7 +661,7 @@ ork status
 
 ```text
 Orkestrator: running
-Project: My first project (~/Orkestrator/instances/my-first-project)
+Project: My first project (~/.local/share/orkestrator/projects/my-first-project)
 Tasks: 0 done, 1 in progress, 0 blocked, 0 waiting
 Questions: none
 AI limits: none reached

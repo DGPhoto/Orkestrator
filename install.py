@@ -443,16 +443,17 @@ def target_kind(c, target):
 
 def project_places(c, target):
     """Every path of the projects this installation can know: those in <engine>/instances, the default project
-    of the settings and the project chosen with ORCH_INSTANCE (the variable that ``ork`` also reads). The same
+    of the settings, those in the list of the projects (V14) and the project chosen with ORCH_INSTANCE. The same
     project can be there twice, through a link and with its real path: ``check_overlap`` needs both."""
     found = []
     instances = target / 'instances'
     if instances.is_dir():
         found.extend(p for p in sorted(instances.iterdir()) if p.is_dir())
-    from orchestrator.ui import home
+    from orchestrator.ui import home, projects
     default = home.default_instance(_settings_file(c))
     if default is not None and default.is_dir():
         found.append(default.resolve())
+    found.extend(folder.resolve() for folder in projects.saved_folders(c) if folder.is_dir())
     chosen = c.env.get('ORCH_INSTANCE')
     if chosen and _resolve(chosen).is_dir():
         found.append(_resolve(chosen))
@@ -2038,6 +2039,11 @@ def after_install(s, target, manifest):
     ork = 'ork' if manifest['path'] else '"{}"'.format(target / launcher_name(c))
     if has_project(c, target):
         s.say('Your projects are still there. To go on, type: {}'.format(ork))
+        inside = [p for p in project_folders(c, target)
+                  if _inside(p, target) and (p / 'project.json').is_file()]
+        if inside:                                      # V14: the person decides, "ork" asks to confirm
+            s.say("Orkestrator's files of {} project(s) are inside the program folder. Move them to your data folder "
+                  'with: {} projects --move'.format(len(inside), ork))
     elif not s.opts.yes and s.confirm('Create your first project now?'):
         c.executor.run(orch_command(c, 'new-project'), env=orch_env(s, target), cwd=str(target))
     else:

@@ -10,7 +10,7 @@ import re
 from ..core.config import (SESSION_FILE, STRUCTURE_ERRORS, ConfigError, load_config, room_for, session_record)
 from ..core.roles import AUTHOR, EARLIER_AUTHOR
 from ..core.util import write_json
-from . import sessions, updates
+from . import projects, sessions, updates
 from .commands import Stop, computer_reason, engine_state, find_instance, settings_problem
 
 PROJECT_OPTIONS = ('autonomy', 'authors', 'author', 'reviewer', 'validation')
@@ -248,7 +248,7 @@ def show(a, ctx):
     try:
         instance = find_instance(a, ctx)
     except Stop:
-        if getattr(a, 'instance', None) or ctx.env.get('ORCH_INSTANCE'):
+        if projects.explicit(a, ctx):
             raise
         return updates.cmd_settings(a, ctx)     # no project yet: only the automatic updates
     Menu(a, ctx).describe_project(instance)

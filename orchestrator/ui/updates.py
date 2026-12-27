@@ -160,9 +160,10 @@ def _json(path):
     return data if isinstance(data, dict) else {}
 
 
-def project_folders(base, env=None, settings=None, pid_alive=_pid_alive, extra=()):
+def project_folders(base, env=None, settings=None, pid_alive=_pid_alive, extra=(), registry=None):
     """The projects that may be using this installation: those in its folder, the default one, the one of
-    ORCH_INSTANCE and, wherever they are, those of the engines that registered their use (V20)."""
+    ORCH_INSTANCE and, wherever they are, those of the engines that registered their use (V20) and those in the list
+    of the projects (``registry``: its file, V14)."""
     env = os.environ if env is None else env
     found = [Path(p) for p in extra]
     for path in (env.get('ORCH_INSTANCE'), home.default_instance(settings or home.settings_path(env=env))):
@@ -182,6 +183,7 @@ def project_folders(base, env=None, settings=None, pid_alive=_pid_alive, extra=(
         path = user.get('instance')
         if isinstance(path, str) and path and (os.path.isdir(path) or pid_alive(user.get('pid'))):
             found.append(Path(path))
+    found += _listed(base, registry, [u.get('instance') for u in users])
     unique, seen = [], set()
     for path in found:
         try:
@@ -193,6 +195,22 @@ def project_folders(base, env=None, settings=None, pid_alive=_pid_alive, extra=(
             seen.add(key)
             unique.append(path)
     return unique
+
+
+def _listed(base, registry, users):
+    """The projects of the list. One that runs without a use of this installation runs from another one: it neither
+    waits for this version nor takes it, so it is left out. In doubt it stays in."""
+    if registry is None:
+        return []
+    from ..core.projects import ProjectsError, load_registry, same_path
+    try:
+        folders = [Path(p.instance) for p in load_registry(registry).projects()]
+    except (ProjectsError, OSError):
+        return []
+    clear = installed(base) and all(isinstance(u, str) and u for u in users)
+    return [p for p in folders if (p / 'project.json').is_file()
+            and not (clear and not any(same_path(p, u) for u in users)
+                     and any((p / n).is_file() and is_locked(p / n) for n in ('instance.lock', 'supervisor.lock')))]
 
 
 def _workers_alive(instance):
@@ -263,12 +281,15 @@ class Projects:
     """Every project of the installation; ``own`` is always one of them. Also a source for the ActivityGate."""
     name = 'projects'
 
-    def __init__(self, base, own=None, env=None, settings=None, clock=time.time, pid_alive=_pid_alive):
+    def __init__(self, base, own=None, env=None, settings=None, clock=time.time, pid_alive=_pid_alive,
+                 registry=None):
+        self.registry = registry
         self.base, self.env, self.settings, self.clock, self.pid_alive = base, env, settings, clock, pid_alive
         self.own = Path(own).resolve() if own else None
 
     def folders(self):
-        return project_folders(self.base, self.env, self.settings, self.pid_alive, (self.own,) if self.own else ())
+        return project_folders(self.base, self.env, self.settings, self.pid_alive, (self.own,) if self.own else (),
+                               self.registry)
 
     def states(self):
         return [look(p, self.clock, self.pid_alive) for p in self.folders()]
@@ -383,7 +404,8 @@ def supervise_managed(code, instance, approve_by=None, **options):
         if is_locked(instance / 'instance.lock'):
             print('Coordinator already active; no duplicate', flush=True)
             return 3
-        projects = Projects(base, instance)
+        from ..core.projects import registry_path
+        projects = Projects(base, instance, registry=registry_path())
         policy = read_policy(base) or Policy(auto=False)
         if policy.damaged:
             write_activity(instance, 'WARN', 'Automatic updates are ' + policy_text(policy))
@@ -443,7 +465,9 @@ def run_selected_version(code, argv, popen=subprocess.Popen):
 
 
 def _projects(ctx):
-    return Projects(ctx.engine, env=ctx.env, settings=ctx.settings, clock=ctx.now, pid_alive=ctx.pid_alive)
+    from .projects import registry_file
+    return Projects(ctx.engine, env=ctx.env, settings=ctx.settings, clock=ctx.now, pid_alive=ctx.pid_alive,
+                    registry=registry_file(ctx))
 
 
 def _policy(ctx):

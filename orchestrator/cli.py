@@ -131,6 +131,9 @@ def send(instance, cmd, who, args, wait=10.0):
     from .ui import sessions
     from .ui.commands import System
     sessions.note_request(System(), instance, cmd, args)
+    if cmd == 'stop':
+        from .ui import projects
+        projects.stopped_alone(System(), instance)
     running = service_running(instance)
     if not running:
         print(f'Request {rid} queued: the service is not running, it will be applied at the next start.')

@@ -201,6 +201,9 @@ def reserved_place(folder, ctx, drives=()):
                       (settings, "Orkestrator's own settings are kept")):
         if inside(own, where):
             return f'{what} in {folder}.'
+    from .projects import new_instance_dir
+    if inside(new_instance_dir(ctx, 'x').parent, where):
+        return f"Orkestrator's files of all your projects are kept in {folder}."
     if inside(where, settings):
         return f"Orkestrator's own settings are kept in {settings}."
     if inside(ctx.home, where):

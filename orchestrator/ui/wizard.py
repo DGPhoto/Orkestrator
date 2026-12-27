@@ -46,7 +46,7 @@ from ..core.procs import cmd_command
 from ..core.roles import canonical_role
 from ..core.storage import ENGINE_IDENTITY, folder_name, scan
 from ..core.util import OrchestratorError
-from . import commands, emails, gitobjects, home, project_files, updates
+from . import commands, emails, gitobjects, home, project_files, projects, updates
 from .activity import check_reason, useful_lines
 from .commands import GIT_FIX, GIT_FIX_DEFAULT, Stop, engine_state, one_line, others_running, project_name
 from .project_files import LinkFound, inside, plain_error, shown_names, typed_path
@@ -811,7 +811,7 @@ class Wizard:
                 continue
             pid = project_id(name)
             instance = typed_path(self.opt('instance_dir'), self.ctx) if self.opt('instance_dir') \
-                else self.ctx.engine / 'instances' / pid
+                else projects.new_instance_dir(self.ctx, pid)
             instance = self.check_instance(instance)
             if instance is not None:
                 self.answers.update(name=name, id=pid, instance=instance)
@@ -1632,6 +1632,7 @@ class Wizard:
             default = False
             self.say(f'The project was created, but it could not be made your default project: {plain_error(ex)}. '
                      f"Use it with: ork --instance \"{ans['instance']}\"", 'WARN')
+        projects.remember(self.ctx, ans['instance'])
         self.say('')
         self.say(f"The project \"{ans['name']}\" was created" + (' and is now your default project.' if default else '.'),
                  'OK')
