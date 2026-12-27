@@ -149,7 +149,10 @@ class EarlierState(Env):
         write_json(self.instance / 'questions' / 'questions.json', {'next': 2, 'items': [Earlier.LEGACY]})
         svc = self.service()
         [saved] = read_json(self.instance / 'questions' / 'questions.json')['items']
-        self.assertIn('stopped with an error 3 times', saved['problem'])
+        # V54: the earlier version finds its own fields as before; this version reads the English ones.
+        self.assertEqual({k: v for k, v in saved.items() if k != 'english'}, Earlier.LEGACY)
+        self.assertIn('stopped with an error 3 times', saved['english']['problem'])
+        self.assertIn('stopped with an error 3 times', svc.questions.get('Q-001')['problem'])
         self.assertTrue(self.control(svc, 'answer', question='Q-001', text='1')['ok'])
         self.assertEqual(svc.questions.get('Q-001')['answer'], 'Try again.')
 
