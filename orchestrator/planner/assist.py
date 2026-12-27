@@ -4,7 +4,8 @@ from itertools import combinations
 
 from ..core import plan as engine
 from ..core.gitops import Perimeter
-from . import context, reviewer
+from . import context, reviewer, tools
+from .catalog import Catalog
 from .evidence import cited_files
 from .reviewer import DraftError
 
@@ -13,9 +14,26 @@ def _text(value):
     return isinstance(value, str) and value.strip() and '\0' not in value
 
 
-def goals(config, task, folder, out, assignment):
+def suggest_for_children(config, task, folder, out, assignment, proposal, rows, manual):
+    """The local split still needs a safe original assignment before sending any of it."""
+    available = Catalog(config, [folder], manual)
+    if not available.entries:
+        return
+    if context.assignment(config, task, available.private_files)['description'] != assignment:
+        raise DraftError(f"The description file for {task['id']} changed. Check the assignment and try again.")
+    locations = {(task['repository'], task['integration_branch']): folder}
+    tools.recommend(config, proposal, rows, out, available, locations)
+    children = engine.tasks_by_id(proposal)
+    for row in rows:
+        tools.append_section(children[row['id']], row['tools_to_consider'])
+
+
+def goals(config, task, folder, out, assignment, plan, manual):
     scope = Perimeter(config.repo(task['repository']), task['allowed_paths'])
-    inputs = context.split_inputs(config, task, folder, scope)
+    available = Catalog(config, [folder], manual)
+    locations = {(task['repository'], task['integration_branch']): folder}
+    extra = tools.project_context(config, locations, available, plan) if available.entries else {}
+    inputs = context.split_inputs(config, task, folder, scope, extra, available.private_files)
     if inputs['description'] != assignment:
         raise DraftError(f"The description file for {task['id']} changed. Check the assignment and try again.")
     if inputs['truncated']:
@@ -29,7 +47,8 @@ def goals(config, task, folder, out, assignment):
     if not 2 <= len(parts) <= 4:
         raise DraftError('Ask the reviewer for 2 to 4 parts.')
     ids = {f"{task['id']}{n}" for n in range(1, len(parts) + 1)}
-    for part in parts:
+    for index, part in enumerate(parts, 1):
+        tools.annotate(part, available, f"{task['id']}{index}")
         if not isinstance(part, dict) or set(part) != {
                 'title', 'description', 'allowed_paths', 'acceptance_criteria', 'depends_on'}:
             raise DraftError('Each part needs only a title, description, allowed paths, criteria and dependencies.')

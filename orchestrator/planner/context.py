@@ -54,8 +54,20 @@ def check_path(folder, name):
     return path
 
 
+def server_definition(text):
+    """Keep MCP settings out of excerpts and assignments even under a different file name."""
+    return re.search(r'"mcpServers"\s*:', text) is not None
+
+
+def settings_file(path):
+    name = path.name.lower()
+    return (name in ('.mcp.json', '.claude.json', 'project.json')
+            or name == 'config.toml' and path.parent.name == '.codex'
+            or name in ('settings.json', 'mcp.json') and path.parent.name == '.claude')
+
+
 def read_request(path):
-    if Exclusions().fixed(path.name) or _PRIVATE.search(path.name):
+    if settings_file(path) or Exclusions().fixed(path.name) or _PRIVATE.search(path.name):
         raise DraftError('Choose a request file that is safe to share with the reviewer.')
     if not direct_path(path) or not _regular_file(path):
         raise DraftError('Choose a text file for --request without links or parent folder references.')
@@ -67,6 +79,8 @@ def read_request(path):
         text = raw.decode('utf-8-sig')
     except UnicodeDecodeError as exc:
         raise DraftError('Save the request as UTF-8 text and try again.') from exc
+    if server_definition(text):
+        raise DraftError('Choose an assignment that does not contain server settings.')
     _check_text(text)
     return text
 
@@ -95,7 +109,7 @@ def copies(config):
                 yield rid, branch, None
 
 
-def _visible(folder, config, perimeter):
+def _visible(folder, config, perimeter, *, top_only=False):
     patterns = (config.data.get('storage') or {}).get('ignore', [])
     exclusions = Exclusions(patterns)
     sources = []
@@ -119,7 +133,7 @@ def _visible(folder, config, perimeter):
                     and not (directory and same_path(path, config.root)) and not is_link(path)
                     and (directory or (perimeter.allowed(rel) and _regular_file(path))))
 
-        dirs[:] = sorted(d for d in dirs if visible(d, True))
+        dirs[:] = [] if top_only else sorted(d for d in dirs if visible(d, True))
         for name in sorted(files):
             if visible(name, False):
                 yield (base / name).as_posix()
@@ -129,22 +143,27 @@ def _size(value):
     return len(canonical_json(value).encode('utf-8'))
 
 
-def split_inputs(config, task, folder, perimeter):
-    """Share one assignment and safe in-scope names, without source excerpts."""
+def assignment(config, task, private=()):
+    """Share just the assignment after checking its text and any external file."""
     data = {field: task[field] for field in ('id', 'title', 'objective', 'description',
                                              'allowed_paths', 'acceptance_criteria')}
     ref = task.get('description_file')
     if ref:
         path = check_path(config.root, ref)
-        if any(part.startswith('.') or _PRIVATE.search(part) for part in ref.split('/')):
+        if path in private or any(part.startswith('.') or _PRIVATE.search(part) for part in ref.split('/')):
             raise DraftError('Choose a description file that is safe to share with the reviewer.')
         # Match the universal newlines used when analysis reads the assignment.
         data['description'] += '\n' + read_request(path).replace('\r\n', '\n').replace('\r', '\n')
     if _size(data) > REQUEST_BYTES:
-        raise DraftError('Use a text assignment of at most 32 KiB for assisted splitting.')
+        raise DraftError('Use a text assignment of at most 32 KiB for review.')
     for text in (data['title'], data['objective'], data['description'], *data['acceptance_criteria']):
         _check_text(text)
-    data.update(files=[], truncated=False)
+    return data
+
+
+def split_inputs(config, task, folder, perimeter, extra=None, private=()):
+    data = assignment(config, task, private)
+    data.update(extra or {}, files=[], truncated=False)
     if folder:
         remaining = INPUT_BYTES - _size(data)
         for name in _visible(folder, config, perimeter):
@@ -165,13 +184,15 @@ def _excerpt(path):
     try:
         # A byte limit can split the last character of a valid UTF-8 file.
         decoder = codecs.getincrementaldecoder('utf-8-sig')()
-        return decoder.decode(raw[:EXCERPT_BYTES], final=not truncated), truncated
+        text = decoder.decode(raw[:EXCERPT_BYTES], final=not truncated)
+        return (None, False) if server_definition(text) else (text, truncated)
     except UnicodeDecodeError:
         return None, False
 
 
-def inputs(config, request, locations):
+def inputs(config, request, locations, extra=None, private=()):
     data = {'request': request, 'repositories': [], 'truncated': False}
+    data.update(extra or {})
     for rid, branch in locations:
         data['repositories'].append({'repository': rid, 'integration_branch': branch,
                                      'files': [], 'excerpts': {}})
@@ -207,6 +228,8 @@ def inputs(config, request, locations):
         selected.update(known.intersection(cited_files(request, known)))
         for name in sorted(selected):
             path = check_path(folder, name)
+            if settings_file(path) or path in private:
+                continue
             excerpt, truncated = _excerpt(path)
             if excerpt is None:
                 continue

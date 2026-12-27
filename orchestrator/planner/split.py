@@ -190,7 +190,7 @@ def _check_parts(before, after, proposal, tid, ids, reviewed):
             raise DraftError(f'Cannot split {tid}. Check the files named in each instruction.')
 
 
-def _suggest(plan, selected, config, source, out, include_completed, assisted):
+def _suggest(plan, selected, config, source, out, include_completed, assisted, catalog):
     before = _analyze(plan, config, source, include_completed)
     tasks = engine.tasks_by_id(plan)
     if selected is not None and selected not in tasks:
@@ -232,7 +232,7 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted):
             for existing in tasks:
                 if existing.casefold() in required:
                     raise DraftError(f'Cannot split {tid}. Task {existing} is already in the plan.')
-            goals = assist.goals(config, task, folder, _destination(config, out), text)
+            goals = assist.goals(config, task, folder, _destination(config, out), text, plan, catalog)
             if not goals:
                 print(f'No split for {tid}. The reviewer found no independent parts.')
                 return None
@@ -244,6 +244,10 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted):
         after = _analyze(proposal, config, out / 'plan.json', include_completed)
         ids = [task['id'] for task in proposal['tasks'] if task['id'] not in tasks]
         references = _check_parts(before, after, proposal, tid, ids, reviewed)
+        if assisted and not reviewed:
+            children = [row for row in after['tasks'] if row['id'] in ids]
+            assist.suggest_for_children(config, task, folder, _destination(config, out), text,
+                                        proposal, children, catalog)
         print(f"\nSplit {tid} into {', '.join(ids)}.")
         _show('After', proposal, after, ids, references=references)
         if after['conflicts']:
@@ -276,14 +280,14 @@ def _recheck(root, source, path, plan, proposal, assignment):
             raise DraftError(reason)
 
 
-def split(root, selected, out, *, source=None, include_completed=False, assist=False):
+def split(root, selected, out, *, source=None, include_completed=False, assist=False, catalog=None):
     try:
         config = load_config(root.resolve(strict=True))
         out = _destination(config, out)
         path, plan = analysis.load_plan(config.root, source)
         if plan is None:
             raise DraftError(f'Cannot read {path}. Use valid JSON with unique fields.')
-        result = _suggest(plan, selected, config, path, out, include_completed, assist)
+        result = _suggest(plan, selected, config, path, out, include_completed, assist, catalog)
         if result is None:
             print('No proposal saved. The original plan is unchanged.')
             return 0

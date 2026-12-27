@@ -9,7 +9,8 @@ from ..core import storage
 from ..core.config import ConfigError, load_config
 from ..core.gitops import Perimeter
 from ..core.projects import inside
-from . import analysis, context, reviewer
+from . import analysis, context, reviewer, tools
+from .catalog import Catalog
 from .evidence import cited_files, local_folders
 from .reviewer import DraftError
 
@@ -112,14 +113,22 @@ def _publish(out, stage, plan):
         raise
 
 
-def draft(root, request, out):
+def draft(root, request, out, *, catalog=None):
     try:
         config = load_config(root.resolve(strict=True))
         out = _destination(config, out)
-        text = context.read_request(request)
         locations = {(rid, branch): folder for rid, branch, folder in context.copies(config)}
-        inputs = context.inputs(config, text, locations)
+        available = Catalog(config, locations.values(), catalog)
+        if request.absolute() in available.private_files:
+            raise DraftError('Choose a request file separate from the tool settings.')
+        text = context.read_request(request)
+        extra = tools.project_context(config, locations, available) if available.entries else {}
+        inputs = context.inputs(config, text, locations, extra, available.private_files)
         plan = reviewer.propose(config, inputs, out)
+        if isinstance(plan, dict) and isinstance(plan.get('tasks'), list):
+            for task in plan['tasks']:
+                if isinstance(task, dict):
+                    tools.annotate(task, available, task.get('id', ''))
         report = _analyze(config, plan, locations)
         # Remove private review data first. Another run may have claimed the
         # output folder during review, or a link may now redirect it.

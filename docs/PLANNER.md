@@ -7,7 +7,7 @@ Run the Planner from the engine folder with Python 3.10 or later. On Windows you
 Use `draft` to ask the project's reviewer to divide the work into small tasks. This sends data to the configured AI provider and can use your quota. Use `analyze` below for a local check without an agent.
 
 ```text
-python3 -m orchestrator.planner draft --instance DIR --request FILE --out DIR
+python3 -m orchestrator.planner draft --instance DIR --request FILE [--catalog FILE] --out DIR
 ```
 
 Write a UTF-8 request of up to 32 KiB. Describe the outcomes, name the files the reviewer should see and explain any required order. Use paths relative to the repository with forward slashes. Quote names containing spaces. For example, save this as `request.txt`.
@@ -46,9 +46,9 @@ The reviewer selected by `roles.reviewer` must have an explicit `commands.review
 | `codex` | `["codex", "exec", "--sandbox", "read-only", "-"]` |
 | `claude-code` | `["claude", "-p", "--output-format", "json", "--tools", "Read,Glob,Grep"]` |
 
-The Planner also accepts the project wizard's review commands. It runs Codex in a read-only session outside the project and disables Claude's tools for the draft. It keeps the working folder, prompt and adapter logs in temporary storage under the output folder. Use a trusted installation of the reviewer. Checking the command cannot isolate everything the provider program can read or record under your user account.
+The Planner also accepts the project wizard's review commands. It runs Codex in a read-only session outside the project and disables Claude's tools for the draft. It keeps the working folder, prompt and adapter logs in temporary storage under the output folder. For `analyze --tools` without `--json` it uses the system temporary folder. Use a trusted installation of the reviewer. Checking the command cannot isolate everything the provider program can read or record under your user account.
 
-The reviewer receives the request, repository names, allowed integration branches, a file list and up to 8 KiB of UTF-8 text per cited file. The combined input data is limited to 128 KiB. The Planner prefers the local integration copy, then a local repository or exported project folder. These copies may contain uncommitted changes. Without a local copy it can only supply the request and repository and branch names.
+The reviewer receives the request, repository names, allowed integration branches, a file list and up to 8 KiB of UTF-8 text per cited file. When the Planner finds tools it also shares README text and tool names, types and descriptions as explained under [Tools to consider](#tools-to-consider). The combined input data is limited to 128 KiB. The Planner prefers the local integration copy, then a local repository or exported project folder. These copies may contain uncommitted changes. Without a local copy it cannot include project files or their contents.
 
 The Planner skips hidden files, links, ignored files, files outside the repository rules and common credential names. File names cannot identify every secret. Only cite files safe to share and keep sensitive data out of the request.
 
@@ -59,7 +59,7 @@ Check the warnings for shortened input and paths detected in the request for whi
 Use `analyze` before applying a plan to see which tasks can start together and which files might keep them waiting.
 
 ```text
-python3 -m orchestrator.planner analyze --instance DIR [--plan FILE] [--all] [--json OUT]
+python3 -m orchestrator.planner analyze --instance DIR [--plan FILE] [--all] [--tools] [--catalog FILE] [--json OUT]
 ```
 
 To try the included example, run
@@ -88,14 +88,14 @@ python3 -m orchestrator.planner analyze --instance my-instance --plan drafts/pla
 
 Relative command line paths start in the current folder. A task's `description_file` is read inside the instance, even when the plan comes from another folder.
 
-The command neither starts agents nor applies the plan. It uses local information only. Choose a JSON destination outside the instance and its repositories, separate from the plan. The command creates missing output folders and replaces an existing report. Without `--json` it only prints the report.
+The default check uses only local information. Add `--tools` to ask the reviewer for suggestions. Neither mode applies the plan. Choose a JSON destination outside the instance and its repositories, separate from the plan. The command creates missing output folders and replaces an existing report. Without `--json` it only prints the report.
 
 ## Open a plan map offline
 
 Use `map` to see which tasks depend on each other and read their full instructions.
 
 ```text
-python3 -m orchestrator.planner map --instance DIR [--plan FILE] [--all] --out FILE.html
+python3 -m orchestrator.planner map --instance DIR [--plan FILE] [--all] [--tools] [--catalog FILE] --out FILE.html
 ```
 
 For example, from the engine folder, save the included example in a separate folder beside the engine.
@@ -112,6 +112,51 @@ Open `plan.html` in a current browser. The file works offline and contains the t
 - **First start** marks the group selected by `analyze` with available slots. Without usable settings it shows the estimate without slot limits. The estimate can include work already in progress or on hold.
 
 The map uses the same plan selection, saved states and analysis as `analyze`. By default completed tasks appear dimmed and count as satisfied prerequisites. Add `--all` to show them at full strength and repeat the analysis from the beginning. The task labels and remaining and completed counts still show saved progress. Use `--plan FILE` to inspect another plan.
+
+## Tools to consider
+
+Ask the reviewer which skills and MCP servers could help the author with each assignment. A server can provide access to other services or data. The author decides what to use. The Planner leaves `project.json` unchanged. It never runs or installs suggestions.
+
+```text
+python3 -m orchestrator.planner tools --instance DIR [--plan FILE] [--task ID] [--all] [--catalog FILE] --out FILE.json
+python3 -m orchestrator.planner analyze --instance DIR --tools --json FILE.json
+python3 -m orchestrator.planner map --instance DIR --tools --out FILE.html
+```
+
+The same plan selection and completion rules apply to all three commands. With `tools --task ID` only the chosen assignment goes to the reviewer. To include a completed task, add `--all`. Choose a direct output path outside the instance, repositories and tool settings. Keep the report separate from the plan and the catalog.
+
+- **Tools** saves a JSON report. Each entry in `tasks` contains `id`, `tools_to_consider` and `warnings`. Each suggestion has a `name`, `type`, `installed`, `source` and one-line `reason`.
+- **Analyze** with `--tools` shows the suggestions in the text and adds `tools_to_consider` to each task in the JSON report.
+- **Map** with `--tools` shows the names, types, installation status, reasons and warnings in the task panels. You can still open the saved map offline.
+- `draft` and `split --assist` include a **Tools to consider** section in the proposed instructions when the catalog has entries. If the Planner finds a split locally, `--assist` can still request suggestions for the new assignments. Use plain `split` to keep the whole check local.
+
+The reviewer considers the project domain, development and other needs together. For example, an analysis in Python might benefit from both scientific and programming skills. The Planner checks each name and type against the catalog and keeps up to eight distinct choices per task. It warns about unrecognized suggestions, missing tools named in assignments, uninstalled suggestions and MCP servers disabled for the author. Use explicit references such as `skill: writing`, `$writing`, or `MCP: reference` in the instructions. Ordinary prose may be ambiguous.
+
+### What the reviewer receives
+
+These requests use the [reviewer settings](#reviewer-settings-and-data-shared) and can use your provider quota. For tool suggestions the Planner shares the start of each available README (up to 8 KiB under the same file rules as draft), plan heading fields such as title, description and priorities, the selected assignments and the catalog names, types and descriptions. Keep these texts safe to share. Tool instructions, server commands, environment settings, headers and connection addresses are excluded. The Planner omits server descriptions that look like connection details.
+
+An assignment including its description file must fit in 32 KiB. The Planner may shorten catalog descriptions or send multiple groups of assignments to keep each input within 128 KiB. A failed review, timeout or invalid reply stops publication and leaves any previous report in place.
+
+### Where tools come from
+
+- The Planner reads `name` and `description` from the opening section between `---` lines in `.claude/skills/*/SKILL.md` in the project and home folders, installed Claude plugin skills in `~/.claude/plugins/` and user skills in `~/.codex/skills/`. It also lists Markdown agents and commands from `.claude/agents` and `.claude/commands` as skills. If a name is missing, it uses the skill folder or Markdown file name.
+- It looks for MCP servers in the repository's `.mcp.json`, files passed via `--mcp-config` in agent commands, `~/.claude.json` (including matching projects), `~/.claude/settings.json`, `~/.claude/.mcp.json`, `~/.claude/mcp.json` and `~/.codex/config.toml`. Relative agent file names are checked in the instance and then the local project copy. On Python 3.10 use simple `[mcp_servers.name]` tables with a quoted description.
+- **Installed** means found locally or declared installed in a manual catalog. The Planner makes no connection tests. It checks the author's `commands.code` or default command for restrictions such as `--strict-mcp-config` and an empty server list. A configured server may still require access.
+
+Use `--catalog FILE` with `tools`, `analyze --tools`, `map --tools`, `draft` or `split --assist` to add choices. Supply a UTF-8 JSON list. Use `skill` or `mcp` as the type. Give a short source so the author knows where to look. Installation defaults to false. An existing local entry with the same type and name takes precedence.
+
+```json
+[
+  {
+    "name": "style-guide",
+    "type": "skill",
+    "description": "Check the terminology in a manual.",
+    "installed": false,
+    "source": "Team writing guide"
+  }
+]
+```
 
 ## Read the results
 
@@ -153,7 +198,7 @@ Here, 10 cited files are within the limit and 11 trigger a warning. When compari
 
 ## Use the JSON report
 
-The JSON identifies the selected file in `plan_file` and records the `--all` setting in `include_completed`. A successful analysis includes `excluded_completed` (a count), `baselines` (history and limits by repository and branch), `errors`, general `warnings`, `conflicts`, `first_start` and `tasks`. Each task includes its own warnings, counts, outstanding dependencies and predecessors. The JSON retains the detailed comparison sample when available and the effective thresholds for each task. Conflicts include both a short explanation and the engine's detailed reasons. The same inputs, saved states, local files and history produce the same JSON bytes.
+The JSON identifies the selected file in `plan_file` and records the `--all` setting in `include_completed`. A successful analysis includes `excluded_completed` (a count), `baselines` (history and limits by repository and branch), `errors`, general `warnings`, `conflicts`, `first_start` and `tasks`. Each task includes its own warnings, counts, outstanding dependencies and predecessors. The JSON retains the detailed comparison sample when available and the effective thresholds for each task. Conflicts include both a short explanation and the engine's detailed reasons. Without `--tools`, the same inputs, saved states, local files and history produce the same JSON bytes. Reviewer suggestions may vary.
 
 Warnings, including conflicts, return exit code 0 for a valid plan. If the requested output cannot be saved, the command warns on standard error and keeps the plan's exit code. Check that the output was saved before using it. An earlier report may still exist.
 
@@ -162,7 +207,7 @@ Warnings, including conflicts, return exit code 0 for a valid plan. If the reque
 Use `split` to see whether parts of a task could run together. The check runs locally unless you request help with `--assist`.
 
 ```text
-python3 -m orchestrator.planner split --instance DIR [--plan FILE] [--all] [--task ID] [--assist] --out DIR
+python3 -m orchestrator.planner split --instance DIR [--plan FILE] [--all] [--task ID] [--assist] [--catalog FILE] --out DIR
 ```
 
 Supply valid project settings so the Planner can check local folders, project rules and available slots. Use a new or empty output folder outside the instance, repositories and exported project. Choose a direct path without links or `..`. The only file saved is the proposed replacement plan, `plan.json`. The original files stay in place.
@@ -183,7 +228,7 @@ The Planner tries the local rules first. If they cannot identify separate groups
 
 The request uses the same read-only command checks, temporary workspace and time limit as `draft` and can use your provider quota. Review the [reviewer settings](#reviewer-settings-and-data-shared) before you start.
 
-The reviewer receives the task ID, title, objective, description including any description file, allowed paths and acceptance criteria (up to 32 KiB together). The Planner can add a filtered list of local file names within those paths, up to 128 KiB total. It sends no source excerpts or other assignments. Keep sensitive data out of the selected assignment.
+The reviewer receives the task ID, title, objective, description including any description file, allowed paths and acceptance criteria (up to 32 KiB together). The Planner can add a filtered list of local file names within those paths, up to 128 KiB total. If the catalog has entries, the reviewer also receives the [project and tool context](#tools-to-consider). Other assignments stay private. Keep sensitive data out of the selected assignment.
 
 Each part needs a title, instructions, individual files and acceptance criteria. The Planner checks the files against the original paths and project rules. Parts sharing a file must be ordered by a dependency. Each original criterion must appear unchanged in at least one part. Check the assignments and dependencies under **After**.
 

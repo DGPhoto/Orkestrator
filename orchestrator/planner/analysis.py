@@ -9,7 +9,9 @@ from ..core import plan as engine
 from ..core.gitops import Perimeter
 from ..core.state import DONE
 from ..core.util import read_json, safe_name
+from .context import server_definition, settings_file
 from .evidence import cited_files, evidence
+from .tools import tool_line
 
 
 def load_plan(root, explicit):
@@ -98,8 +100,10 @@ def _description_file(root, task):
     if ref:
         try:
             path = (root / ref).resolve()
-            if path.is_relative_to(root) and path.is_file():
-                return path.read_text(encoding='utf-8-sig')
+            if path.is_relative_to(root) and path.is_file() and not settings_file(path):
+                text = path.read_text(encoding='utf-8-sig')
+                if not server_definition(text):
+                    return text
         except (OSError, ValueError, RuntimeError):
             pass
     return None
@@ -293,5 +297,8 @@ def render(report):
             lines.append(f"  Outside the allowed paths  {listed(row['outside_scope'])}")
         if row['changed_count'] is not None:
             lines.append(f"  Files changed by this task  {row['changed_count']}")
+        if 'tools_to_consider' in row:
+            lines.append('  Tools to consider')
+            lines.extend(['    - ' + tool_line(item) for item in row['tools_to_consider']] or ['    None'])
         lines.extend(f'  Warning  {w}' for w in row['warnings'])
     return '\n'.join(lines)

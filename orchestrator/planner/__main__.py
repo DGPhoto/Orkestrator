@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -9,11 +10,14 @@ from pathlib import Path
 from ..core.config import ConfigError, load_config
 from ..core.projects import inside, same_path
 from .analysis import analyze, load_plan, render
-from .context import is_link
+from .catalog import Catalog
+from .context import copies, direct_path, is_link, settings_file
 from .draft import draft
 from .evidence import local_folders
 from .plan_map import render_map
+from .reviewer import DraftError
 from .split import split
+from .tools import recommend
 
 
 def _positive(value):
@@ -33,7 +37,7 @@ def _in_repository(target):
     return False
 
 
-def _save(target, text, root, source, config, *, mapping=False):
+def _target(target, root, source, config, mapping):
     if is_link(target):
         raise ValueError
     target = target.resolve()
@@ -44,6 +48,11 @@ def _save(target, text, root, source, config, *, mapping=False):
         raise ValueError
     if mapping and _in_repository(target):
         raise ValueError
+    return target
+
+
+def _save(target, text, root, source, config, *, mapping=False):
+    target = _target(target, root, source, config, mapping)
     target.parent.mkdir(parents=True, exist_ok=True)
     # Replacing a fresh file also protects inputs with a hard link at the destination.
     tmp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
@@ -53,6 +62,36 @@ def _save(target, text, root, source, config, *, mapping=False):
         os.replace(tmp.name, target)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
+
+
+def _suggest_tools(args, config, plan, source, rows):
+    standalone = args.command == 'tools'
+    if not config:
+        raise DraftError('Check project.json and the reviewer settings.')
+    target = args.json if args.command == 'analyze' else args.out
+    if target:
+        if not direct_path(target):
+            raise DraftError('Choose a direct output path separate from the catalog.')
+        target = _target(target, config.root, source, config, True)
+    if standalone and args.task is not None:
+        rows = [r for r in rows if r['id'] == args.task]
+        if not rows:
+            raise DraftError('Choose a task ID included in the analysis.')
+    locations = {(r, b): p for r, b, p in copies(config)}
+    catalog = Catalog(config, locations.values(), args.catalog)
+    if target and (settings_file(target) or catalog.protected(target)):
+        raise DraftError('Choose an output path outside the tool settings and catalog.')
+    recommend(config, plan, rows, target.parent if target else None, catalog, locations)
+    if target and (not direct_path(target) or catalog.protected(target)):
+        raise DraftError('The output path changed during the review. Choose a direct path and try again.')
+    if standalone:
+        result = {'plan_file': str(source), 'tasks': [
+            {k: row[k] for k in ('id', 'tools_to_consider', 'warnings')} for row in rows]}
+        _save(target, json.dumps(result, indent=2) + '\n', config.root, source, config, mapping=True)
+        for row in rows:
+            for warning in row['warnings']:
+                print(f"Warning  {row['id']}  {warning}")
+        print(f'Tool suggestions saved to {target}')
 
 
 def main(argv=None):
@@ -71,24 +110,34 @@ def main(argv=None):
     propose.add_argument('--out', type=Path, metavar='DIR', required=True,
                          help='New or empty folder outside the instance and repositories.')
     divide = commands.add_parser('split', help='Check a task split on a copy of the plan.')
-    for command in (check, chart, propose, divide):
+    suggest = commands.add_parser('tools', help='Ask the read-only reviewer for tools to consider for each task.')
+    suggest.add_argument('--out', type=Path, metavar='FILE.json', required=True, help='Save the suggestions as JSON.')
+    suggest.add_argument('--task', metavar='ID', help='Request suggestions only for this task.')
+    for command in (check, chart):
+        command.add_argument('--tools', action='store_true', help='Ask the reviewer for relevant skills and MCP servers.')
+    for command in (check, chart, propose, divide, suggest):
+        command.add_argument('--catalog', type=Path, metavar='FILE', help='Add tools from a JSON catalog.')
         command.add_argument('--instance', type=Path, metavar='DIR', required=True,
                              help='Folder containing the project settings.')
-    for command in (check, chart, divide):
+    for command in (check, chart, divide, suggest):
         command.add_argument('--plan', type=Path, metavar='FILE',
                              help='Plan to check. Defaults to state/plan/current.json, then plan.json in the instance.')
         command.add_argument('--all', action='store_true', help='Include completed tasks in the simulation.')
     divide.add_argument('--assist', action='store_true',
-                        help='Ask the read-only reviewer for a split if no separate goals are found.')
+                        help='Ask the reviewer for relevant tools and help splitting tasks when needed.')
     divide.add_argument('--task', metavar='ID', help='Check only this task, regardless of size or conflicts.')
     divide.add_argument('--out', type=Path, metavar='DIR', required=True,
                         help='New or empty folder outside the instance and repositories.')
     args = parser.parse_args(argv)
+    if args.catalog and ((args.command in ('analyze', 'map') and not args.tools)
+                         or (args.command == 'split' and not args.assist)):
+        print('Error  Use --catalog with --tools for analysis or maps, or with --assist for splits.', file=sys.stderr)
+        return 1
     if args.command == 'draft':
-        return draft(args.instance, args.request, args.out)
+        return draft(args.instance, args.request, args.out, catalog=args.catalog)
     if args.command == 'split':
         return split(args.instance, args.task, args.out, source=args.plan, include_completed=args.all,
-                     assist=args.assist)
+                     assist=args.assist, catalog=args.catalog)
     root = args.instance.resolve()
     try:
         config = load_config(root)
@@ -96,14 +145,34 @@ def main(argv=None):
         config = None
     source, plan = load_plan(root, args.plan)
     mapping = args.command == 'map'
+    standalone = args.command == 'tools'
+    with_tools = standalone or args.tools
     if plan is None:
         report = {'errors': [f'Cannot read {source}. Choose a valid JSON plan.'], 'warnings': [],
                   'tasks': [], 'conflicts': [], 'first_start': None}
     else:
-        options = dict(with_details=True) if mapping else dict(max_cited=args.max_cited, scope_ratio=args.scope_ratio)
+        options = dict(with_details=mapping)
+        if args.command == 'analyze':
+            options.update(max_cited=args.max_cited, scope_ratio=args.scope_ratio)
         report = analyze(plan, root, config, remaining_only=not args.all, **options)
     report['plan_file'] = str(source)
     report['include_completed'] = args.all
+    if with_tools:
+        if report['errors']:
+            print(render(report))
+            return 1
+        try:
+            _suggest_tools(args, config, plan, source, report['tasks'])
+            if standalone:
+                return 0
+        except DraftError as exc:
+            print(f'Error  {exc}', file=sys.stderr)
+            return 1
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
+                subprocess.SubprocessError):
+            print('Error  Cannot prepare tool suggestions. Check the assignments, reviewer and output path.',
+                  file=sys.stderr)
+            return 1
     if mapping and not report['errors']:
         try:
             _save(args.out, render_map(plan, report), root, source, config, mapping=True)

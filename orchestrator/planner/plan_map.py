@@ -8,6 +8,7 @@ from textwrap import wrap
 
 from ..core import state
 from .analysis import main_warnings
+from .tools import tool_line
 
 WIDTH, HEIGHT = 292, 144
 COLUMN, ROW = WIDTH + 104, HEIGHT + 42
@@ -109,7 +110,10 @@ def _items(values):
     return '<ul>' + ''.join(f'<li>{_text(item)}</li>' for item in values) + '</ul>'
 
 
-def _panel(task, status, detail, conflicts, warnings):
+def _panel(task, status, detail, conflicts, row):
+    tools = ''
+    if 'tools_to_consider' in row:
+        tools = '<h3>Tools to consider</h3>' + _items([tool_line(t) for t in row['tools_to_consider']])
     tid = _text(task['id'])
     description = detail['file_text'] if detail['file_text'] is not None else task['description']
     scope = task['allowed_paths']
@@ -122,11 +126,11 @@ def _panel(task, status, detail, conflicts, warnings):
 <h3>Description</h3><div class="description">{_text(description)}</div>
 <h3>Objective</h3><p>{_text(task['objective'])}</p>
 <h3>Acceptance criteria</h3>{_items(task['acceptance_criteria'])}
-<h3>Allowed paths</h3><p>{_text(task['repository'])} / {_text(task['integration_branch'])}</p>
+{tools}<h3>Allowed paths</h3><p>{_text(task['repository'])} / {_text(task['integration_branch'])}</p>
 {_items(scope)}{shared}
 <h3>Depends on</h3>{_items(task.get('depends_on'))}
 <h3>Conflicts</h3>{_items(conflicts)}
-<h3>Warnings</h3>{_items(warnings)}
+<h3>Warnings</h3>{_items(row.get('warnings'))}
 </dialog>'''
 
 
@@ -134,7 +138,7 @@ def render_map(plan, report):
     tasks = plan['tasks']
     details = report['details']
     columns, positions = _layout(tasks)
-    warnings = {row['id']: row['warnings'] for row in report['tasks']}
+    rows = {row['id']: row for row in report['tasks']}
     start = report['first_start']
     first = set(start['theoretical'] if start['limited'] is None else start['limited'])
     completed = sum(d['completed'] for d in details.values())
@@ -156,7 +160,7 @@ def render_map(plan, report):
             status = _status(task, detail)
             faded = detail['completed'] and not report['include_completed']
             nodes.append(_node(task, status, positions[tid], tid in first, faded))
-            panels.append(_panel(task, status, detail, conflicts[tid], warnings.get(tid, [])))
+            panels.append(_panel(task, status, detail, conflicts[tid], rows.get(tid, {})))
 
     mode = ('The estimate includes completed tasks and simulates the plan from the beginning.'
             if report['include_completed'] else 'Completed tasks satisfy dependencies and appear dimmed.')
