@@ -67,9 +67,13 @@ def read_request(path):
         text = raw.decode('utf-8-sig')
     except UnicodeDecodeError as exc:
         raise DraftError('Save the request as UTF-8 text and try again.') from exc
-    if not text.strip() or re.search(r'(?<![\w.])\.\.[/\\]', text):
-        raise DraftError('Describe the work and use paths inside the repository without ../ in the request.')
+    _check_text(text)
     return text
+
+
+def _check_text(text):
+    if not text.strip() or '\0' in text or re.search(r'(?<![\w.])\.\.[/\\]', text):
+        raise DraftError('Describe the work and use paths inside the repository without ../ in the request.')
 
 
 def copies(config):
@@ -123,6 +127,32 @@ def _visible(folder, config, perimeter):
 
 def _size(value):
     return len(canonical_json(value).encode('utf-8'))
+
+
+def split_inputs(config, task, folder, perimeter):
+    """Share one assignment and safe in-scope names, without source excerpts."""
+    data = {field: task[field] for field in ('id', 'title', 'objective', 'description',
+                                             'allowed_paths', 'acceptance_criteria')}
+    ref = task.get('description_file')
+    if ref:
+        path = check_path(config.root, ref)
+        if any(part.startswith('.') or _PRIVATE.search(part) for part in ref.split('/')):
+            raise DraftError('Choose a description file that is safe to share with the reviewer.')
+        data['description'] += '\n' + read_request(path)
+    if _size(data) > REQUEST_BYTES:
+        raise DraftError('Use a text assignment of at most 32 KiB for assisted splitting.')
+    for text in (data['title'], data['objective'], data['description'], *data['acceptance_criteria']):
+        _check_text(text)
+    data.update(files=[], truncated=False)
+    if folder:
+        remaining = INPUT_BYTES - _size(data)
+        for name in _visible(folder, config, perimeter):
+            remaining -= _size(name) + 1
+            if remaining < 0:
+                data['truncated'] = True
+                break
+            data['files'].append(name)
+    return data
 
 
 def _excerpt(path):

@@ -7,8 +7,7 @@ import tempfile
 from pathlib import Path
 
 from ..core.config import ConfigError, load_config
-from ..core.util import read_json
-from .analysis import analyze, render
+from .analysis import analyze, load_plan, render
 from .draft import draft
 from .evidence import local_folders
 from .split import split
@@ -47,9 +46,6 @@ def main(argv=None):
     check = commands.add_parser('analyze', help='Check a plan and estimate which tasks can start together.')
     check.add_argument('--instance', type=Path, metavar='DIR', required=True,
                        help='Folder containing the project settings.')
-    check.add_argument('--plan', type=Path, metavar='FILE',
-                       help='Plan to check. Defaults to state/plan/current.json, then plan.json in the instance.')
-    check.add_argument('--all', action='store_true', help='Include completed tasks and ignore saved task states.')
     check.add_argument('--json', type=Path, metavar='OUT', help='Write a JSON report outside the instance and repositories.')
     check.add_argument('--max-cited', type=_positive, help='Warn above this many distinct cited files.')
     check.add_argument('--scope-ratio', type=_positive, default=3, help='Warn at this scope multiple (default 3).')
@@ -62,7 +58,13 @@ def main(argv=None):
                          help='New or empty folder outside the instance and repositories.')
     divide = commands.add_parser('split', help='Check a task split on a copy of the plan.')
     divide.add_argument('--instance', type=Path, metavar='DIR', required=True,
-                        help='Folder containing plan.json and project.json.')
+                        help='Folder containing the project settings.')
+    for command in (check, divide):
+        command.add_argument('--plan', type=Path, metavar='FILE',
+                             help='Plan to check. Defaults to state/plan/current.json, then plan.json in the instance.')
+        command.add_argument('--all', action='store_true', help='Include completed tasks in the simulation.')
+    divide.add_argument('--assist', action='store_true',
+                        help='Ask the read-only reviewer for a split if no separate goals are found.')
     divide.add_argument('--task', metavar='ID', help='Check only this task, regardless of size or conflicts.')
     divide.add_argument('--out', type=Path, metavar='DIR', required=True,
                         help='New or empty folder outside the instance and repositories.')
@@ -70,23 +72,15 @@ def main(argv=None):
     if args.command == 'draft':
         return draft(args.instance, args.request, args.out)
     if args.command == 'split':
-        return split(args.instance, args.task, args.out)
+        return split(args.instance, args.task, args.out, source=args.plan, include_completed=args.all,
+                     assist=args.assist)
     root = args.instance.resolve()
-    source = args.plan or root / 'state' / 'plan' / 'current.json'
     try:
         config = load_config(root)
     except (OSError, ConfigError):
         config = None
-    try:
-        if args.plan is None:
-            try:
-                source.lstat()
-            except FileNotFoundError:
-                source = root / 'plan.json'
-            if not source.resolve().is_relative_to(root) or not source.is_file():
-                raise ValueError
-        plan = read_json(source)
-    except (OSError, ValueError, RuntimeError):
+    source, plan = load_plan(root, args.plan)
+    if plan is None:
         report = {'errors': [f'Cannot read {source}. Choose a valid JSON plan.'], 'warnings': [],
                   'tasks': [], 'conflicts': [], 'first_start': None}
     else:

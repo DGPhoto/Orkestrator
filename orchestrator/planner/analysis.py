@@ -4,6 +4,7 @@ from collections import Counter
 from pathlib import Path
 from statistics import median
 
+from ..adapters.protocol import strict_json
 from ..core import plan as engine
 from ..core.gitops import Perimeter
 from ..core.state import DONE
@@ -11,30 +12,56 @@ from ..core.util import read_json, safe_name
 from .evidence import cited_files, evidence
 
 
+def load_plan(root, explicit):
+    """Keep the selected path for the report, including on read failure."""
+    source = explicit or root / 'state' / 'plan' / 'current.json'
+    try:
+        if explicit is None:
+            try:
+                source.lstat()
+            except FileNotFoundError:
+                source = root / 'plan.json'
+            if not source.resolve().is_relative_to(root) or not source.is_file():
+                return source, None
+        return source, strict_json(source.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, RuntimeError):
+        return source, None
+
+
+def task_state(root, tid):
+    """Avoid creating a Store. Distinguish missing state from unverifiable state."""
+    path = root / 'state' / 'tasks' / f'{safe_name(tid)}.json'
+    try:
+        if not path.resolve().is_relative_to(root):
+            return None
+        state = read_json(path)
+        if isinstance(state, dict) and state.get('id', tid) == tid:
+            return state
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def completed(state):
+    merged = state.get('integrated_sha')
+    return state.get('status') == DONE or (isinstance(merged, str) and bool(merged.strip()))
+
+
 def _remaining(plan, root, warnings):
-    """Read task state without constructing a Store, which would create folders."""
-    completed = set()
+    done = set()
     for task in plan['tasks']:
         tid = task['id']
-        path = root / 'state' / 'tasks' / f'{safe_name(tid)}.json'
-        try:
-            if not path.resolve().is_relative_to(root):
-                raise ValueError
-            state = read_json(path)
-            if not isinstance(state, dict) or state.get('id', tid) != tid:
-                raise ValueError
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError, RuntimeError):
-            warnings.append(f'Cannot verify {path.name} in state/tasks. Keeping {tid} in the analysis.')
-            continue
-        merged = state.get('integrated_sha')
-        if state.get('status') == DONE or (isinstance(merged, str) and merged.strip()):
-            completed.add(tid)
-    if not completed:
+        state = task_state(root, tid)
+        if state is None:
+            warnings.append(f'Cannot verify {safe_name(tid)}.json in state/tasks. Keeping {tid} in the analysis.')
+        elif completed(state):
+            done.add(tid)
+    if not done:
         return plan
-    tasks = [{**task, 'depends_on': [d for d in task.get('depends_on', []) if d not in completed]}
-             for task in plan['tasks'] if task['id'] not in completed]
+    tasks = [{**task, 'depends_on': [d for d in task.get('depends_on', []) if d not in done]}
+             for task in plan['tasks'] if task['id'] not in done]
     return {**plan, 'tasks': tasks}
 
 
@@ -151,7 +178,7 @@ def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, sc
                                   'and slot limits cannot be checked. Supply the project settings to check them.')
     if report['errors']:
         return report
-    # Draft and split simulate complete plans. Only the instance check reads task states.
+    # Validate the full plan before treating completed prerequisites as satisfied.
     work = _remaining(plan, root, report['warnings']) if remaining_only else plan
     tasks = engine.tasks_by_id(work)
     report['excluded_completed'] = len(plan['tasks']) - len(tasks)

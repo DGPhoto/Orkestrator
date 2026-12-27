@@ -1,0 +1,64 @@
+"""Ask for parts of one assignment. Only the Planner edits the plan copy."""
+from itertools import combinations
+
+from ..core import plan as engine
+from ..core.gitops import Perimeter
+from . import context, reviewer
+from .reviewer import DraftError
+
+
+def _text(value):
+    return isinstance(value, str) and value.strip() and '\0' not in value
+
+
+def goals(config, task, folder, out):
+    scope = Perimeter(config.repo(task['repository']), task['allowed_paths'])
+    inputs = context.split_inputs(config, task, folder, scope)
+    if inputs['truncated']:
+        print('Warning  The list of file names was shortened for the reviewer.')
+    reply = reviewer.propose(config, inputs, out, split=True)
+    if not isinstance(reply, dict) or set(reply) != {'parts'} or not isinstance(reply['parts'], list):
+        raise DraftError('The reviewer must return a list of parts.')
+    parts = reply['parts']
+    if not parts:
+        return []
+    if not 2 <= len(parts) <= 4:
+        raise DraftError('Ask the reviewer for 2 to 4 parts.')
+    ids = {f"{task['id']}{n}" for n in range(1, len(parts) + 1)}
+    for part in parts:
+        if not isinstance(part, dict) or set(part) != {
+                'title', 'description', 'allowed_paths', 'acceptance_criteria', 'depends_on'}:
+            raise DraftError('Each part needs only a title, description, allowed paths, criteria and dependencies.')
+        if not _text(part['title']) or not _text(part['description']):
+            raise DraftError('Each part needs a nonempty title and description.')
+        for field in ('allowed_paths', 'acceptance_criteria', 'depends_on'):
+            items = part[field]
+            if not isinstance(items, list) or not all(_text(item) for item in items):
+                raise DraftError(f'Each part needs a list of names or statements for {field}.')
+        if not part['allowed_paths'] or not part['acceptance_criteria']:
+            raise DraftError('Each part needs files and acceptance criteria.')
+        if not set(part['depends_on']) <= ids:
+            raise DraftError('The reviewer may only add dependencies between the new parts.')
+        for name in part['allowed_paths']:
+            path = context.check_path(folder, name)
+            if path and path.is_dir():
+                raise DraftError('Name individual files for each part instead of directories.')
+            if not scope.allowed(name):
+                raise DraftError('A proposed file is outside the original allowed paths or project rules.')
+    assigned = {item for part in parts for item in part['acceptance_criteria']}
+    if not set(task['acceptance_criteria']) <= assigned:
+        raise DraftError('The split is missing an original acceptance criterion. Keep every criterion unchanged.')
+    return parts
+
+
+def check_overlap(proposal, ids):
+    """Check even suspended parts, which do not appear in the conflict count."""
+    tasks = engine.tasks_by_id(proposal)
+    predecessors = engine.ancestors(proposal)
+    for left, right in combinations(ids, 2):
+        if left in predecessors[right] or right in predecessors[left]:
+            continue
+        # The reviewer can only supply literal paths. Protect case-insensitive drives too.
+        files = {path.casefold() for path in tasks[left]['allowed_paths']}
+        if any(path.casefold() in files for path in tasks[right]['allowed_paths']):
+            raise DraftError(f'The files for {left} and {right} overlap. Separate them or declare a dependency.')

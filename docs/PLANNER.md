@@ -136,13 +136,33 @@ Warnings, including conflicts, return exit code 0 for a valid plan. If the reque
 
 ## Try a task split
 
-Use `split` to test one change to `DIR/plan.json` without starting an agent or contacting the service.
+Use `split` to see whether parts of a task could run together. The check runs locally unless you request help with `--assist`.
 
 ```text
-python3 -m orchestrator.planner split --instance DIR [--task ID] --out DIR
+python3 -m orchestrator.planner split --instance DIR [--plan FILE] [--all] [--task ID] [--assist] --out DIR
 ```
 
 Supply valid project settings so the Planner can check local folders, project rules and available slots. Use a new or empty output folder outside the instance, repositories and exported project. Choose a direct path without links or `..`. The only file saved is the proposed replacement plan, `plan.json`. The original files stay in place.
+
+Check the source file under **Before**. As with `analyze`, the Planner reads `DIR/state/plan/current.json` and falls back to `DIR/plan.json` only if the installed file is absent. Use `--plan FILE` to choose another plan. Use unique field names in each JSON object.
+
+Both estimates use saved task states by ID. Completed tasks satisfy prerequisites and stay in the proposed plan. The Planner excludes them from the candidate list, conflicts and start counts. Use `--all` to simulate the whole plan. Even with `--all`, the Planner skips tasks that have started or finished and tasks whose saved state it cannot verify. The service also prevents narrowing the allowed paths of work already started.
+
+### Split a task written in prose
+
+Suppose task A says “Let people search for labels and export the results.” It allows changes under `src/*` and has separate checks for search and export. If the description gives no file names, try
+
+```text
+python3 -m orchestrator.planner split --instance my-instance --task A --assist --out proposals/search
+```
+
+The Planner tries the local rules first. If they cannot identify separate groups, it asks the configured reviewer for two to four parts. This uses the same read-only command checks, temporary workspace and time limit as `draft` and can use your provider quota. Review the [reviewer settings](#reviewer-settings-and-data-shared) before you start.
+
+The reviewer receives the task ID, title, objective, description including any description file, allowed paths and acceptance criteria (up to 32 KiB together). The Planner can add a filtered list of local file names within those paths, up to 128 KiB total. It sends no source excerpts or other assignments. Keep sensitive data out of the selected assignment.
+
+Each part needs a title, instructions, individual files and acceptance criteria. The Planner checks the files against the original paths and project rules. Parts sharing a file must be ordered by a dependency. Each original criterion must appear unchanged in at least one part. Check the assignments and dependencies under **After**.
+
+With `--assist`, the Planner saves a proposal only if the number of conflicting pairs falls or more tasks can start with the available slots. If neither improves, it explains why and exits successfully without saving. A failed review or invalid proposal returns exit code 1. The output folder may remain empty. Nothing is applied automatically.
 
 ### Reproduce the two-slot example
 
@@ -226,7 +246,7 @@ The Planner copies the plan, replaces the selected task and checks the result wi
 
 ### Apply a reviewed split manually
 
-For a real project, run the split against your own instance. Compare its on-disk plan with the installed revision and check for work already started or completed. The simulation assumes an empty queue. If the plan changed, repeat the check on the current plan in a fresh output folder. Never install the demonstration settings or plan.
+For a real project, run the split against your own instance. Check that the selected task is still waiting to start. If the plan changed, repeat the check on the current plan in a fresh output folder. Never install the demonstration settings or plan.
 
 ```text
 python3 -m orchestrator --instance my-instance plan status
@@ -241,4 +261,4 @@ python3 -m orchestrator --instance my-instance plan apply proposals/search/plan.
 python3 -m orchestrator --instance my-instance plan status
 ```
 
-Check the installed revision again if the service is still finishing work. Applying a plan leaves the instance's `plan.json` unchanged, so the two versions may now differ. If they differ before a new split, reconcile the files with the current plan first.
+Check the installed revision again if the service is still finishing work. Applying a plan leaves the instance's original `plan.json` unchanged. The next split uses the installed revision by default.

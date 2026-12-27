@@ -1,18 +1,35 @@
 """Suggest one independently reviewable change to a plan, without installing it."""
 import copy
 import re
+import subprocess
 import sys
 import tempfile
 from collections import Counter
 from pathlib import Path
 
-from ..adapters.protocol import strict_json
 from ..core import plan as engine
 from ..core.config import ConfigError, load_config
-from . import analysis, context
+from ..core.state import FIXING, RUNNING_STATUS
+from . import analysis, assist, context
 from .draft import _destination, _rename_noreplace
 from .evidence import cited_files
 from .reviewer import DraftError
+
+
+class NoGroups(DraftError):
+    """The assignment is available but the local rules cannot separate it."""
+
+
+def _blocked(root, tid):
+    state = analysis.task_state(root, tid)
+    if state is None:
+        return f'Cannot verify the saved state of {tid}. Check its file in state/tasks.'
+    if analysis.completed(state):
+        return f'{tid} is already complete.'
+    if (state.get('started') or state.get('job') is not None or state.get('integration_journal')
+            or state.get('status') in RUNNING_STATUS.values() or state.get('status') == FIXING):
+        return f'{tid} has already started. Its allowed paths cannot be narrowed.'
+    return None
 
 
 def _candidates(report, selected):
@@ -38,7 +55,7 @@ def _outcomes(parts, files):
         if not paths:
             continue
         if not paths <= files:
-            raise DraftError('Include every file from the objective and criteria in the task description.')
+            raise NoGroups('Include every file from the objective and criteria in the task description.')
         other = sentence
         for path in sorted(paths, key=len, reverse=True):
             other = other.replace(path, '')
@@ -48,9 +65,9 @@ def _outcomes(parts, files):
 
     groups = [paths for paths in outcomes if not any(paths < p for p in outcomes)]
     if len(groups) < 2 or set().union(*groups) != files or sum(map(len, groups)) != len(files):
-        raise DraftError('No separate goals found. Describe each independent outcome with its own files.')
+        raise NoGroups('No separate goals found. Describe each independent outcome with its own files.')
     if any(paths and not any(paths <= group for group in groups) for _, paths in parts):
-        raise DraftError('One instruction or criterion covers multiple goals. Keep the work together.')
+        raise NoGroups('One instruction or criterion covers multiple goals. Keep the work together.')
     # Repeated labels such as "File src/a" and "File src/x" do not describe
     # distinct work. Look for an instruction or check specific to each group.
     counts = Counter(words for group in groups for words in outcomes[group])
@@ -61,7 +78,7 @@ def _outcomes(parts, files):
                 goals[group] = sentence
                 break
         else:
-            raise DraftError('Describe distinct outcomes for the files before splitting this task.')
+            raise NoGroups('Describe distinct outcomes for the files before splitting this task.')
     return goals
 
 
@@ -70,7 +87,7 @@ def _instructions(text, files):
     return [(s, frozenset(cited_files(s, files))) for s in sentences if s.strip()]
 
 
-def _goals(task, row, config):
+def _goals(task, row, config, folder):
     """Keep whole instructions and criteria. Never divide a file list by position."""
     text, complete = analysis._mandate(config.root, task)
     if not complete or not row['mandate_complete']:
@@ -82,9 +99,7 @@ def _goals(task, row, config):
     if not criteria or not all(isinstance(c, str) and c.strip() for c in criteria):
         raise DraftError('Write clear acceptance criteria before splitting this task.')
     if len(files) < 2:
-        raise DraftError('Identify separate goals and the files each needs in the task description.')
-    folder = next(path for repo, branch, path in context.copies(config)
-                  if (repo, branch) == (task['repository'], task['integration_branch']))
+        raise NoGroups('Identify separate goals and the files each needs in the task description.')
     for name in sorted(files):
         path = context.check_path(folder, name)
         if path and path.is_dir():
@@ -102,8 +117,9 @@ def _goals(task, row, config):
             targets.insert(0, goal)
         assigned = [s for s, paths in checks if paths <= group]
         if not assigned:
-            raise DraftError('Give every goal at least one acceptance criterion.')
-        goals.append((sorted(group), '\n'.join(targets), '\n'.join(lines) or goal, assigned))
+            raise NoGroups('Give every goal at least one acceptance criterion.')
+        goals.append(dict(allowed_paths=sorted(group), objective='\n'.join(targets),
+                          description='\n'.join(lines) or goal, acceptance_criteria=assigned))
     return goals
 
 
@@ -111,13 +127,15 @@ def _replace(plan, tid, goals):
     proposal = copy.deepcopy(plan)
     parent = engine.tasks_by_id(proposal)[tid]
     children = []
-    for number, (paths, goal, description, criteria) in enumerate(goals, 1):
+    for number, part in enumerate(goals, 1):
         child = copy.deepcopy(parent)
         child.pop('description_file', None)  # Its instructions are now inline.
-        child.update(id=f'{tid}{number}', title=f"{parent['title']} ({number})",
-                     objective=goal,
-                     description=description, allowed_paths=paths,
-                     acceptance_criteria=criteria)
+        title = part.get('title', f"{parent['title']} ({number})")
+        child.update(id=f'{tid}{number}', title=title, objective=part.get('objective', title),
+                     description=part['description'], allowed_paths=part['allowed_paths'],
+                     acceptance_criteria=part['acceptance_criteria'])
+        if part.get('depends_on'):
+            child['depends_on'] = parent.get('depends_on', []) + part['depends_on']
         if parent.get('development_branch'):
             child['development_branch'] = f"{parent['development_branch']}-{number}"
         children.append(child)
@@ -146,16 +164,39 @@ def _show(label, plan, report, ids):
             print(f'    - {criterion}')
 
 
-def _suggest(plan, selected, config, destination):
-    before = analysis.analyze(plan, config.root, config)
-    before['plan_file'] = str(config.root / 'plan.json')
-    if before['errors']:
-        raise DraftError(analysis.render(before))
+def _analyze(plan, config, path, include_completed):
+    report = analysis.analyze(plan, config.root, config, remaining_only=not include_completed)
+    report.update(plan_file=str(path), include_completed=include_completed)
+    if report['errors']:
+        raise DraftError(analysis.render(report))
+    return report
+
+
+def _check_parts(before, after, proposal, tid, ids, reviewed):
+    # A completion during a review must not count as a benefit of the split.
+    expected = {row['id'] for row in before['tasks']} - {tid}
+    if {row['id'] for row in after['tasks']} != expected | set(ids):
+        raise DraftError('Completed tasks changed during the check. Check the task IDs and try again.')
+    if reviewed:
+        assist.check_overlap(proposal, ids)
+    for row in after['tasks']:
+        if row['id'] not in ids:
+            continue
+        # A prose assignment can have explicit allowed paths without naming them in the text.
+        if row['outside_scope'] or (not reviewed and row['cited_files'] != row['allowed_paths']):
+            raise DraftError(f'Cannot split {tid}. Check the files named in each instruction.')
+
+
+def _suggest(plan, selected, config, source, out, include_completed, assisted):
+    before = _analyze(plan, config, source, include_completed)
     tasks = engine.tasks_by_id(plan)
     if selected is not None and selected not in tasks:
-        raise DraftError('Unknown task. Choose an ID from plan.json.')
+        raise DraftError(f'Unknown task. Choose an ID from {source}.')
     ranked = _candidates(before, selected)
     _show('Before', plan, before, [row['id'] for _, _, row in ranked])
+    if selected and not ranked:
+        print(f'No split for {selected}. The task is already complete.')
+        return None
     if not ranked:
         print('\nNo large task or task with two or more conflicts. Use --task ID to check a particular task.')
         return None
@@ -164,58 +205,90 @@ def _suggest(plan, selected, config, destination):
         print(f"  {row['id']}  Conflicts ({count})  Cited files ({size or 'unknown'})")
     for _, _, row in ranked:
         tid = row['id']
+        reason = _blocked(config.root, tid)
+        if reason:
+            print(f'No split for {tid}. {reason}')
+            continue
+        task = tasks[tid]
+        folder = next(path for repo, branch, path in context.copies(config)
+                      if (repo, branch) == (task['repository'], task['integration_branch']))
+        reviewed = False
         try:
-            goals = _goals(tasks[tid], row, config)
+            goals = _goals(task, row, config, folder)
+        except NoGroups as exc:
+            if not assisted:
+                print(f'No split for {tid}. {exc}')
+                continue
+            print(f'No separate file groups found for {tid}.')
+            goals = assist.goals(config, task, folder, _destination(config, out))
+            if not goals:
+                print(f'No split for {tid}. The reviewer found no independent parts.')
+                return None
+            reviewed = True
         except DraftError as exc:
             print(f'No split for {tid}. {exc}')
             continue
         proposal = _replace(plan, tid, goals)
-        after = analysis.analyze(proposal, config.root, config)
-        after['plan_file'] = str(destination)
-        if after['errors']:
-            raise DraftError(f'Cannot split {tid}. ' + analysis.render(after))
+        after = _analyze(proposal, config, out / 'plan.json', include_completed)
         ids = [task['id'] for task in proposal['tasks'] if task['id'] not in tasks]
-        if any(row['outside_scope'] or row['cited_files'] != row['allowed_paths']
-               for row in after['tasks'] if row['id'] in ids):
-            raise DraftError(f'Cannot split {tid}. Check the files named in each instruction.')
-        print(f"\nSplit {tid} into {', '.join(ids)}. The goals use separate files.")
+        _check_parts(before, after, proposal, tid, ids, reviewed)
+        print(f"\nSplit {tid} into {', '.join(ids)}.")
         _show('After', proposal, after, ids)
         if after['conflicts']:
             print('\nConflicts remain. Check the pairs above before using the proposal.')
         if after['first_start']['limited_count'] <= before['first_start']['limited_count']:
             print('The estimated number of starts with available slots does not increase.')
+            if assisted and len(after['conflicts']) >= len(before['conflicts']):
+                print('No improvement in conflicts or starts with available slots.')
+                return None
         return proposal
     return None
 
 
-def split(root, selected, out):
+def _recheck(root, source, path, plan, proposal):
+    """Check the source again immediately before publication, especially after a slow review."""
+    if analysis.load_plan(root, source) != (path, plan):
+        raise DraftError('The source plan changed. Check the current plan and try again.')
+    changes = engine.delta(plan, proposal)
+    for tid in changes['changed']:
+        state = analysis.task_state(root, tid)
+        if state is None or analysis.completed(state) or state.get('integration_journal'):
+            raise DraftError(f'Cannot update dependencies for {tid}. Check its saved state.')
+    for tid in changes['added'] + changes['removed']:
+        reason = _blocked(root, tid)
+        if reason:
+            raise DraftError(reason)
+
+
+def split(root, selected, out, *, source=None, include_completed=False, assist=False):
     try:
         config = load_config(root.resolve(strict=True))
         out = _destination(config, out)
-        try:
-            plan = strict_json((config.root / 'plan.json').read_text(encoding='utf-8-sig'))
-        except (OSError, ValueError, RecursionError) as exc:
-            raise DraftError('Check plan.json in the selected instance. Use valid JSON with unique fields.') from exc
-        proposal = _suggest(plan, selected, config, out / 'plan.json')
+        path, plan = analysis.load_plan(config.root, source)
+        if plan is None:
+            raise DraftError(f'Cannot read {path}. Use valid JSON with unique fields.')
+        proposal = _suggest(plan, selected, config, path, out, include_completed, assist)
         if proposal is None:
             print('No proposal saved. The original plan is unchanged.')
             return 0
         out = _destination(config, out)
         out.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=out) as tmp:
-            source = Path(tmp) / 'plan.json'
-            source.write_bytes(engine.plan_text(proposal).encode('utf-8'))
-            _rename_noreplace(source, out / 'plan.json')
+            staged = Path(tmp) / 'plan.json'
+            staged.write_bytes(engine.plan_text(proposal).encode('utf-8'))
+            _recheck(config.root, source, path, plan, proposal)
+            _rename_noreplace(staged, out / 'plan.json')
     except DraftError as exc:
-        print(f'Error  {exc}', file=sys.stderr)
+        print(f'Error  {exc}\nNo proposal saved.', file=sys.stderr)
         return 1
     except ConfigError:
         print('Error  Check project.json in the selected instance.', file=sys.stderr)
         return 1
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, OverflowError,
+            subprocess.SubprocessError):
         print('Error  Cannot prepare the split. Check the instance, plan and output folder.', file=sys.stderr)
         return 1
     print(f'\nOriginal plan identifier  {engine.plan_hash(plan)}')
     print(f'Proposal saved in {out / "plan.json"}. Nothing was applied. '
-          'Check that the goals are independent and all requirements are covered before using plan apply.')
+          'Check that the goals are independent and all requirements are covered before running plan apply manually.')
     return 0

@@ -119,13 +119,7 @@ def draft(root, request, out):
         text = context.read_request(request)
         locations = {(rid, branch): folder for rid, branch, folder in context.copies(config)}
         inputs = context.inputs(config, text, locations)
-        out.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=out) as tmp:
-            stage = Path(tmp)
-            workdir, job = stage / 'work', stage / 'job'
-            workdir.mkdir()
-            job.mkdir()
-            plan = reviewer.propose(config, inputs, workdir, job)
+        plan = reviewer.propose(config, inputs, out)
         report = _analyze(config, plan, locations)
         # Remove private review data first. Another run may have claimed the
         # output folder during review, or a link may now redirect it.
