@@ -13,6 +13,7 @@ import copy
 import json
 import re
 import sys
+from pathlib import Path
 
 from ..core.config import ConfigError, load_config
 from ..core.plan import (AUTONOMY_IDS, AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autonomy_role, level_approvals,
@@ -39,12 +40,21 @@ ITEMS = (  # (key, title, one-line explanation, method)
 )
 # Shown only when there is something to switch to (V14).
 SWITCH = ('S', 'Switch project', 'Choose another project for this menu. The others keep working.', 'do_switch')
+WITHOUT_PROJECT = ('do_switch', 'do_new_project', 'do_check')      # they work also when no project is chosen
 STAGES = {'start': 'permission to start the work on this task',
           'integrate': 'permission to put the finished work into the project'}
 NEW_TASK_REASON = 'New task added from the menu'
 KEPT = {'github': 'GitHub (online)', 'gdrive': 'Google Drive', 'local': 'this computer'}
 WHOLE_PROJECT = '*'
 PATH_EXAMPLE = 'for example: src/ or docs/guide.md'
+
+
+def same_folder(a, b):
+    """Also when one of the two paths goes through a link (the temporary folder of macOS, for example)."""
+    try:
+        return a is not None and b is not None and (a == b or a.resolve() == b.resolve())
+    except (OSError, RuntimeError):
+        return False
 
 
 def numbers_text(count):
@@ -285,6 +295,7 @@ class Menu:
     def __init__(self, a, ctx):
         self.a = a
         self.ctx = ctx
+        self.shown = None           # (name, folder) of the project this menu works on, once it is known
 
     # input and output
     def say(self, text='', level=None):
@@ -328,7 +339,24 @@ class Menu:
                                   project=getattr(self.a, 'project', None), **values)
 
     def project(self, ask=True):
-        return find_instance(self.a, self.ctx, ask)
+        """The project of this menu. The first answer is kept (V14): a project started or chosen in another window
+        becomes the last used one, but what is typed here must reach the project shown here."""
+        try:
+            instance = find_instance(self.a, self.ctx, ask)
+        except Stop as ex:
+            if self.shown is None:
+                raise
+            name, folder = self.shown
+            raise Stop(f'The project "{name}" is no longer in {folder}: it was moved or deleted. '
+                       + ('Type S in the menu to choose a project.' if projects.known(self.ctx)
+                          else 'Choose 8 in the menu to create a project.'), 1) from ex
+        self.work_on(instance)
+        return instance
+
+    def work_on(self, instance):
+        instance = Path(instance)
+        self.a.project, self.a.instance = None, str(instance)
+        self.shown = (project_name(instance), instance)
 
     # main loop
     def run(self):
@@ -359,6 +387,9 @@ class Menu:
             self.say('')
             self.say(f'{item[1]}: {item[2]}')
             try:
+                if self.shown is None and item[3] not in WITHOUT_PROJECT:
+                    # None was shown above: say which one it is before anything is done.
+                    self.say(f'Project: {project_name(self.project())}')
                 getattr(self, item[3])()
             except Stop as ex:
                 hint = ' In this menu: choose 8.' if 'Create one with: ork new-project' in str(ex) else ''
@@ -376,9 +407,11 @@ class Menu:
         known = projects.known(self.ctx)
         try:
             instance = self.project(ask=False)
-        except Stop:
+        except Stop as ex:
             instance = None
-        if instance is None and len(known) > 1:
+            if self.shown:
+                self.say(str(ex), 'ERROR')
+        if instance is None and (len(known) > 1 or (known and self.shown)):
             self.say('Orkestrator menu (type S to choose one of your projects)')
             count = ''
         elif instance is None:
@@ -391,7 +424,7 @@ class Menu:
             count = f' ({n})'
         for key, title, *_ in ITEMS:
             label = title + (count if key == '4' else '')
-            if key == '0' and any(path != instance for _, path in known):
+            if key == '0' and any(not same_folder(path, instance) for _, path in known):
                 self.say(f'  {SWITCH[0]}) {SWITCH[1]}')
             self.say(f'  {key}) {label}', 'QUESTION' if key == '4' and count not in ('', ' (0)') else None)
         self.show_all(known)
@@ -421,7 +454,7 @@ class Menu:
         self.say('Which project?')
         for i, (name, path) in enumerate(known, 1):
             running = '' if engine_state(path, self.ctx) == 'stopped' else ' - running'
-            self.say(f'  {i}) {name}{running}' + (' (this one)' if path == now else ''))
+            self.say(f'  {i}) {name}{running}' + (' (this one)' if same_folder(path, now) else ''))
         while True:
             text = self.read(f'{numbers_text(len(known))}, or press Enter to go back: ')
             if not text:
@@ -431,7 +464,7 @@ class Menu:
                 break
             self.say(f'"{one_line(text, 40)}" is not in the list. {numbers_text(len(known))}.', 'ERROR')
         name, path = known[number - 1]
-        self.a.project, self.a.instance = None, str(path)
+        self.work_on(path)
         projects.remember(self.ctx, path)
         self.say(f'This menu now works on the project "{name}".', 'OK')
         return 0
@@ -453,7 +486,8 @@ class Menu:
                                 'progress finishes first; nothing is lost.'):
                     commands.cmd_stop(argparse.Namespace(instance=str(other), now=False, wait=600.0), self.ctx)
             return 0
-        if not self.confirm('Stop Orkestrator? Work in progress finishes first; nothing is lost.'):
+        if not self.confirm(f'Stop Orkestrator? The project "{project_name(instance)}" stops. Work in progress '
+                            'finishes first; nothing is lost.'):
             return 0
         return commands.cmd_stop(self.args(now=False, wait=600.0), self.ctx)
 
@@ -557,12 +591,12 @@ class Menu:
         return 0
 
     def do_new_project(self):
-        before = projects.load(self.ctx).last_used
-        code = commands.COMMANDS['new-project'](self.args(), self.ctx)
-        last = projects.load(self.ctx).last_project()
-        if code == 0 and last and last.name != before:      # the menu goes on with the new project
-            self.a.project, self.a.instance = None, last.instance
-        return code
+        a = self.args(created=None)
+        try:
+            return commands.COMMANDS['new-project'](a, self.ctx)
+        finally:
+            if a.created:           # the menu goes on with the new project, also after Ctrl+C at the last questions
+                self.work_on(a.created)
 
     def do_check(self):
         return commands.cmd_doctor(self.args(), self.ctx)
@@ -832,6 +866,7 @@ class Menu:
             elif not self.confirm('Save this task?', default=True):
                 return 0
             # Again: time passed while the person was typing.
+            self.project()          # not moved or deleted in the meantime
             check_ready_for_new_task(instance)
             if installed_plan(instance)[2] != sha:
                 raise Stop('The plan changed while you were answering, so the task was not added. '

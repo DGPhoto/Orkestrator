@@ -1003,7 +1003,8 @@ def cmd_approve(a, ctx):
     from .menu import Menu, waiting_for_you
     if not a.approval:
         raise Stop('Say which approval to give, for example: ork approve T01. See what is waiting with: ork approvals')
-    (_, waiting), (_, sent) = waiting_for_you(find_instance(a, ctx))
+    instance = find_instance(a, ctx)
+    (_, waiting), (_, sent) = waiting_for_you(instance)
 
     def wanted(ap):
         return (a.approval.casefold() in (str(ap['id']).casefold(), str(ap['task']).casefold())
@@ -1018,7 +1019,8 @@ def cmd_approve(a, ctx):
     if len(found) > 1:
         raise Stop('More than one approval has this name. Type one of these: '
                    + '; '.join(f'ork approve {approve_words(ap, waiting)}' for ap in found), 1)
-    return Menu(a, ctx).approve(found[0], ask=False, note=a.note)
+    # The same project, even if another one becomes the last used one now (V14).
+    return Menu(argparse.Namespace(instance=str(instance)), ctx).approve(found[0], ask=False, note=a.note)
 
 
 def find_question(items, typed):

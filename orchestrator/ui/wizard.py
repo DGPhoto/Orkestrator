@@ -1615,6 +1615,7 @@ class Wizard:
         """Everything after the creation. Whatever happens here, the project was created."""
         self.told = True
         ans = self.answers
+        self.a.created = str(ans['instance'])       # for the menu, which goes on with this project (V14)
         others = others_running(ans['instance'], self.ctx)  # before the previous default project is forgotten
         if self.replace:
             self.say(f'The old project (settings, tasks and history) was moved to {dest.backup_dir}.')

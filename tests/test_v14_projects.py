@@ -5,10 +5,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_v04_menu import Keys, MenuCase, Terminal, interrupt  # noqa: I001  (sets up the test environment first)
+from test_v03_support import ROOT
 from orchestrator.core import history
 from orchestrator.core import projects as core
+from orchestrator.core.plan import plan_hash
 from orchestrator.core.util import ProcessLock
-from orchestrator.ui import commands, home, project_files, projects, term
+from orchestrator.ui import commands, home, menu, project_files, projects, term
 
 LINE = '2026-12-21 15:04:0{} +01:00  OK        {}'
 
@@ -381,6 +383,145 @@ class TheMenu(Case):
         self.run_engine(self.beta)
         self.menu('0')
         self.assertIn('Questions waiting in all your projects: 3 (alpha: 2, beta: 1)', self.text)
+
+
+class TheMenuStaysOnItsProject(Case):
+    """The menu shows alpha, then beta is started in another window between two keys. No option is given and the
+    current folder is not a project, as from the icon."""
+
+    def setUp(self):
+        super().setUp()
+        self.register(self.beta, self.alpha)
+
+    def then(self, key, action=None):
+        """``key``, typed after beta was started in another window (or after ``action``)."""
+        return lambda: ((action or (lambda: self.register(self.beta)))(), key)[1]
+
+    def menu(self, *keys):
+        self.assertEqual(self.orch_default('menu', stdin=Keys(*keys)), 0, self.text)
+
+    def sent(self, folder):
+        """The requests that arrived in a project, taken away."""
+        out = []
+        for path in sorted((folder / 'control' / 'inbox').glob('*.json')):
+            out.append(json.loads(path.read_text(encoding='utf-8')))
+            path.unlink()
+        return out
+
+    def approvals_in_both(self):
+        plan = json.loads((ROOT / 'examples' / 'generic' / 'plan.json').read_text(encoding='utf-8'))
+        plan['tasks'][0]['approval_required'] = [{'id': 'OK', 'role': 'operator', 'stage': 'start'}]
+        for folder in (self.alpha, self.beta):
+            self.state(folder, 'plan/current.json', plan)
+            self.state(folder, 'service.json', {'plan': {'rev': 1, 'sha': plan_hash(plan)}})
+
+    def move_alpha(self):
+        self.alpha.rename(self.root / 'away')
+        self.register(self.beta)
+
+    def test_stop(self):
+        for n, keys in enumerate(((self.then('2'), 'y'), ('2', self.then('y')))):
+            with self.subTest(n):
+                self.register(self.alpha)
+                alpha, beta = self.run_engine(self.alpha), self.run_engine(self.beta)
+                self.clock.hooks.append(alpha.release)      # its engine stops while the menu waits
+                self.menu(*keys, '0')
+                beta.release()
+                self.assertEqual([r['cmd'] for r in self.sent(self.alpha)], ['stop'])
+                self.assertEqual(self.sent(self.beta), [])
+                self.assertIn('Stop Orkestrator? The project "alpha" stops.', self.text)
+                self.assertNotIn('menu - project: beta', self.text)
+
+    def test_an_answer_to_a_question_with_the_same_number(self):
+        self.questions(self.alpha, 2)
+        self.questions(self.beta, 2)
+        for n, keys in enumerate(((self.then('4'), '1', 'Yes', 'y'), ('4', self.then('1'), 'Yes', 'y'),
+                                  ('4', '1', self.then('Yes'), 'y'), ('4', '1', 'Yes', self.then('y')))):
+            with self.subTest(n):
+                self.register(self.alpha)
+                self.menu(*keys, '', '0')
+                self.assertEqual([(r['cmd'], r['args']['question']) for r in self.sent(self.alpha)],
+                                 [('answer', 'Q-000')])
+                self.assertEqual(self.sent(self.beta), [])
+
+    def test_an_approval(self):
+        self.approvals_in_both()
+        for n, keys in enumerate(((self.then('4'), '1', 'y'), ('4', self.then('1'), 'y'),
+                                  ('4', '1', self.then('y')))):
+            with self.subTest(n):
+                self.register(self.alpha)
+                self.menu(*keys, '', '0')
+                self.assertEqual([r['cmd'] for r in self.sent(self.alpha)], ['approve'])
+                self.assertEqual(self.sent(self.beta), [])
+
+    def test_ork_approve_uses_one_project_from_beginning_to_end(self):
+        self.approvals_in_both()
+        look = menu.waiting_for_you
+
+        def then_beta(*args):
+            found = look(*args)
+            self.register(self.beta)
+            return found
+        with patch.object(menu, 'waiting_for_you', then_beta):
+            self.assertEqual(self.orch_default('approve', 'OK'), 0, self.text)
+        self.assertEqual((len(self.sent(self.alpha)), len(self.sent(self.beta))), (1, 0))
+
+    def test_status_and_start(self):
+        self.state(self.alpha, 'service.json', {'status': 'STOPPED', 'plan': {'rev': 1, 'sha': 'x'}})
+        self.menu(self.then('3'), '1', '0')
+        self.assertIn(f'({self.alpha})', self.text)
+        self.assertEqual([Path(argv[argv.index('--instance') + 1]).name for argv, _ in self.popen_calls], ['alpha'])
+
+    def test_a_project_that_disappears_is_never_replaced_by_itself(self):
+        self.questions(self.alpha, 1)
+        self.questions(self.beta, 1)
+        self.menu('4', '1', 'Yes', self.then('y', self.move_alpha), '4', 's', '1', '0')
+        gone, chosen = self.text.split('This menu now works on the project "beta"')
+        self.assertIn(f'The project "alpha" is no longer in {self.alpha}: it was moved or deleted.', gone)
+        self.assertIn('type S to choose one of your projects', gone)
+        self.assertNotIn('menu - project: beta', gone)
+        self.assertIn('menu - project: beta', chosen)
+        self.assertEqual(self.sent(self.beta), [])
+        self.assertFalse(self.alpha.exists())
+
+    def test_a_new_task_does_not_make_a_moved_project_again(self):
+        self.menu('6', 'Title', 'What', 'Point', '', '', '', self.then('y', self.move_alpha), '0')
+        self.assertIn('Save this task?', self.text)
+        self.assertIn('The project "alpha" is no longer in', self.text)
+        self.assertFalse(self.alpha.exists())
+        self.assertFalse((self.beta / 'plan.json').exists())
+
+    def test_a_project_that_was_not_shown_is_named_before_it_is_used(self):
+        data = self.registry()
+        data['last_used'] = None
+        projects.registry_file(self.system()).write_text(json.dumps(data), encoding='utf-8')
+        self.run_engine(self.beta)
+        self.menu(self.then('2'), 'n', '0')
+        shown, used = self.text.split('Stop: Stop after the current work')
+        self.assertIn('type S to choose one of your projects', shown)
+        self.assertIn('Project: beta\n', used.split('Stop Orkestrator?')[0])
+
+    def test_after_new_project_the_menu_uses_the_one_created_here(self):
+        created = self.make('gamma')
+
+        def wizard(a, ctx):
+            a.created = str(created)
+            self.register(created, self.beta)       # beta is started during the last questions
+            return 0
+        with patch.dict(commands.COMMANDS, {'new-project': wizard}):
+            self.menu('8', '0')
+        self.assertIn('menu - project: gamma', self.text)
+        self.register(self.alpha)
+        with patch.dict(commands.COMMANDS, {'new-project': lambda a, ctx: self.register(self.beta)}):
+            self.menu('8', '0')                     # nothing was created here
+        self.assertNotIn('menu - project: beta', self.text)
+
+    def test_the_wizard_says_what_it_created(self):
+        self.which_map = {'codex': '/bin/codex', 'claude': '/bin/claude', 'git': '/bin/git'}
+        a = commands.parser().parse_args(['new-project', '--name', 'My app', '--storage', 'local',
+                                                '--project-dir', str(self.root / 'files' / 'app'), '--yes'])
+        self.assertEqual(commands.cmd_new_project(a, self.system(detect_drive=lambda: [])), 0, self.text)
+        self.assertEqual(Path(a.created), projects.new_instance_dir(self.system(), 'my-app'))
 
 
 class Window(unittest.TestCase):
