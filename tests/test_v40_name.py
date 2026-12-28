@@ -102,10 +102,10 @@ class Guides(unittest.TestCase):
             for words in ('--resume', 'ork progress', 'ork report', 'rc2'):
                 self.assertNotIn(words, text, name)
         notes = (ROOT / 'docs' / 'V4-RELEASE-NOTES.md').read_text(encoding='utf-8')
-        before, coming = notes.split('## Coming in 4.0 rc2')
+        self.assertNotIn('## Coming in', notes)
+        available = notes.split('## What is new in rc2\n')[1].split('\n## ')[0]
         for words in ('--resume', 'ork progress', 'ork report'):
-            self.assertNotIn(words, before)
-            self.assertIn(words, coming)
+            self.assertIn(words, available)
 
     def test_no_internal_words_and_no_repair_with_git(self):
         for name, text in self.guides.items():

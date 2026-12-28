@@ -13,7 +13,7 @@ import orchestrator
 from supervisor_runtime.releases import version_key
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '4.0.0-rc1'
+VERSION = '4.0.0-rc2'
 GUIDES = ('docs/guide/QUICKSTART-EN.md', 'docs/guide/GUIDA-RAPIDA-IT.md')
 SKIPPED = {'.git', '__pycache__', 'instances', 'node_modules', '.venv', 'venv', '.idea', '.vscode'}
 
@@ -85,13 +85,16 @@ class Notes(unittest.TestCase):
         self.assertIn('in a **new** folder', three)
         self.assertNotIn('Install over', three)
 
-    def test_later_functions_are_only_in_the_list_of_rc2(self):
-        later = ('--resume', 'ork progress', 'ork report', 'More than one project at a time', 'second review',
-                 'Changing the author', 'Sharing the work between subscriptions')
-        before, coming = read('docs/V4-RELEASE-NOTES.md').split('## Coming in 4.0 rc2')
-        for words in later:
-            self.assertIn(words, coming)
-            self.assertNotIn(words, before)
+    def test_functions_of_rc2_are_announced_as_new_and_not_under_rc1(self):
+        """Until rc1 they were only in the list "Coming in 4.0 rc2" of the release notes."""
+        notes = read('docs/V4-RELEASE-NOTES.md')
+        self.assertNotIn('## Coming in 4.0 rc2', notes)
+        [new] = re.findall(r'^## What is new in rc2\n(.*?)(?=^## )', notes, re.M | re.S)
+        rc2 = read('CHANGELOG.md').split('\n## 4.0.0-rc2', 1)[1].split('\n## 4.0.0-rc1', 1)[0]
+        for words in ('--resume', 'ork progress', 'ork report', 'Several projects at the same time', 'Second review',
+                      'ork agents', 'Quota balancing'):
+            self.assertIn(words, flat(new))
+            self.assertIn(words, flat(rc2))
             self.assertNotIn(words, self.entry)
 
 
