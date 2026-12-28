@@ -14,7 +14,9 @@ from ..core.util import write_json
 from . import projects, sessions, updates
 from .commands import Stop, computer_reason, engine_state, find_instance, settings_problem
 
-PROJECT_OPTIONS = ('autonomy', 'authors', 'author', 'reviewer', 'validation', 'warn_at', 'stop_at', 'session_limits')
+PROJECT_OPTIONS = ('autonomy', 'authors', 'author', 'reviewer', 'validation', 'warn_at', 'stop_at', 'session_limits',
+                   'authors_pool', 'reviewers_pool', 'balancing')
+POOLS = {AUTHOR: 'authors_pool', 'reviewer': 'reviewers_pool'}     # V35: several assistants for one role
 NONE = 'none'       # typed to take a fallback away
 OFF, USUAL = 'off', 'default'       # typed for a limit
 HOW_TO = ('Change them with: ork settings --autonomy LEVEL --authors N --author ASSISTANT --reviewer ASSISTANT '
@@ -38,6 +40,7 @@ def add_options(sp):
                     help='with --warn-at or --stop-at: only for this AI assistant (default: as the whole project again)')
     sp.add_argument('--session-limits', choices=('on', 'off'),
                     help='use the warnings and the limit also for the quota of a few hours, not only for the weekly one')
+    add_sharing_options(sp)
     sp.add_argument('--auto-update', choices=('on', 'off'), help='install the new versions automatically, or not')
     sp.add_argument('--update-channel', choices=('stable', 'preview'),
                     help='which versions: only finished ones, or also previews')
@@ -51,6 +54,33 @@ def add_limit_options(sp):
     sp.add_argument('--stop-at', metavar='PERCENT',
                     help='start no new work with an AI that has used this part of its weekly quota, for example 90 '
                          '(off: no limit)')
+
+
+def add_sharing_options(sp):
+    """Also for ``ork new-project`` (V35)."""
+    from .wizard import SameOption
+    sp.add_argument('--balancing', choices=('on', 'off'),
+                    help='on: each new step goes to the assistant with the most weekly quota left for the time until its '
+                         'reset, among those of --authors-pool and --reviewers-pool. off: only the first one works')
+    sp.add_argument('--authors-pool', f'--{EARLIER_AUTHOR}s-pool', action=SameOption, metavar='A,B',
+                    help='AI assistants that can write the code, the first one first (one name: only that one)')
+    sp.add_argument('--reviewers-pool', metavar='A,B',
+                    help='AI assistants that can check the code; nobody checks a change that it wrote')
+
+
+def names_typed(text, option):
+    names = [x for x in re.split(r'[,;\s]+', text) if x]
+    if not names:
+        raise Stop(f'{option}: write one or more assistants, for example codex,claude.')
+    if len(set(names)) != len(names):
+        raise Stop(f'{option}: the same assistant is written twice.')
+    return names
+
+
+def pools_typed(a):
+    """{role: [names]} from the options; what was not typed is left out."""
+    return {role: names_typed(getattr(a, field), '--' + field.replace('_', '-')) for role, field in POOLS.items()
+            if getattr(a, field, None) is not None}
 
 
 # --- usage limits (V15) -----------------------------------------------------------------------------
@@ -122,7 +152,17 @@ def change_limits(raw, wanted, agent=None):
         section['include_session'] = wanted['session_limits'] == 'on'
     if section.get('warn_at_percent') == [] and section.get('stop_at_percent') is None:
         # No warning and no limit: as a project that never had them, so nobody asks the AI services for their quota.
-        section = {}
+        section = {k: v for k, v in section.items() if k == 'balancing'}       # V35: not a limit
+    if section:
+        raw['quota'] = section
+    else:
+        raw.pop('quota', None)
+
+
+def change_balancing(raw, value):
+    section = {k: v for k, v in (raw.get('quota') or {}).items() if k != 'balancing'}
+    if value == 'on':
+        section['balancing'] = value
     if section:
         raw['quota'] = section
     else:
@@ -175,13 +215,41 @@ def _find_agent(ctx, agents, role, wanted, now, taken=()):
     return name
 
 
-def change_agents(ctx, raw, author, reviewer, fallbacks=None):
+def _listed(value):
+    return list(value) if isinstance(value, list) else [value] if value else []
+
+
+def _shared(ctx, agents, role, first, typed, before, after):
+    """All the assistants of a role (V35), ``first`` first. ``typed``: the names asked for, None: those there are."""
+    if typed is None:
+        other = 'reviewer' if role == AUTHOR else AUTHOR
+        new = after[other] if after[other] != before[other][:1] else None
+        gone = (first, new) if first in before[role] else (first, new, *before[role][:1])
+        return [first, *(aid for aid in before[role] if aid not in gone)]
+    names = [first]
+    for name in typed[1:]:
+        found = _find_agent(ctx, agents, role, name, None, (*names, *after.values()))
+        if found in names:
+            raise Stop(f'"{found}" is already one of the assistants of the {role}.')
+        names.append(found)
+    return names
+
+
+def change_agents(ctx, raw, author, reviewer, fallbacks=None, pools=None):
     """Give the two roles in ``raw`` (project.json) to the assistants asked for. None: as it is now.
-    ``fallbacks``: {role: assistant or NONE}, who takes over at the usage limit (V15)."""
+    ``fallbacks``: {role: assistant or NONE}, who takes over at the usage limit (V15).
+    ``pools``: {role: [assistants]}, who shares the work of a role (V35)."""
     agents, roles = raw.setdefault('agents', {}), raw.setdefault('roles', {})
     key = _role_key(roles)
-    before = {AUTHOR: roles.get(key), 'reviewer': roles.get('reviewer')}
-    after = dict(before)
+    present = {AUTHOR: _listed(roles.get(key)), 'reviewer': _listed(roles.get('reviewer'))}
+    before = {role: names[0] if names else None for role, names in present.items()}
+    after, pools = dict(before), dict(pools or {})
+    # The assistant given with --author or --reviewer is the first of its list.
+    for role, one in ((AUTHOR, author), ('reviewer', reviewer)):
+        if one and role in pools:
+            pools[role] = [one, *(name for name in pools[role] if name != one)]
+    author = author or (pools[AUTHOR][0] if AUTHOR in pools else None)
+    reviewer = reviewer or (pools['reviewer'][0] if 'reviewer' in pools else None)
     if author:
         after[AUTHOR] = _find_agent(ctx, agents, AUTHOR, author, before[AUTHOR],
                                     () if reviewer else (before['reviewer'],))
@@ -196,8 +264,20 @@ def change_agents(ctx, raw, author, reviewer, fallbacks=None):
             text = (old.get('instructions') or {}).get(kind)
             if text and not (new.get('instructions') or {}).get(kind):
                 new['instructions'] = {**(new.get('instructions') or {}), kind: text}
-    roles[key], roles['reviewer'] = after[AUTHOR], after['reviewer']
+    lists = {role: _shared(ctx, agents, role, after[role], pools.get(role), present, after) for role in present}
+    for aid in lists[AUTHOR]:
+        if lists['reviewer'] == [aid]:
+            raise Stop(f'"{aid}" would write the work and be the only one that checks it. Add another assistant with '
+                       '--reviewers-pool, or take it off --authors-pool.')
+    for role, names in lists.items():
+        roles[key if role == AUTHOR else role] = names if len(names) > 1 else names[0]
     change_fallbacks(ctx, agents, roles, before, after, fallbacks or {})
+    sharing = {aid for names in lists.values() for aid in names[1:]}
+    for role, field in FALLBACKS.items():
+        if roles.get(field) in sharing:
+            if (fallbacks or {}).get(role) not in (None, NONE):
+                raise Stop(f'"{roles[field]}" already shares the work of a role: it cannot also be the reserve.')
+            roles.pop(field)
 
 
 def change_fallbacks(ctx, agents, roles, before, after, wanted):
@@ -237,6 +317,8 @@ def _values(cfg):
             'warn_at': warn_text(settings.warn_at_percent if settings else ()),
             'stop_at': stop_text(settings.stop_at_percent if settings else None),
             'session_limits': 'on' if settings and 'session' in settings.windows else 'off',
+            **{field: ', '.join(cfg.pools[role]) if len(cfg.pools[role]) > 1 else NONE for role, field in POOLS.items()},
+            'balancing': (data.get('quota') or {}).get('balancing', 'off'),
             **{f'limits of {aid}': text for aid, text in own.items() if text}}
 
 
@@ -247,7 +329,8 @@ def _problem(ex):
 def change_project(ctx, instance, wanted, confirm=None):
     """Write in project.json the settings in ``wanted`` ({'autonomy', 'authors', 'author', 'reviewer',
     'validation' (a list of words), 'author_fallback', 'reviewer_fallback', and 'warn_at', 'stop_at',
-    'session_limits' for the assistant 'agent' or for all}). Returns {name: [before, after]} of what changed, {} for
+    'session_limits' for the assistant 'agent' or for all, and 'authors_pool', 'reviewers_pool' (lists of names),
+    'balancing' (V35)}). Returns {name: [before, after]} of what changed, {} for
     nothing.
 
     A setting given here also takes the place of the same option of the session in progress. ``confirm``:
@@ -262,13 +345,16 @@ def change_project(ctx, instance, wanted, confirm=None):
         if wanted.get('autonomy'):
             new['autonomy'] = wanted['autonomy']
         fallbacks = {role: wanted[field] for role, field in FALLBACKS.items() if wanted.get(field)}
-        if wanted.get('author') or wanted.get('reviewer') or fallbacks:
-            change_agents(ctx, new, wanted.get('author'), wanted.get('reviewer'), fallbacks)
+        pools = {role: wanted[field] for role, field in POOLS.items() if wanted.get(field)}
+        if wanted.get('author') or wanted.get('reviewer') or fallbacks or pools:
+            change_agents(ctx, new, wanted.get('author'), wanted.get('reviewer'), fallbacks, pools)
         if any(k in wanted for k in ('warn_at', 'stop_at', 'session_limits')):
             change_limits(new, wanted, wanted.get('agent'))
+        if wanted.get('balancing'):
+            change_balancing(new, wanted['balancing'])
         if wanted.get('authors') is not None:
             new['workers'] = {**new.get('workers', {}), 'development': wanted['authors']}
-        if wanted.get('authors') is not None or wanted.get('author'):
+        if wanted.get('authors') is not None or wanted.get('author') or wanted.get('authors_pool'):
             count = new.get('workers', {}).get('development', 1)
             new['agents'] = room_for(new, count) if type(count) is int else new['agents']
         if wanted.get('validation'):
@@ -334,6 +420,10 @@ def tell(ctx, instance, changes):
                 'warn_at': f'warnings when this part of the quota is used: {value}',
                 'stop_at': f'limit on the quota used: {value}' + (
                     '' if value == 'none' else '. Beyond it no new work starts with that assistant'),
+                'authors_pool': _pool_text('writes the work', value),
+                'reviewers_pool': _pool_text('checks the work', value),
+                'balancing': 'each new step goes to the assistant with the most weekly quota to spare' if value == 'on'
+                else 'the work is not shared according to the quota: the first assistant of each role does it',
                 'session_limits': 'the limits are used ' + ('also for the quota of a few hours' if value == 'on'
                                                              else 'only for the weekly quota'),
                 }.get(name) or (name.startswith('limits of ') and f'{name}: {value}') or None
@@ -341,10 +431,14 @@ def tell(ctx, instance, changes):
             text = 'automatic check: ' + '; '.join(map(short_command, value))
         ctx.write(f'Saved: {text}.' + (' Orkestrator uses it as soon as the steps running now end.' if running else ''),
                   'OK')
-    if any(name in changes for name in ('author', 'reviewer', *FALLBACKS.values())):
+    if any(name in changes for name in ('author', 'reviewer', *FALLBACKS.values(), *POOLS.values(), 'balancing')):
         from .agents import doubts
         for text in doubts(load_config(instance)):
             ctx.write(text, 'WARN')
+
+
+def _pool_text(what, value):
+    return f'only one assistant {what}' if value == NONE else f'assistants that can do this job ({what}): {value}'
 
 
 def _reserve_text(role, value):
@@ -366,6 +460,9 @@ def cmd_settings(a, ctx):
         wanted['agent'] = a.agent
     if a.session_limits is not None:
         wanted['session_limits'] = a.session_limits
+    if a.balancing is not None:
+        wanted['balancing'] = a.balancing
+    wanted.update({POOLS[role]: names for role, names in pools_typed(a).items()})
     updating = a.auto_update is not None or a.update_channel is not None
     if a.authors is not None and not 1 <= a.authors <= sessions.MAX_AUTHORS:
         raise Stop(f'--authors: write a number from 1 to {sessions.MAX_AUTHORS}.')

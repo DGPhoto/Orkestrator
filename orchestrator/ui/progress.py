@@ -106,7 +106,26 @@ def _why_it_waits(ctx, instance, engine, clean):
 def screen(ctx, folders, every=False, width=None, height=None):
     # The time worked and the changed files are not on this screen: without them a refresh costs little.
     model = collect(ctx, folders, every, changed_files=None, times=False)
-    return pr.render_screen(model, pr.use_color(ctx.stdout, ctx.env), width, height)
+    shared = _shared_work(ctx, folders, every)
+    if height and shared:
+        shared = shared[:max(0, height - 4)]        # the tasks come first in a very low window
+        height -= len(shared)
+    text = pr.render_screen(model, pr.use_color(ctx.stdout, ctx.env), width, height)
+    return text + ''.join(pr._cut(line, width) + '\n' for line in shared)
+
+
+def _shared_work(ctx, folders, every):
+    """Why the last assistants were chosen, while the work of a role is shared (V35)."""
+    from .commands import balance_lines, project_name
+    clean, out = pr._Cleaner(ctx.home), []
+    for folder in folders:
+        try:
+            lines = balance_lines(Path(folder))
+            out += [('AI choice, ' + (f'{project_name(Path(folder))}, ' if every else '')) + clean(line, one_line=True)
+                    for line in lines]
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue                            # only a better explanation
+    return out
 
 
 def cmd_progress(a, ctx):

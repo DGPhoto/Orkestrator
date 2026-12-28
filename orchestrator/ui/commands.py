@@ -1316,6 +1316,12 @@ def quota_lines(instance, ctx):
     return [(f'AI {label}: {text}.', level) for label, text, level in state_lines(record, ctx.now(), ctx.tz)]
 
 
+def balance_lines(instance):
+    """Who got the last work and why, while the work of a role is shared (V35)."""
+    from ..core.quota_policy import balance_lines as lines
+    return lines(_read(instance / 'state' / 'service.json', {}).get('balancing'))
+
+
 def cmd_status(a, ctx):
     from . import projects
     if getattr(a, 'all', False):
@@ -1375,7 +1381,8 @@ def cmd_status(a, ctx):
     others = others_running(instance, ctx)
     from .emails import status_line
     emails = status_line(instance, _read(instance / 'project.json', {}))
-    room = max(1, STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others) - bool(emails))
+    shared = balance_lines(instance)
+    room = max(1, STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others) - bool(emails) - len(shared))
     problems = limit_problems(instance, ctx)
     if len(problems) > room:
         rest = problems[room - 1:]
@@ -1388,6 +1395,8 @@ def cmd_status(a, ctx):
         ctx.write(text, level)
     if not problems:
         ctx.write('AI limits: none reached')
+    for line in shared:
+        ctx.write(line)
 
     error = (last_error(instance) or (problem and 'not enough free space on the disk, see the first line')
              or (sudden and 'the last run ended suddenly, see the first line'))
@@ -1641,6 +1650,9 @@ AI assistants and usage limits (docs/V4-V15.md):
   ork agents add      Add an assistant for a program found on this computer
   ork settings --warn-at 50,75 --stop-at 90
                       When to warn about the quota, and when to start no new work (off: never)
+  ork settings --authors-pool codex,claude --balancing on
+                      Share the work between several assistants, according to the quota that each one has
+                      left (also --reviewers-pool; docs/V4-V35.md)
 Notifications by email (docs/V4-V53.md):
   ork email           Show the settings (setup: set them, step by step; test: send a test email;
                       on, off: turn the emails on or off)

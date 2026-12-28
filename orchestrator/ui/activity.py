@@ -11,6 +11,7 @@ SEE_QUESTIONS = 'See the questions with: ork questions, or the menu, option 4.'
 
 # None preserves the severity of events emitted at different levels.
 CATALOG = {
+    'agent_chosen': ('INFO', 'An AI assistant was chosen for this work.'),
     'agent_error': ('WARN', 'The AI could not finish this step. It will try again.'),
     'answer': ('OK', 'Your answer was saved.'),
     'answer_reconcile': ('WARN', 'The answer records were reconciled.'),
@@ -286,7 +287,7 @@ def describe(record, tz=None, word='task'):
             n = int(count.group(1))
             phrase = (f'The files in the project folder ({n}) were saved as the first version.' if n
                       else 'The project folder is empty: the project starts from zero.')
-    elif event in ('config_reload_rejected', 'mode_note', 'email_failed') or event.startswith('quota_'):
+    elif event in ('config_reload_rejected', 'mode_note', 'email_failed', 'agent_chosen') or event.startswith('quota_'):
         phrase = str(data.get('summary') or phrase)
     elif event == 'step_start':
         phrase = {

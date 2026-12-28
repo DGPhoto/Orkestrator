@@ -128,6 +128,7 @@ AGENT_DEFAULTS = {
 FALLBACKS = {AUTHOR: 'author_fallback', 'reviewer': 'reviewer_fallback'}
 EARLIER_FALLBACK = 'coder_fallback'
 LIMIT_FIELDS = ('warn_at_percent', 'stop_at_percent')      # in the section quota, and in agents.<name>.quota
+BALANCING = ('on', 'off')   # V35: quota.balancing
 
 _ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
 
@@ -140,6 +141,23 @@ def _merge(base, over):
         else:
             out[k] = copy.deepcopy(v)
     return out
+
+
+def split_pools(roles):
+    """(roles with one agent each, {role: (agents,)}, problems) (V35). A role can have a list of agents: the first one
+    has the role, the others share its work while quota.balancing is on."""
+    out, pools, errors = dict(roles), {}, []
+    for role in ROLE_NAMES:
+        given = out.get(role)
+        if isinstance(given, list):
+            names = [aid for aid in given if isinstance(aid, str) and aid]
+            if not given or names != given or len(set(names)) != len(names):
+                errors.append(f'roles.{role}: the name of an agent, or a list of different names')
+            out[role] = names[0] if names else None
+            pools[role] = tuple(dict.fromkeys(names))
+        else:
+            pools[role] = (given,) if isinstance(given, str) and given else ()
+    return out, pools, errors
 
 
 def _valid_command(command):
@@ -245,7 +263,9 @@ class ProjectConfig:
         # V50: `coder` is read as `author`; the file and `raw` stay as they are.
         roles, self.two_authors = canonical_keys(self.data.get('roles'))
         roles, self.two_fallbacks = canonical_keys(roles, FALLBACKS[AUTHOR], EARLIER_FALLBACK)
+        self.pools, self.pool_problems = {role: () for role in ROLE_NAMES}, []
         if roles is not None:
+            roles, self.pools, self.pool_problems = split_pools(roles)
             self.data['roles'] = roles
         # V05: senza `storage` nulla cambia; con local/gdrive il remoto è la copia locale dell'istanza.
         self.storage_errors = _storage.apply_defaults(self.data, self.root)
@@ -273,10 +293,18 @@ class ProjectConfig:
     def role_agent(self, role):
         return self.data['roles'].get(canonical_role(role))
 
+    @property
+    def balancing(self):
+        """True if the agents of a role share its work (V35): asked for, and at least one role has two agents."""
+        section = self.data.get('quota')
+        return bool(section) and section.get('balancing') == 'on' and any(len(p) > 1 for p in self.pools.values())
+
     def quota_settings(self, others=None):
         """The usage limits of the project (V15) as a ``QuotaSettings``, or None when it has none: the work then goes
         on as in version 3. ``others``: {role: agent} for the roles without a fallback in the settings."""
         section, roles = self.data.get('quota'), self.data['roles']
+        if section and section.keys() == {'balancing'}:
+            section = None      # V35: sharing the work is not a limit
         agents = {}
         for aid, agent in self.agents.items():
             found = {k: agent['quota'][k] for k in LIMIT_FIELDS if k in agent['quota']}
@@ -301,6 +329,8 @@ class ProjectConfig:
             errors += wrong
             if type(section.get('include_session', False)) is not bool:
                 errors.append('quota.include_session: true or false')
+            if section.get('balancing', 'off') not in BALANCING:
+                errors.append('quota.balancing: "on" or "off"')
             errors += [f'quota.{k}: this setting belongs to roles: write roles.{k}'
                        for k in (*FALLBACKS.values(), EARLIER_FALLBACK) if k in section]
         if self.two_fallbacks:
@@ -316,7 +346,24 @@ class ProjectConfig:
                 agent = self.agents.get(parsed.fallback(role))
                 if agent and ability not in agent['capabilities']:
                     errors.append(f'roles.{FALLBACKS[role]}: the agent must have the capability "{ability}"')
+                if any(parsed.fallback(role) in pool[1:] for pool in self.pools.values()):
+                    errors.append(f'roles.{FALLBACKS[role]}: this agent already shares the work of a role')
         return errors + ['roles' + text.removeprefix('quota') for text in wrong]
+
+    def _pool_errors(self):
+        """Problems of the roles with more than one agent (V35). The first agent of each one: see ``validate``."""
+        errors = list(self.pool_problems)
+        for role, ability in ((AUTHOR, 'code'), ('reviewer', 'review')):
+            for aid in self.pools[role][1:]:
+                if aid not in self.agents:
+                    errors.append(f'roles.{role}: agent {aid} is not configured')
+                elif ability not in self.agents[aid]['capabilities']:
+                    errors.append(f'roles.{role}: the agent {aid} must have the capability "{ability}"')
+        reviewers = self.pools['reviewer']
+        if len(reviewers) == 1 and reviewers[0] in self.pools[AUTHOR][1:]:
+            errors.append(f'roles.reviewer: {reviewers[0]} also writes the work, so another agent must be able to '
+                          'review what it wrote')
+        return errors
 
     def resolve_human(self, who=None, role_group=None):
         governance = self.data['governance']
@@ -420,7 +467,7 @@ class ProjectConfig:
             elif key == 'agents':
                 self._agent_changes(candidate, changed, check, changes)
             elif key == 'roles':
-                changes.extend(f'roles.{r}: {old.get(r)} -> {new.get(r)}' for r in fields)
+                changes.extend(f'roles.{r}: {old.get(r)} -> {new.get(r)}' for r in fields if r not in self.pools)
             elif key == 'governance':
                 changes.extend('governance.' + field for field in fields)
                 errors.extend(candidate.governance_errors())
@@ -454,6 +501,9 @@ class ProjectConfig:
                 errors.append(f'{key}: a group of settings is required')
             else:
                 changes.append(key)  # not a setting of the engine
+        # V35: ``roles`` above has only the first agent of each role.
+        changes = [f"roles.{role}: {', '.join(old)} -> {', '.join(candidate.pools[role])}"
+                   for role, old in self.pools.items() if old != candidate.pools[role]] + changes
         if errors:
             raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
         if restart:
@@ -573,6 +623,7 @@ class ProjectConfig:
                 errors.append(_problem(f'agents.{aid}.max_sessions', f'agents.{aid}.max_sessions >= 1'))
         roles = d.get('roles') or {}
         errors.extend(self._quota_errors())
+        errors.extend(self._pool_errors())
         if self.two_authors:
             errors.append(_problem(f'roles.{AUTHOR} (roles.{EARLIER_AUTHOR}, its earlier name, has a different value: '
                                    f'keep only roles.{AUTHOR})',
@@ -778,14 +829,15 @@ def with_session_options(data, record):
 def room_for(data, count):
     """The agents of ``data``, where the author can work on ``count`` tasks at the same time."""
     agents, roles = data.get('agents'), data.get('roles')
-    author = (roles.get(AUTHOR) or roles.get(EARLIER_AUTHOR)) if isinstance(roles, dict) else None
-    agent = agents.get(author) if isinstance(agents, dict) and isinstance(author, str) else None
-    if not isinstance(agent, dict):
+    authors = (roles.get(AUTHOR) or roles.get(EARLIER_AUTHOR)) if isinstance(roles, dict) else None
+    if not isinstance(agents, dict):
         return agents
-    now = agent.get('max_sessions', AGENT_DEFAULTS['max_sessions'])
-    if type(now) is not int or now >= count:
-        return agents
-    return {**agents, author: {**agent, 'max_sessions': count}}
+    for author in authors if isinstance(authors, list) else [authors]:      # V35: each one of a list
+        agent = agents.get(author) if isinstance(author, str) else None
+        now = agent.get('max_sessions', AGENT_DEFAULTS['max_sessions']) if isinstance(agent, dict) else None
+        if type(now) is int and now < count:
+            agents = {**agents, author: {**agent, 'max_sessions': count}}
+    return agents
 
 
 def load_config(instance_dir, source=None):

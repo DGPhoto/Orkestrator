@@ -722,3 +722,100 @@ def record_choice(state_path, role, choice, *, now, raise_to=100):
     raised, not swallowed, so the caller can tell the user that the answer was not saved.
     """
     return _update(state_path, lambda state: apply_choice(state, role, choice, now=now, raise_to=raise_to))
+
+
+# ---------------------------------------------------------------------------------------------
+# Sharing the work of a role (V35). Pure functions: the engine passes the readings and the clock.
+
+WEEK = 7 * 86400
+EVEN_PACE = 100 / WEEK      # percent for each second: the whole quota in a whole week
+MIN_TIME_LEFT = 3600        # with a reset in a few minutes the quota left is as good as with one in an hour
+
+
+def standings(state, usage, agents, settings, now, minimums=None):
+    """How much each agent can still do: {agent: {'used', 'resets_at', 'limit_until', 'avoid_until'}}.
+
+    ``used`` and ``resets_at``: the weekly quota, None if not known. ``limit_until``: end of the stop limit of the
+    project (with "raise the limit" applied), None below it: no step may start. ``avoid_until``: also for a quota that
+    is finished, or with less left than ``minimums`` ({agent: percent}): another agent is better.
+    ``state`` (see ``load_state``) is changed, not saved."""
+    _prune(state, now)
+    known = _with_last_readings(state, normalize_usage(usage, now))
+    out = {}
+    for aid, provider in agents.items():
+        windows = known.get(provider) or {}
+        limited = {provider: {w: v for w, v in windows.items() if w in settings.windows}}
+        limit = max((b[3] for b in _blocking(state, limited, provider, settings.stop_at(aid))), default=None)
+        minimum = (minimums or {}).get(aid) or 0
+        spent = [reset for used, reset in windows.values() if used >= 100 or 100 - used < minimum]
+        used, reset = windows.get('week') or (None, None)
+        out[aid] = {'used': used, 'resets_at': reset, 'limit_until': limit,
+                    'avoid_until': max([*spent, *([limit] if limit else [])], default=None)}
+    return out
+
+
+def _known(standing, now):
+    return bool(standing) and standing['used'] is not None and standing['resets_at'] > now
+
+
+def spare(standing, now):
+    """Weekly quota left for each second until the reset. Not known, or just reset: as much as the time that passes."""
+    if not _known(standing, now):
+        return EVEN_PACE
+    return (100 - standing['used']) / max(standing['resets_at'] - now, MIN_TIME_LEFT)
+
+
+def avoided_until(aid, table, now, away=None):
+    """When ``aid`` can work again, None if it can now. ``away``: {agent: time} for other reasons."""
+    ends = [t for t in ((table.get(aid) or {}).get('avoid_until'), (away or {}).get(aid)) if t is not None and t > now]
+    return max(ends, default=None)
+
+
+def pick(ids, table, now, away=None, busy=()):
+    """(agent, True if it can work now): the one with the most quota to spare, a free one before a busy one. When nobody
+    can work, the first that will. With the same quota the order of ``ids`` decides."""
+    can = [aid for aid in ids if avoided_until(aid, table, now, away) is None]
+    if can:
+        return min(can, key=lambda aid: (aid in busy, -spare(table.get(aid), now))), True
+    return min(ids, key=lambda aid: avoided_until(aid, table, now, away)), False
+
+
+def state_of(aid, table, now, tz=None, away=None, busy=()):
+    """What a person should know about one agent: '"a" has 70% left, resets Tue 23:00'."""
+    standing = table.get(aid) or {}
+    until = standing.get('avoid_until')
+    if until and until > now:
+        return f'"{aid}" is at its usage limit until {format_reset(until, now, tz)}'
+    if avoided_until(aid, table, now, away) is not None:
+        return f'"{aid}" is not available now'
+    text = (f'"{aid}" has {_pct(round(100 - standing["used"], 1))} left, resets '
+            f'{format_reset(standing["resets_at"], now, tz)}' if _known(standing, now)
+            else f'the quota of "{aid}" is not known')
+    return text + (' and is busy' if aid in busy else '')
+
+
+def why_picked(chosen, ids, table, now, tz=None, away=None, busy=()):
+    """Why ``pick`` chose an agent, for the log and the commands."""
+    others = [aid for aid in ids if aid != chosen]
+    rivals = [aid for aid in others if avoided_until(aid, table, now, away) is None and (aid in busy) <= (chosen in busy)]
+    mine = spare(table.get(chosen), now)
+    if not rivals:
+        why = 'it is the only one that can take this work now'
+    elif any(spare(table.get(aid), now) >= mine for aid in rivals):
+        why = 'the quota to spare is the same, so the order in the settings decides'
+    elif _known(table.get(chosen), now):
+        why = 'it has the most weekly quota left for the time until its reset'
+    else:
+        why = 'the others have used their weekly quota faster than the week goes by'
+    return f"{why} ({'; '.join(state_of(aid, table, now, tz, away, busy) for aid in (chosen, *others))})"
+
+
+def balance_lines(record):
+    """Who got the last work of each role and why, from ``service.json``. A damaged record shows nothing."""
+    chosen = record.get('chosen') if isinstance(record, dict) else None
+    lines = []
+    for role in ROLES:
+        last = chosen.get(role) if isinstance(chosen, dict) else None
+        if isinstance(last, dict) and _text(last.get('text')) and _text(last.get('task')):
+            lines.append(f"{last['task']}: {last['text']}")
+    return lines

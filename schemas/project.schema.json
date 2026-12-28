@@ -3,6 +3,12 @@
   "title": "project.json (orchestratore v3)",
   "description": "Documentazione strutturale; la validazione eseguibile è in orchestrator/core/config.py",
   "$defs": {
+    "role_agents": {
+      "anyOf": [
+        {"type": "string"},
+        {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+      ]
+    },
     "warn_at_percent": {"type": "array", "items": {"type": "number", "minimum": 1, "maximum": 100}, "default": [50, 75], "description": "One warning for each of these parts of the quota, once until the quota resets. [] for none."},
     "stop_at_percent": {"type": ["number", "null"], "minimum": 1, "maximum": 100, "description": "From this part of the quota no new step starts with the agent: its fallback takes over, or a question is asked. Absent or null: no limit."}
   },
@@ -231,9 +237,9 @@
       "required": ["reviewer"],
       "anyOf": [{"required": ["author"]}, {"required": ["coder"]}],
       "properties": {
-        "author": {"type": "string", "description": "Agent that does the work."},
-        "coder": {"type": "string", "description": "Earlier name of author, still accepted. If both are present they must be equal."},
-        "reviewer": {"type": "string", "description": "Agent that checks the work: never the same as author."},
+        "author": {"$ref": "#/$defs/role_agents", "description": "Agent that does the work. A list (V35): the first one does it; with quota.balancing on, all of them share it."},
+        "coder": {"$ref": "#/$defs/role_agents", "description": "Earlier name of author, still accepted. If both are present they must be equal."},
+        "reviewer": {"$ref": "#/$defs/role_agents", "description": "Agent that checks the work: never the same as author. A list (V35): the first one does it; with quota.balancing on, all of them share it, and nobody reviews its own work."},
         "author_fallback": {"type": ["string", "null"], "description": "Agent that takes the place of author while it is at its usage limit (see quota). Different from all the other agents of this section."},
         "coder_fallback": {"type": ["string", "null"], "description": "Another name of author_fallback. If both are present they must be equal."},
         "reviewer_fallback": {"type": ["string", "null"], "description": "Agent that takes the place of reviewer while it is at its usage limit (see quota)."}
@@ -245,6 +251,7 @@
       "properties": {
         "warn_at_percent": {"$ref": "#/$defs/warn_at_percent"},
         "stop_at_percent": {"$ref": "#/$defs/stop_at_percent"},
+        "balancing": {"enum": ["on", "off"], "default": "off", "description": "V35. on: each new step goes to the agent of the role with the most weekly quota left for the time until its reset. Only for a role with a list of agents."},
         "include_session": {"type": "boolean", "default": false, "description": "true: the limits apply also to the quota of a few hours (session), not only to the weekly one."}
       }
     },

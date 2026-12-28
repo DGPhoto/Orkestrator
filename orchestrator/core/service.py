@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ..adapters import make_adapter
-from ..adapters.provider_limits import describe
+from ..adapters.provider_limits import describe, quota_pool
 from . import diskspace
 from . import external, modes
 from .config import ConfigError, ReloadBlocked, load_config
@@ -33,12 +33,13 @@ from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, d
 from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, Questions, asked, assistant,
                         QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
 from .procs import (CommandNotFound, ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
-from .quota_watch import QuotaWatch
+from . import quota_policy
+from .quota_watch import CHECK_SECONDS, QuotaWatch, pool_labels
 from .reports import dashboard_html, progress_md, write_tolerant
 from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
                        TEMPORARILY_UNAVAILABLE, Services)
 from .storage import Storage, StorageError, parse_choice
-from .roles import canonical_role
+from .roles import ROLE_NAMES, canonical_role
 from .state import (BLOCKED_DEPENDENCY, BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, PENDING, READY,
                     RUNNING_STATUS, STEP_DEVELOP, STEP_INTEGRATE, STEP_PUBLISH, STEP_REVIEW, SUSPENDED,
                     SVC_DEGRADED, SVC_IDLE, SVC_PAUSED, SVC_RUNNING, SVC_SAFE_MODE, SVC_STOPPED,
@@ -91,6 +92,207 @@ class Hold(NamedTuple):
     text: str
     message: str = None
     delay: dict = None
+
+
+class _LeadView:
+    """The service as ``QuotaWatch`` must see it while the work of a role is shared (V35): the settings name, for each
+    role, the agent that the limits are about now."""
+
+    def __init__(self, service, watch):
+        self._service, self._watch = service, watch
+
+    def __getattr__(self, name):
+        return getattr(self._service, name)
+
+    @property
+    def config(self):
+        return self._watch.view()
+
+
+class BalancedQuota(QuotaWatch):
+    """V35: the agents of a role share its work, according to the weekly quota that each one has left.
+
+    The limits, the warnings, the questions and the reserves are those of V15: they look at one agent for each role,
+    its *lead*, the one that ``quota_policy.pick`` would choose now. So a limit is a matter for the person only when no
+    agent of the role is below it. Without ``quota.balancing``, or with one agent for each role, this is ``QuotaWatch``.
+
+    ``state/service.json``, under ``balancing``: ``{'leads': {role: agent}, 'agents': quota_policy.standings(...),
+    'chosen': {role: {'agent', 'task', 'text', 'at'}}}``. In the state of a task, ``balance``: ``{'author': who keeps
+    it, 'authors': [who worked on it], 'reviewer': the last one}``."""
+
+    def __init__(self, service):
+        super().__init__(service)
+        self.real, self.service = service, _LeadView(service, self)
+        self._seen, self._fresh, self._members = None, {}, {}
+
+    @property
+    def on(self):
+        return self.real.config.balancing
+
+    @property
+    def shared(self):
+        found = self.real.svc.get('balancing')
+        return found if isinstance(found, dict) else {}
+
+    @property
+    def table(self):
+        found = self.shared.get('agents')
+        return found if isinstance(found, dict) else {}
+
+    def members(self):
+        return dict.fromkeys(aid for pool in self.real.config.pools.values() for aid in pool)
+
+    def leads(self):
+        cfg, found = self.real.config, self.shared.get('leads') or {}
+        if all(found.get(role) in cfg.pools[role] for role in ROLE_NAMES) and len(set(found.values())) == len(ROLE_NAMES):
+            return {role: found[role] for role in ROLE_NAMES}
+        return {role: cfg.role_agent(role) for role in ROLE_NAMES}      # after a change of the settings
+
+    def view(self):
+        cfg = self.real.config
+        if not cfg.balancing:
+            return cfg
+        leads = self.leads()
+        if self._seen is None or self._seen[0] is not cfg or self._seen[1] != leads:
+            changed = copy.copy(cfg)
+            # The others have a job too: they are never proposed as a reserve.
+            changed.data = {**cfg.data, 'roles': {**cfg.data['roles'], **{f'shared_{aid}': aid for aid in self.members()},
+                                                  **leads}}
+            self._seen = (cfg, leads, changed)
+        return self._seen[2]
+
+    # --- one look
+    def check(self):
+        svc, cfg, self._fresh, self._members = self.real, self.real.config, {}, {}
+        if not self.on:
+            svc.svc.pop('balancing', None)
+            return super().check()
+        now = svc.clock.now()
+        if now < self.due:
+            return
+        self._members = {aid: quota_pool(aid, cfg.agents[aid], cfg.data['env']) for aid in self.members()}
+        limits = cfg.quota_settings()
+        settings = limits or quota_policy.QuotaSettings(warn_at_percent=(), windows=('week',))
+        if self._work_left():
+            self._fresh = super()._read(self._members)
+        result = quota_policy.evaluate(self.path, usage=self._fresh, agents=self._members, roles={}, settings=settings,
+                                       now=now, tz=self.tz, labels=pool_labels(self._members, cfg.agents))
+        shared = svc.svc['balancing'] = dict(self.shared)
+        if result.state_read or not self.table:     # else an answer already given is not known: as before
+            minimums = {aid: cfg.agents[aid]['quota'].get('min_remaining_percent') for aid in self._members}
+            shared['agents'] = quota_policy.standings(quota_policy.load_state(self.path), self._fresh, self._members,
+                                                      settings, now, minimums)
+        away, leads = self._away(), {}
+        for role in ROLE_NAMES:
+            ids = [aid for aid in cfg.pools[role] if aid not in leads.values()]
+            leads[role] = quota_policy.pick(ids, self.table, now, away)[0]
+        shared['leads'] = leads
+        if limits is not None and result.state_read:
+            svc.svc['quota'] = dict(self.record)
+            self._warn(result.notices, now)
+        super().check()
+        if limits is None:
+            resets = [s['resets_at'] for s in self.table.values() if s['resets_at'] and s['resets_at'] > now]
+            self.due = min([now + CHECK_SECONDS, *resets])
+
+    def _read(self, agents):
+        new = {aid: pool for aid, pool in agents.items() if pool not in self._fresh}
+        return {**{pool: self._fresh[pool] for pool in agents.values() if pool in self._fresh}, **super()._read(new)}
+
+    def _pools(self, usage, agents, labels, settings, now):
+        agents = {**self._members, **agents}
+        labels = pool_labels(agents, self.real.config.agents) if self._members else labels
+        return super()._pools({**self._fresh, **usage}, agents, labels, settings, now)
+
+    # --- who can work
+    def _away(self):
+        """{agent: time} for the agents whose service cannot be used now, whatever the reason."""
+        out = {}
+        for aid in self.members():
+            s = self.real.services.data.get(aid) or {}
+            if s.get('status', AVAILABLE) != AVAILABLE and not self.real.services.usable(aid):
+                out[aid] = s.get('next_attempt') or float('inf')
+        return out
+
+    def _quota_over(self, aid, now):
+        return (quota_policy.avoided_until(aid, self.table, now) is not None
+                or (self.real.services.data.get(aid) or {}).get('status') == WAITING_QUOTA
+                and not self.real.services.usable(aid))
+
+    def hold(self, agent):
+        held = super().hold(agent)
+        until = (self.table.get(agent) or {}).get('limit_until') if self.on and held is None else None
+        if until and until > self.real.clock.now():
+            return {'action': quota_policy.WAIT, 'agent': agent, 'until': until}
+        return held
+
+    @property
+    def holding(self):
+        return super().holding or self.on and any(map(self.hold, self.members()))
+
+    # --- who gets a step
+    def team(self, task, s, step):
+        """({role: agent}, {role: why}) for a step of ``task`` that starts now. It changes nothing."""
+        if not self.on:
+            return self.roles(), {}
+        s = s or {}
+        now, cfg, away = self.real.clock.now(), self.real.config, self._away()
+        running = [j.agent for j in self.real.jobs.values()]
+        busy = {aid for aid in self.members() if running.count(aid) >= int(cfg.agents[aid].get('max_sessions', 1))}
+        usual, why, mine = self.roles(), {}, s.get('balance') or {}
+        outside = external.is_external(task)
+
+        def choose(role, ids, first=''):
+            aid, can = quota_policy.pick(ids, self.table, now, away, busy)
+            if can:
+                why[role] = f'The {role} is "{aid}"{first}: ' + quota_policy.why_picked(
+                    aid, ids, self.table, now, self.tz, away, busy)
+            elif usual[role] not in cfg.pools[role]:
+                aid = usual[role]
+                why[role] = f'The {role} is "{aid}", the reserve{first}: nobody else can take this work now'
+            return aid, can
+
+        team, pool = dict(usual), cfg.pools['author']
+        owner = next((aid for aid in (mine.get('author'), s.get('developed_by')) if aid in pool), None)
+        if len(pool) > 1 and not outside:
+            if owner and (step != STEP_DEVELOP or not self._quota_over(owner, now)):
+                team['author'] = owner
+                why['author'] = f'The author is still "{owner}": a task keeps its author for the corrections'
+            else:
+                first = f' instead of "{owner}", which is at its usage limit' if owner else ''
+                aid, can = choose('author', pool, first)
+                team['author'] = owner if owner and not can and aid in pool else aid
+        pool = cfg.pools['reviewer']
+        if len(pool) > 1:
+            last = None if outside else s.get('developed_by') or team['author']
+            wrote = set() if outside else {last, team['author'], *mine.get('authors', ())}
+            # Nobody who worked on the task; if that is everybody, at least not who wrote the present version.
+            ids = [aid for aid in pool if aid not in wrote] or [aid for aid in pool if aid != last]
+            before = mine.get('reviewer')
+            if s.get('protocol_recovery') is not None and before in ids and not self._quota_over(before, now):
+                team['reviewer'] = before
+                why['reviewer'] = f'The reviewer is still "{before}": it is asked again for its last reply'
+            else:
+                team['reviewer'] = choose('reviewer', ids)[0]
+        return team, why
+
+    def note(self, s, step, agent, team, why):
+        """Record who takes the step that starts now, and tell why."""
+        role = AGENT_STEPS.get(step)
+        if not self.on or not agent or team.get(role) != agent or role not in why:
+            return
+        mine = s['balance'] = dict(s.get('balance') or {})
+        if role == 'reviewer':
+            mine['reviewer'] = agent
+        else:
+            mine['authors'] = list(dict.fromkeys([*mine.get('authors', ()), agent]))
+            if agent in self.real.config.pools[role]:       # a reserve gives the task back
+                mine['author'] = agent
+        shared = self.real.svc['balancing'] = dict(self.shared)
+        shared['chosen'] = {**(shared.get('chosen') or {}),
+                            role: {'agent': agent, 'task': s['id'], 'text': why[role] + '.', 'at': self.real.clock.now()}}
+        self.real.log.info('SCHEDULER', f"{s['id']}: {why[role]}", task=s['id'], agent=agent, event='agent_chosen',
+                           summary=why[role] + '.')
 
 
 class Service:
@@ -150,7 +352,7 @@ class Service:
         self.pipeline = Pipeline(self)
         self.mail = EmailNotices(self)       # V53: inactive without notifications.email
         self.log.listeners.append(self.mail.listen)
-        self.quota = QuotaWatch(self)        # V15: inactive without usage limits in project.json
+        self.quota = BalancedQuota(self)     # V15, V35: inactive without usage limits or balancing in project.json
         # V05: inattivo senza `storage` in project.json. The way to find Google Drive belongs to this
         # computer, not to the project: a second read keeps it.
         self.storage = Storage(self, getattr(getattr(self, 'storage', None), 'detector', None))
@@ -265,6 +467,16 @@ class Service:
         A step keeps until its end the agents it started with."""
         roles = getattr(self._step, 'roles', None) or self.quota.roles()
         return roles[canonical_role(role)]
+
+    @contextmanager
+    def _as_team(self, roles):
+        """Inside, the roles are those of one step (V35), as while it runs."""
+        before = getattr(self._step, 'roles', None)
+        self._step.roles = roles
+        try:
+            yield
+        finally:
+            self._step.roles = before
 
     def adapter(self, agent_id):
         if agent_id not in self._adapters:
@@ -864,6 +1076,7 @@ class Service:
         """Adopt valid settings while no step is running; the waiting work goes to the agents now in charge (V12)."""
         old = self.config
         roles_changed = old.data['roles'] != candidate.data['roles']
+        shared_changed = (old.pools, old.balancing) != (candidate.pools, candidate.balancing)      # V35
         replaced = {aid for aid, agent in old.agents.items()
                     if aid in candidate.agents and agent['adapter'] != candidate.agents[aid]['adapter']}
         if roles_changed:
@@ -871,7 +1084,7 @@ class Service:
                 # Work of an earlier version has no author recorded: until now it was of the author in charge.
                 if (t.get('started') and t.get('status') != DONE and not t.get('developed_by')
                         and not external.is_external(self.task(t['id']))):
-                    t['developed_by'] = old.role_agent('author')
+                    t['developed_by'] = (t.get('balance') or {}).get('author') or old.role_agent('author')
                     self.store.save_task(t)
         self.config = candidate
         self.pipeline.cfg = candidate
@@ -886,13 +1099,14 @@ class Service:
             self.log.min_level = LEVELS.get(lc.get('level'), LEVELS['INFO'])
         self.quota.due = 0.0
         self.release_agents(replaced)
-        self._requeue_waiting(roles_changed or bool(replaced))
+        self._requeue_waiting(roles_changed or shared_changed or bool(replaced))
         self._reroute_questions()
         self.save_svc()
 
     def agents_in_charge(self):
-        """Agents with a role in the settings, as a fallback too, or because of a usage limit (V15)."""
-        return {aid for aid in (*self.config.data['roles'].values(), *self.quota.roles().values()) if aid}
+        """Agents with a role in the settings, as a fallback too, because of a usage limit (V15) or shared (V35)."""
+        return {aid for aid in (*self.config.data['roles'].values(), *self.quota.roles().values(),
+                                *(self.quota.members() if self.config.balancing else ())) if aid}
 
     def release_agents(self, replaced=()):
         """Forget what was waiting for an agent that is no longer in charge. Also at start: the settings may have
@@ -1281,8 +1495,9 @@ class Service:
             if self.stopping:
                 return
             running_steps = [j.step for j in self.jobs.values()]
-            hold = (self.blocking_reason(task, s, step, states, anc, running_steps, workers, probe)
-                    or (None if external.is_external(task) else self.quota_hold(s, step, probe)))
+            with self._as_team(self.quota.team(task, s, step)[0]):
+                hold = (self.blocking_reason(task, s, step, states, anc, running_steps, workers, probe)
+                        or (None if external.is_external(task) else self.quota_hold(s, step, probe)))
             yield tid, task, s, step, hold
 
     def waiting_tasks(self, states=None):
@@ -1483,9 +1698,12 @@ class Service:
     # ------------------------------------------------------------------ esecuzione
     def launch(self, task, s, step):
         tid = task['id']
-        agent = self.pipeline.agent_for(step, s, task)
+        team, why = self.quota.team(task, s, step)
+        with self._as_team(team):
+            agent = self.pipeline.agent_for(step, s, task)
         if agent:
             self.services.note_attempt(agent)
+        self.quota.note(s, step, agent, team, why)
         if not s.get('started') and 'autonomy' not in s:
             # V06: il livello in vigore all'avvio resta per questo task anche se cambia dopo.
             s['autonomy'] = self.config.data.get('autonomy')
@@ -1498,7 +1716,7 @@ class Service:
         job = Job(tid, step, task, s, self.clock.monotonic(), threading.Event(), agent=agent)
         job.extra['service_generations'] = {sid: self.services.get(sid).get('generation', 0)
                                             for sid in (agent, f"network:{task['repository']}") if sid}
-        job.extra['roles'] = self.quota.roles()
+        job.extra['roles'] = team
         self.jobs[tid] = job
         self.log.info('SCHEDULER', f'{tid}: step {step} started' + (f' with {agent}' if agent else ''), task=tid, agent=agent, event='step_start',
                       step='acquire' if self._acquires(job) else step)

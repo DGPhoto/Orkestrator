@@ -139,8 +139,9 @@ def add_options(sp):
                     help='AI assistant that takes over for the author at the usage limit')
     sp.add_argument('--reviewer-fallback', choices=AGENT_ORDER,
                     help='AI assistant that takes over for the reviewer at the usage limit')
-    from .settings import add_limit_options
+    from .settings import add_limit_options, add_sharing_options
     add_limit_options(sp)       # without them: warnings at 50 and 75, limit at 90
+    add_sharing_options(sp)
     sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS, help='how often your permission is asked')
     sp.add_argument('--mode', metavar='NAME[:VERSION]',
                     help='kind of work: coding (default), writing, or a mode of your own. The newest version is used, '
@@ -617,6 +618,13 @@ def build_project(answers):
         # An assistant of its own (V15): it follows the instructions of the one it takes the place of.
         data['agents'][f'{cli}-{role}'] = agent_config(cli, role, authors if role == 'author' else 1, False)
         data['roles'][f'{role}_fallback'] = f'{cli}-{role}'
+    for role, clis in (answers.get('pools') or {}).items():
+        # V35: assistants of their own too; the first one of the role is already there.
+        data['agents'].update({f'{cli}-{role}': agent_config(cli, role, authors if role == 'author' else 1, False)
+                               for cli in clis})
+        data['roles'][role] = [data['roles'][role], *(f'{cli}-{role}' for cli in clis)]
+    if answers.get('balancing') == 'on':
+        data['quota'] = {**data.get('quota', {}), 'balancing': 'on'}
     if answers['storage'] == 'github':
         branch = answers['branch']
         data['repositories'] = {'app': {'url': answers['url'], 'base_branch': branch, 'push': True,
@@ -1290,9 +1298,20 @@ class Wizard:
             elif info['signed_in'] is None and info['works']:
                 note += f" (make sure you signed in once: {AGENTS[cli]['login']})"
             self.say(f"Found: {AGENTS[cli]['label']}{note}", 'OK' if info['works'] else 'WARN')
+        from .settings import pools_typed
+        self.pools = pools_typed(self.a)
+        for cli in dict.fromkeys(cli for clis in self.pools.values() for cli in clis):
+            if cli not in AGENTS:
+                raise Stop(f'There is no AI assistant "{cli}". Use: {", ".join(AGENT_ORDER)}.')
+            if cli not in found:
+                raise Stop(f'{AGENTS[cli]["label"]} was not found on this computer.', 1)
         author_default = PREFERRED['author'] if PREFERRED['author'] in found else found[0]
+        if self.pools.get('author'):
+            author_default = self.pools['author'][0]
         others = [c for c in found if c != author_default]
         reviewer_default = PREFERRED['reviewer'] if PREFERRED['reviewer'] in others else (others or found)[0]
+        if self.pools.get('reviewer'):
+            reviewer_default = self.pools['reviewer'][0]
         labels = [(cli, AGENTS[cli]['label']) for cli in found]
         if self.scripted:
             author = self.opt('author') or author_default
@@ -1314,6 +1333,7 @@ class Wizard:
                          'usually checks the work more independently.', 'WARN')
         self.answers.update(author=author, reviewer=reviewer)
         self.reserves(found)
+        self.sharing()
 
     def reserves(self, found):
         """Who takes over at a usage limit, and the limits (V15): only from the options, the rest is told."""
@@ -1336,8 +1356,27 @@ class Wizard:
             limits.pop('stop_at_percent')
         self.answers.update(fallbacks=fallbacks, limits=limits if limits['warn_at_percent'] or len(limits) > 1 else {})
 
+    def sharing(self):
+        """V35: several assistants for one role, from the options. Whether they share the work according to their quota
+        is asked only when a role has at least two; Enter means no."""
+        others = {role: [cli for cli in clis if cli != self.answers[role]] for role, clis in self.pools.items()}
+        others = {role: clis for role, clis in others.items() if clis}
+        for role, clis in others.items():
+            if self.answers['fallbacks'].get(role) in clis:
+                raise Stop(f'--{role}-fallback: {AGENTS[self.answers["fallbacks"][role]]["label"]} already shares the work '
+                           f'of the {role}. Choose only one of the two options.')
+        balancing = self.opt('balancing')
+        if balancing == 'on' and not others:
+            raise Stop('--balancing on needs at least two assistants for one job, for example: '
+                       '--authors-pool codex,claude')
+        if balancing is None and others and not self.scripted:
+            balancing = 'on' if self.yes_no('Should each new step go to the assistant with the most weekly quota to '
+                                            'spare? (No: only the first one works.)') else 'off'
+        self.answers.update(pools=others, balancing=balancing or 'off')
+
     def limits_given(self):
-        return any(self.opt(k) is not None for k in ('warn_at', 'stop_at', 'author_fallback', 'reviewer_fallback'))
+        return any(self.opt(k) is not None for k in ('warn_at', 'stop_at', 'author_fallback', 'reviewer_fallback',
+                                                     'authors_pool', 'reviewers_pool', 'balancing'))
 
     def tell_limits(self):
         """At the end, when nobody chose them: the summary did not show them."""
@@ -1351,6 +1390,9 @@ class Wizard:
         self.say(f'  Weekly quota of the AI assistants: {text} (change it with: ork settings)')
         for role, cli in self.answers.get('fallbacks', {}).items():
             self.say(f"  Takes over for the {role} at the usage limit: {AGENTS[cli]['label']}")
+        for role, clis in self.answers.get('pools', {}).items():
+            names = ', '.join(AGENTS[cli]['label'] for cli in (self.answers[role], *clis))
+            self.say(f'  Assistants for the {role}: {names}. Balancing by quota: {self.answers["balancing"]}')
 
     # 4) authors at the same time
     def step_authors(self):

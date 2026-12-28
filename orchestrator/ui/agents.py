@@ -63,6 +63,9 @@ def jobs(cfg):
         aid = cfg.data['roles'].get(key)
         if aid in cfg.agents:
             out.setdefault(aid, []).append(text)
+    for role, pool in cfg.pools.items():        # V35
+        for aid in pool[1:]:
+            out.setdefault(aid, []).append(JOBS[role] + ('' if cfg.balancing else ' only while the balancing is on'))
     return {**out, **{aid: [] for aid in cfg.agents if aid not in out}}
 
 
@@ -87,6 +90,31 @@ def doubts(cfg):
         elif shares_service(cfg.agents, reserve, other) and not same:
             out.append(f'While "{reserve}" takes over for the {role}, the author and the reviewer both use '
                        f'{shares_service(cfg.agents, reserve, other)}: the review is less independent.')
+    return out + _sharing_doubts(cfg)
+
+
+def _sharing_doubts(cfg):
+    """V35: what makes sharing the work useless or the reviews less independent."""
+    out, pools = [], cfg.pools
+    wanted = (cfg.data.get('quota') or {}).get('balancing') == 'on'
+    if wanted and not cfg.balancing:
+        out.append('The balancing changes nothing yet: every role has only one assistant. Add one with: '
+                   'ork settings --authors-pool A,B')
+    if not wanted and any(len(pool) > 1 for pool in pools.values()):
+        out.append('Only the first assistant of each role works. To share the work: ork settings --balancing on')
+    if not cfg.balancing:
+        return out
+    for pool in pools.values():
+        for n, aid in enumerate(pool):
+            twin = next((other for other in pool[:n] if _pool(cfg, other) == _pool(cfg, aid)), None)
+            if twin:
+                out.append(f'"{twin}" and "{aid}" use the same quota: sharing the work between them saves nothing.')
+    heads = (pools[AUTHOR][0], pools[REVIEWER][0])
+    pair = next(((a, r) for a in pools[AUTHOR] for r in pools[REVIEWER]
+                 if (a, r) != heads and shares_service(cfg.agents, a, r)), None)
+    if pair:
+        out.append(f'When "{pair[0]}" writes and "{pair[1]}" checks, both use {shares_service(cfg.agents, *pair)}: that '
+                   'review is less independent.')
     return out
 
 
@@ -100,6 +128,7 @@ def settings_lines(cfg):
     settings, roles = cfg.quota_settings(), cfg.data['roles']
     lines = [f'Takes over for the {role} at the usage limit: {roles[field]}' for role, field in FALLBACKS.items()
              if roles.get(field)]
+    lines += sharing_lines(cfg)
     if settings is None:
         return lines
     if cfg.data.get('quota') is not None:
@@ -107,6 +136,15 @@ def settings_lines(cfg):
         lines.append(f'Limits on the AI assistants, as part of {what}: '
                      + limits_text(settings.warn_at_percent, settings.stop_at_percent))
     return lines + [f'Limits of {aid}: {_limits_of(settings, aid)}' for aid in settings.agents or {}]
+
+
+def sharing_lines(cfg):
+    """V35. Nothing with one assistant for each role."""
+    pools = [f'{JOBS[role]}: {", ".join(pool)}' for role, pool in cfg.pools.items() if len(pool) > 1]
+    if not pools:
+        return []
+    return [f'Several assistants for one job ({"; ".join(pools)}). Balancing by quota: '
+            + ('on' if cfg.balancing else 'off, only the first one works')]
 
 
 # --- the list -------------------------------------------------------------------------------------
@@ -166,9 +204,11 @@ def show(ctx, instance, cfg):
         ctx.write(f'      Quota: {_quota_text(usage[_pool(cfg, aid)], now, ctx.tz)}')
         if settings is not None:
             ctx.write(f'      Limits: {limits_text(settings.warn_at([aid]), settings.stop_at(aid))}')
-    record = _read(instance / 'state' / 'service.json', {}).get('quota') or {}
-    for label, text, level in state_lines(record, now, ctx.tz):
+    saved = _read(instance / 'state' / 'service.json', {})
+    for label, text, level in state_lines(saved.get('quota') or {}, now, ctx.tz):
         ctx.write(f'{label}: {text}.', level)
+    for line in [*sharing_lines(cfg), *(quota_policy.balance_lines(saved.get('balancing')) if cfg.balancing else ())]:
+        ctx.write(line)
     for text in doubts(cfg):
         ctx.write(text, 'WARN')
     return 0
@@ -276,13 +316,16 @@ def menu(io, instance):
         ('', 'Nothing, go back'), (AUTHOR, 'Who writes the work'), (REVIEWER, 'Who checks the work'),
         ('author_fallback', 'Who takes over for the author at the usage limit'),
         ('reviewer_fallback', 'Who takes over for the reviewer at the usage limit'),
-        ('limits', 'The warnings and the limit on the quota'), ('add', 'Add an assistant')], '')
+        ('limits', 'The warnings and the limit on the quota'), ('add', 'Add an assistant'),
+        ('sharing', 'Several assistants for one job, according to their quota')], '')
     if not choice:
         return 0
     if choice == 'add':
         return guided_add(io.ctx, instance, io)
     if choice == 'limits':
         return _menu_limits(io, instance)
+    if choice == 'sharing':
+        return _menu_sharing(io, instance)
     return _menu_role(io, instance, choice)
 
 
@@ -316,6 +359,40 @@ def _menu_role(io, instance, key):
     if not io.confirm('Save this change?'):
         return 0
     return change(io.ctx, instance, values)
+
+
+def _menu_sharing(io, instance):
+    """V35. The question about the balancing comes only when a role has two assistants."""
+    from .settings import POOLS, names_typed
+    cfg = _load(instance)
+    choices = [(role, f'Who {JOBS[role]}: {", ".join(cfg.pools[role])}') for role in POOLS]
+    if any(len(pool) > 1 for pool in cfg.pools.values()):
+        choices.append(('balancing', 'Turn the balancing ' + ('off' if cfg.balancing else 'on')))
+    choice = io.ask_choice('What do you want to change?', [('', 'Nothing, go back'), *choices], '')
+    if not choice:
+        return 0
+    if choice == 'balancing':
+        return change(io.ctx, instance, {'balancing': 'off' if cfg.balancing else 'on'})
+    while True:
+        text = io.read('Type the assistants for this job with a comma between them, the first one first, for example '
+                       'codex,claude (Enter: as now): ')
+        if not text:
+            io.say('Nothing was changed.')
+            return 0
+        try:
+            wanted = {POOLS[choice]: names_typed(text, 'names')}
+            break
+        except Stop as ex:
+            io.say(str(ex).partition(': ')[2], 'ERROR')
+    if len(wanted[POOLS[choice]]) > 1 and not cfg.balancing:
+        on = io.ask_choice('How must they work?', [('off', 'Only the first one works, the others are ready'),
+                                                   ('on', 'Each new step goes to the one with the most weekly quota to '
+                                                          'spare')], 'off')
+        if on == 'on':
+            wanted['balancing'] = on
+    if not io.confirm('Save this change?'):
+        return 0
+    return change(io.ctx, instance, wanted)
 
 
 def _menu_limits(io, instance):
