@@ -38,6 +38,11 @@ ITEMS = (  # (key, title, one-line explanation, method)
     ('H', 'History', 'Show the last work sessions: when they began and ended, and what you did.', 'do_history'),
     ('0', 'Exit', 'Close this menu. Orkestrator keeps working in the background.', None),
 )
+# Shown after the history (V13).
+REPORTS = (
+    ('P', 'Progress', 'Show the whole project on one screen, with the time still needed.', 'do_progress'),
+    ('R', 'Report', 'Save a report of the plan, point by point, to read or to share.', 'do_report'),
+)
 # Shown only when there is something to switch to (V14).
 SWITCH = ('S', 'Switch project', 'Choose another project for this menu. The others keep working.', 'do_switch')
 WITHOUT_PROJECT = ('do_switch', 'do_new_project', 'do_check')      # they work also when no project is chosen
@@ -379,10 +384,10 @@ class Menu:
                 return
             if not choice:
                 continue  # Enter alone, for example "to go on" after a choice: only the menu again (V28, V4UX-13)
-            item = next((i for i in (*ITEMS, SWITCH) if i[0] == choice.upper()), None)
+            item = next((i for i in (*ITEMS, *REPORTS, SWITCH) if i[0] == choice.upper()), None)
             if item is None:
                 self.say(f'"{one_line(choice, 40)}" is not a choice. Type one of the numbers from 0 to 9, or H '
-                         'for the history, then press Enter.', 'ERROR')
+                         'for the history, P for the progress, R for a report, then press Enter.', 'ERROR')
                 continue
             self.say('')
             self.say(f'{item[1]}: {item[2]}')
@@ -424,6 +429,9 @@ class Menu:
             count = f' ({n})'
         for key, title, *_ in ITEMS:
             label = title + (count if key == '4' else '')
+            if key == '0':
+                for letter, name, *_ in REPORTS:
+                    self.say(f'  {letter}) {name}')
             if key == '0' and any(not same_folder(path, instance) for _, path in known):
                 self.say(f'  {SWITCH[0]}) {SWITCH[1]}')
             self.say(f'  {key}) {label}', 'QUESTION' if key == '4' and count not in ('', ' (0)') else None)
@@ -499,6 +507,24 @@ class Menu:
 
     def do_history(self):
         return sessions.cmd_history(self.args(session=None, last=None, since=None, grep=None), self.ctx)
+
+    def do_progress(self):
+        from . import progress
+        a = self.args(all=False)
+        progress.cmd_progress(a, self.ctx)
+        while True:
+            choice = self.read('Type W to keep it updated, or press Enter to go back: ')
+            if not choice:
+                return 0
+            if choice.upper() == 'W':
+                return progress.watch(a, self.ctx, until_enter=True)
+            self.say(f'"{one_line(choice, 40)}" is not a choice here.', 'ERROR')
+
+    def do_report(self):
+        kind = self.ask_choice('Which kind of file?', [('md', 'Text (Markdown), for GitHub and editors'),
+                                                       ('html', 'Page for the browser (HTML), also to print')], 'md')
+        now = self.read('Type O to open it when it is ready, or press Enter only to save it: ')
+        return commands.cmd_report(self.args(all=False, format=kind, out=None, open=now.upper() == 'O'), self.ctx)
 
     def do_project(self):
         from . import emails

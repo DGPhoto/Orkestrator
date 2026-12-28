@@ -10,13 +10,14 @@
   ork task add                                    describe a new task, step by step (same as menu choice 6)
   ork email [setup | test | on | off]             notifications by email (V53, see emails.py)
   ork task deliver T1 [--show]                    take the new version of work done outside, or show its review (V52)
+  ork progress [--watch] | report [--format html] the whole project on one screen, or in a file (V13, see progress.py)
   ork projects [--remove NAME | --move [NAME]]    the projects of this computer (V14, see projects.py)
   ork new-project [--name N --storage S --project-dir D --github-url U --yes ...]
                                                   create a project step by step (V06, see wizard.py)
 
 Every command works on the project given with ``--project NAME`` or ``--instance FOLDER``, else on the one of
-the current folder, else on the last used one (V14). ``status``, ``log`` and ``stop`` accept ``--all``. The
-engine commands of version 3 stay unchanged.
+the current folder, else on the last used one (V14). ``status``, ``log``, ``stop``, ``progress`` and
+``report`` accept ``--all``. The engine commands of version 3 stay unchanged.
 Processes, windows, PATH lookups, clock and streams (input too) come from ``System`` so tests
 never start a real engine, terminal or AI assistant.
 """
@@ -70,7 +71,8 @@ class System:
     def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
                  open_window=None, pid_alive=None, tz=None, engine=None, stdin=None, open_url=None,
-                 detect_drive=None, cwd=None, disk_free=None, boot=None):
+                 detect_drive=None, cwd=None, disk_free=None, boot=None, window_size=None, open_file=None,
+                 wait_enter=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -94,6 +96,40 @@ class System:
         self.disk_free = disk_free or free_bytes
         self.boot = boot                # when the computer started; None: ask the system (history, V10)
         self.output_closed = False      # nobody reads the output any more (for example: ork status | head -2)
+        self.window_size = window_size or (lambda: tuple(shutil.get_terminal_size()))   # (columns, rows), V13
+        self.open_file = open_file or (lambda path: platform_open.open_file(
+            path, self.platform, self.which, self.popen, self.env, self.sleep))
+        self.wait_enter = wait_enter or self._wait_enter
+
+    def _wait_enter(self, seconds):
+        """Wait at most ``seconds``. True as soon as Enter is pressed, or if nobody can press it (V13)."""
+        if self.stdin is None:
+            return True
+        try:
+            real = self.stdin.isatty() and self.stdin.fileno() >= 0
+        except (AttributeError, ValueError, OSError):
+            real = False
+        if not real:                    # answers from a script: the next line is the Enter
+            self.sleep(seconds)
+            self.stdin.readline()
+            return True
+        if sys.platform == 'win32':
+            import msvcrt
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                while msvcrt.kbhit():
+                    key = msvcrt.getwch()
+                    if key == '\x03':
+                        raise KeyboardInterrupt
+                    if key in '\r\n':
+                        return True
+                time.sleep(0.05)
+            return False
+        import select
+        if not select.select([self.stdin], [], [], seconds)[0]:
+            return False
+        self.stdin.readline()
+        return True
 
     def detect_drive(self):
         """Google Drive for desktop folders ("My Drive"), for the project wizard."""
@@ -717,6 +753,14 @@ def open_log(ctx, instance):
         ctx.write('If no window appears, follow the activity with: ork log')
 
 
+def open_progress(ctx, instance):
+    """Open the window of ``ork progress --watch``, or say how to see the progress (V13)."""
+    opened, message = platform_open.open_progress_window(
+        instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen, env=ctx.env, python=ctx.python,
+        engine=ctx.engine, sleep=ctx.sleep)
+    ctx.write(message, None if opened else 'WARN')
+
+
 def continue_work(ctx, instance):
     """``ork --resume``: end a pause asked in the last session, with the same request as ``ork resume``."""
     from .. import cli
@@ -832,6 +876,8 @@ def _start(a, ctx, launched):
         open_log(ctx, instance)
     else:
         ctx.write('Follow the activity with: ork log')
+    if getattr(a, 'progress_window', False):
+        open_progress(ctx, instance)
     ctx.write('Stop it with: ork stop')
     return 0
 
@@ -1580,10 +1626,17 @@ Notifications by email (docs/V4-V53.md):
 Work done outside Orkestrator, by people or other tools (docs/V4-V52.md):
   ork task deliver T1 Take the new version from the branch of the task T1, then check and review it
                       (--show: show the versions already taken and the last review)
+How the whole project is going (docs/V4-V13.md):
+  ork progress        Every task, the questions and the limits on one screen, with the time still needed
+                      (--watch: keep it updated, for a second window; --interval N: every N seconds)
+  ork start --progress-window
+                      Open that view in a new window when the work starts
+  ork report          Save a report of the plan, point by point (--format md|html, --out FILE, --open)
 Several projects, also at the same time (docs/V4-V14.md):
   ork projects        Show your projects (--remove NAME: take one off the list, its files stay)
   ork status --all    What is happening in every project    ork log --all     The activity of all of them
   ork stop --all      Stop every project; ork --resume continues all the projects that were working
+  ork progress --all  The same view for every project   ork report --all  One report with all of them
   ork COMMAND --project NAME
                       Use this project. Without it: the one of the present folder, else the last one used
 More about one command: ork COMMAND --help, for example: ork start --help"""
@@ -1595,6 +1648,8 @@ ABOUT = {
     'pause': 'Pause new work. The work that is already running ends normally.',
     'resume': 'Continue the work after a pause.',
     'status': 'Show what is happening in your project.',
+    'progress': 'Show the whole project on one screen: every task, what waits for you, the limits and the time still needed.',
+    'report': 'Save a report of the plan, point by point, to read or to share.',
     'log': 'Follow the activity of your project in this window. Ctrl+C closes it; the work goes on.',
     'questions': 'Show the questions and the approvals that are waiting for you.',
     'answer': 'Answer a question of your project, for example: ork answer Q-007 "Yes, go ahead"',
@@ -1627,6 +1682,7 @@ EXAMPLES = {
     'settings': 'ork settings --autonomy balanced --authors 2 --validation "python -m pytest"',
     'history': 'ork history --last 3 --grep approved', 'email': 'ork email test',
     'projects': 'ork projects --remove my-app',
+    'progress': 'ork progress --watch --interval 10', 'report': 'ork report --format html --open',
 }
 
 
@@ -1642,16 +1698,8 @@ def cmd_help(a, ctx):
     return 0
 
 
-def not_available(feature):
-    def command(a, ctx):
-        ctx.write(f'{feature} is not in this version: it will be available in 4.0 rc2. '
-                  'See the available commands with: ork help', 'WARN')
-        return 2
-    return command
-
-
 def unknown_command(name, ctx):
-    close = difflib.get_close_matches(name.lower(), [*COMMANDS, *LATER], 1)
+    close = difflib.get_close_matches(name.lower(), COMMANDS, 1)
     hint = f' Did you mean: ork {close[0]}?' if close else ''
     ctx.write(f'"{name}" is not an Orkestrator command.{hint} See: ork help', 'ERROR', err=True)
     return 2
@@ -1743,6 +1791,16 @@ def cmd_projects(a, ctx):
     return run(a, ctx)
 
 
+def cmd_progress(a, ctx):
+    from .progress import cmd_progress as run
+    return run(a, ctx)
+
+
+def cmd_report(a, ctx):
+    from .progress import cmd_report as run
+    return run(a, ctx)
+
+
 def cmd_new_project(a, ctx):
     from .wizard import cmd_new_project as run_wizard
     return run_wizard(a, ctx)
@@ -1755,10 +1813,8 @@ COMMANDS = {
     'menu': cmd_menu, 'new-project': cmd_new_project, 'task': cmd_task,
     'update': cmd_update, 'settings': cmd_settings, 'email': cmd_email,
     'approvals': cmd_approvals, 'approve': cmd_approve, 'history': cmd_history,
-    'projects': cmd_projects,
+    'projects': cmd_projects, 'progress': cmd_progress, 'report': cmd_report,
 }
-# Planned for 4.0 rc2: they are recognised, so the answer is clear (V40).
-LATER = {'progress': not_available('"ork progress"'), 'report': not_available('"ork report"')}
 DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
 
@@ -1800,6 +1856,8 @@ def parser():
     window.add_argument('--no-log-window', action='store_true', help='do not open the activity window')
     window.add_argument('--log-window', action='store_true',
                         help='open it: for --resume, when the last session did not')
+    sp.add_argument('--progress-window', action='store_true',
+                    help='also open a window with the progress of the whole project, which keeps itself updated')
     sp.add_argument('--approve-plan', action='store_true',
                     help='approve and install the present plan file (plan.json), also if a plan is already in use')
     from .settings import add_options as add_settings
@@ -1816,6 +1874,17 @@ def parser():
                     help='how long to wait for the end of the current work (without it: 600)')
     every(sp, 'stop every project that is running')
     every(add('status'), 'show every project in one line')
+    sp = add('progress')
+    sp.add_argument('--watch', action='store_true', help='keep it updated until Ctrl+C, for example in a second window')
+    sp.add_argument('--interval', type=int, metavar='N', help='with --watch: update every N seconds (without it: 5)')
+    every(sp, 'every project, one after the other')
+    sp = add('report')
+    sp.add_argument('--format', choices=('md', 'html'),
+                    help='md: text for GitHub and editors (used without this option); html: a page for the browser')
+    sp.add_argument('--out', metavar='FILE',
+                    help="where to save it (without it: a new file in the folder reports of Orkestrator's files)")
+    sp.add_argument('--open', action='store_true', help='open it when it is ready')
+    every(sp, 'one report with a section for every project')
     from .projects import add_options as add_projects
     add_projects(add('projects'))
     for name in ('pause', 'resume', 'questions', 'approvals', 'doctor', 'version', 'help', 'menu'):
@@ -1887,8 +1956,6 @@ def main(argv=None, ctx=None):
     given = list(sys.argv[1:] if argv is None else argv)
     argv = with_command(given)
     typed = typed_command(argv)
-    if typed in LATER:
-        return LATER[typed](None, ctx)
     if typed is not None and typed not in COMMANDS:
         return unknown_command(typed, ctx)
     try:

@@ -28,6 +28,23 @@ def supports_color(stream=None):
         return False
 
 
+def can_redraw(stream, env=None):
+    """True if ``stream`` is a window where the text can be drawn again from the top (V13). NO_COLOR is only
+    about the colours. On Windows 10 or later this turns on the control sequences of the console."""
+    env = os.environ if env is None else env
+    try:
+        return bool(stream.isatty() and (_enable_vt(stream) if sys.platform == 'win32'
+                                         else env.get('TERM') != 'dumb'))
+    except Exception:
+        return False
+
+
+def redraw(text, first=False):
+    """What to write to show ``text`` in place of what the window shows. The lines are written over the old
+    ones, so the window does not flicker."""
+    return ('\033[2J' if first else '') + '\033[H' + text.replace('\n', '\033[K\n') + '\033[J'
+
+
 def set_title(text, stream=None):
     """Title of the terminal window (V14). Nothing happens if the output is not a window."""
     stream = sys.stdout if stream is None else stream

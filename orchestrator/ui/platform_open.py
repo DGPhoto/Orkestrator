@@ -89,16 +89,57 @@ def open_log_window(instance, platform=None, which=shutil.which, popen=subproces
                     python=None, engine=ENGINE_DIR, sleep=time.sleep):
     """Return (opened, message). Never raises for a missing or failing terminal. A window that fails at once
     is never announced as open, and on Linux the next terminal is tried (V28, V4UX-22)."""
+    opened, problem = _open_window(log_command(instance, python), 'log', platform, which, popen, env, engine, sleep)
+    if opened:
+        return True, 'The activity log opened in a new window.'
+    return False, f'{problem}To follow the activity, open a new terminal window and run: {manual_command(instance)}'
+
+
+def open_progress_window(instance, platform=None, which=shutil.which, popen=subprocess.Popen, env=None,
+                         python=None, engine=ENGINE_DIR, sleep=time.sleep):
+    """The same for the view of ``ork progress --watch`` (V13)."""
+    command = [*log_command(instance, python)[:-1], 'progress', '--watch']
+    opened, problem = _open_window(command, 'progress', platform, which, popen, env, engine, sleep)
+    if opened:
+        return True, 'The progress view opened in a new window.'
+    return False, (f'{problem}To see the progress, open a new terminal window and run: '
+                   f'ork progress --watch --instance "{instance}"')
+
+
+def _open_window(command, name, platform, which, popen, env, engine, sleep):
+    """(opened, what went wrong)."""
     platform = sys.platform if platform is None else platform
     env = os.environ if env is None else env
-    problem = 'Could not open a log window on this computer. '
-    for argv, options in window_commands(platform, log_command(instance, python), which, env, engine):
+    problem = f'Could not open a {name} window on this computer. '
+    for argv, options in window_commands(platform, command, which, env, engine):
         try:
             process = popen(argv, **options)
         except (OSError, ValueError) as ex:
-            problem = f'Could not open a log window: {why_not_started(ex)}. '
+            problem = f'Could not open a {name} window: {why_not_started(ex)}. '
             continue
         if not failed_at_once(process, platform, sleep):
-            return True, 'The activity log opened in a new window.'
-        problem = 'The log window could not be opened. ' + (MAC_PERMISSION if platform == 'darwin' else '')
-    return False, f'{problem}To follow the activity, open a new terminal window and run: {manual_command(instance)}'
+            return True, None
+        problem = f'The {name} window could not be opened. ' + (MAC_PERMISSION if platform == 'darwin' else '')
+    return False, problem
+
+
+def open_file(path, platform=None, which=shutil.which, popen=subprocess.Popen, env=None, sleep=time.sleep,
+              startfile=None):
+    """Open a file with the program this computer uses for it (V13). False if that is not possible."""
+    platform = sys.platform if platform is None else platform
+    env = os.environ if env is None else env
+    try:
+        if platform == 'win32':
+            (startfile or os.startfile)(str(path))
+            return True
+        if platform == 'darwin':
+            program = '/usr/bin/open'
+        else:       # a computer without windows has nothing to open it with; WSL uses the programs of Windows
+            program = which('xdg-open') if env.get('DISPLAY') or env.get('WAYLAND_DISPLAY') else None
+            program = program or (which('wslview') if env.get('WSL_DISTRO_NAME') else None)
+        if not program:
+            return False
+        process = popen([program, str(path)], start_new_session=True, **_QUIET)
+    except (OSError, ValueError, AttributeError):
+        return False
+    return not failed_at_once(process, platform, sleep)

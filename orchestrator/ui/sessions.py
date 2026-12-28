@@ -336,7 +336,7 @@ def resume(a, ctx):
 
 
 def resume_one(a, ctx, instance, last, explicit, several=False):
-    from .commands import Stop, cmd_start, engine_state, open_log, project_name
+    from .commands import Stop, cmd_start, engine_state, open_log, open_progress, project_name
     default = home.default_instance(ctx.settings)
     if not several and (default is None or not _same(default, instance)):
         ctx.write(f'The last session was on the project "{project_name(instance)}" ({instance})'
@@ -352,6 +352,8 @@ def resume_one(a, ctx, instance, last, explicit, several=False):
             ctx.write('Work is paused. Continue with: ork resume', 'WARN')
         if explicit.get('log_window', True):
             open_log(ctx, instance)
+        if getattr(a, 'progress_window', False):        # V13: only when it is asked now, it is not remembered
+            open_progress(ctx, instance)
         return 0
     settle(ctx, instance)
     last = history.last_session(instance) or last
@@ -381,7 +383,7 @@ def resume_one(a, ctx, instance, last, explicit, several=False):
     return cmd_start(argparse.Namespace(
         instance=str(instance), approve_plan=getattr(a, 'approve_plan', False), autonomy=options.get('autonomy'),
         authors=options.get('authors'), no_log_window=not window, log_window=window, resume=False, continue_work=True,
-        typed=getattr(a, 'typed', None)), ctx)
+        progress_window=getattr(a, 'progress_window', False), typed=getattr(a, 'typed', None)), ctx)
 
 
 # --- ork history ---------------------------------------------------------------------------------
