@@ -2,6 +2,10 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "project.json (orchestratore v3)",
   "description": "Documentazione strutturale; la validazione eseguibile è in orchestrator/core/config.py",
+  "$defs": {
+    "warn_at_percent": {"type": "array", "items": {"type": "number", "minimum": 1, "maximum": 100}, "default": [50, 75], "description": "One warning for each of these parts of the quota, once until the quota resets. [] for none."},
+    "stop_at_percent": {"type": ["number", "null"], "minimum": 1, "maximum": 100, "description": "From this part of the quota no new step starts with the agent: its fallback takes over, or a question is asked. Absent or null: no limit."}
+  },
   "type": "object",
   "required": [
     "schema_version",
@@ -192,6 +196,8 @@
           "quota": {
             "type": "object",
             "properties": {
+              "warn_at_percent": {"$ref": "#/$defs/warn_at_percent"},
+              "stop_at_percent": {"$ref": "#/$defs/stop_at_percent"},
               "min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 100},
               "usage_command": {
                 "type": "array",
@@ -227,7 +233,19 @@
       "properties": {
         "author": {"type": "string", "description": "Agent that does the work."},
         "coder": {"type": "string", "description": "Earlier name of author, still accepted. If both are present they must be equal."},
-        "reviewer": {"type": "string", "description": "Agent that checks the work: never the same as author."}
+        "reviewer": {"type": "string", "description": "Agent that checks the work: never the same as author."},
+        "author_fallback": {"type": ["string", "null"], "description": "Agent that takes the place of author while it is at its usage limit (see quota). Different from all the other agents of this section."},
+        "coder_fallback": {"type": ["string", "null"], "description": "Another name of author_fallback. If both are present they must be equal."},
+        "reviewer_fallback": {"type": ["string", "null"], "description": "Agent that takes the place of reviewer while it is at its usage limit (see quota)."}
+      }
+    },
+    "quota": {
+      "type": ["object", "null"],
+      "description": "Limits on the quota of the AI subscriptions, on their total use. Without this section, and without limits in an agent, nothing is checked. An agent can have its own limits in agents.NAME.quota.",
+      "properties": {
+        "warn_at_percent": {"$ref": "#/$defs/warn_at_percent"},
+        "stop_at_percent": {"$ref": "#/$defs/stop_at_percent"},
+        "include_session": {"type": "boolean", "default": false, "description": "true: the limits apply also to the quota of a few hours (session), not only to the weekly one."}
       }
     },
     "workers": {

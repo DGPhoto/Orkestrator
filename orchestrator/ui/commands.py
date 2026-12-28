@@ -65,6 +65,11 @@ ADD_TASK = 'Add one with: ork task add (or menu: New task)'
 LEVEL_NAMES = ('OK', 'INFO', 'WARN', 'ERROR', 'QUESTION')
 
 
+def _read_limits(aid, agent, env, now):
+    from ..adapters.provider_limits import read_limits
+    return read_limits(agent.get('adapter', 'command'), agent, env, aid, now)
+
+
 class System:
     """Everything that touches the computer. Tests replace any part of it."""
 
@@ -72,7 +77,7 @@ class System:
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
                  open_window=None, pid_alive=None, tz=None, engine=None, stdin=None, open_url=None,
                  detect_drive=None, cwd=None, disk_free=None, boot=None, window_size=None, open_file=None,
-                 wait_enter=None):
+                 wait_enter=None, read_limits=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -100,6 +105,7 @@ class System:
         self.open_file = open_file or (lambda path: platform_open.open_file(
             path, self.platform, self.which, self.popen, self.env, self.sleep))
         self.wait_enter = wait_enter or self._wait_enter
+        self.read_limits = read_limits or _read_limits     # (agent id, its settings, env settings, now), V15
 
     def _wait_enter(self, seconds):
         """Wait at most ``seconds``. True as soon as Enter is pressed, or if nobody can press it (V13)."""
@@ -1300,7 +1306,14 @@ def limit_problems(instance, ctx):
             text = {'auth': 'not signed in', 'credit': 'its credit or subscription has ended',
                     'missing': 'its program was not found'}.get(cause.group(1) if cause else '', 'needs your attention')
             problems.append((f'AI {sid}: {text}. See: ork questions', 'ERROR'))
-    return problems
+    return problems + quota_lines(instance, ctx)
+
+
+def quota_lines(instance, ctx):
+    """[(sentence, level)] for the usage limits of the project (V15), as the engine saw them last."""
+    from ..core.quota_watch import state_lines
+    record = _read(instance / 'state' / 'service.json', {}).get('quota') or {}
+    return [(f'AI {label}: {text}.', level) for label, text, level in state_lines(record, ctx.now(), ctx.tz)]
 
 
 def cmd_status(a, ctx):
@@ -1620,6 +1633,14 @@ Work sessions (docs/V4-V10.md):
   ork --resume        Continue the last session, with the same options (also: ork start --resume)
   ork history         Show the last sessions and what you did (--session ID, --last N, --since 2026-12-31,
                       --grep TEXT)
+AI assistants and usage limits (docs/V4-V15.md):
+  ork agents          Show the assistants, what each one does and how much of its quota is used
+  ork agents set --author ASSISTANT --reviewer ASSISTANT
+                      Change who writes and who checks (also --author-fallback, --reviewer-fallback: who takes
+                      over at the usage limit)
+  ork agents add      Add an assistant for a program found on this computer
+  ork settings --warn-at 50,75 --stop-at 90
+                      When to warn about the quota, and when to start no new work (off: never)
 Notifications by email (docs/V4-V53.md):
   ork email           Show the settings (setup: set them, step by step; test: send a test email;
                       on, off: turn the emails on or off)
@@ -1666,6 +1687,8 @@ ABOUT = {
     'approve': 'Give an approval that is waiting for you, without other questions.',
     'history': 'Show the last work sessions: when they began and ended, their options and what you did.',
     'projects': 'Show your projects, take one off the list, or move their files out of the program folder.',
+    'agents': 'Show the AI assistants, what each one does and how much of its quota is used; change who does what, or '
+              'add one.',
     'email': 'Receive an email when something happens in your project: set it up, try it, turn it on or off.',
 }
 
@@ -1683,6 +1706,7 @@ EXAMPLES = {
     'history': 'ork history --last 3 --grep approved', 'email': 'ork email test',
     'projects': 'ork projects --remove my-app',
     'progress': 'ork progress --watch --interval 10', 'report': 'ork report --format html --open',
+    'agents': 'ork agents set --author claude --reviewer codex',
 }
 
 
@@ -1776,6 +1800,11 @@ def cmd_settings(a, ctx):
     return run(a, ctx)
 
 
+def cmd_agents(a, ctx):
+    from .agents import cmd_agents as run
+    return run(a, ctx)
+
+
 def cmd_history(a, ctx):
     from .sessions import cmd_history as run
     return run(a, ctx)
@@ -1813,7 +1842,7 @@ COMMANDS = {
     'menu': cmd_menu, 'new-project': cmd_new_project, 'task': cmd_task,
     'update': cmd_update, 'settings': cmd_settings, 'email': cmd_email,
     'approvals': cmd_approvals, 'approve': cmd_approve, 'history': cmd_history,
-    'projects': cmd_projects, 'progress': cmd_progress, 'report': cmd_report,
+    'projects': cmd_projects, 'progress': cmd_progress, 'report': cmd_report, 'agents': cmd_agents,
 }
 DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
@@ -1891,6 +1920,8 @@ def parser():
         add(name)
     add('update').add_argument('--check', action='store_true', help='only look for a new version')
     add_settings(add('settings'))
+    from .agents import add_options as add_agents
+    add_agents(add('agents'))
     sp = add('approve')
     sp.add_argument('approval', metavar='ID', nargs='?', help='task, or name of the approval, as shown by: ork approvals')
     sp.add_argument('--task', help='only the approval of this task')

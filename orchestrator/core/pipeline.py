@@ -223,19 +223,21 @@ class Pipeline:
     def labels(self):
         return self.cfg.data['review']['verdict_labels']
 
-    def agent_for(self, step, t, task=None):
+    def agent_for(self, step, t, task=None, *, settings=False):
         """Agent that does this step of the task now (V12), None for a step without an agent.
 
         Roles can change while a task is under way. The reviewer never judges a change it wrote itself: if the
         last change was written by the agent that is now the reviewer, the present author reviews it.
-        Taking a version of an outside ``task`` needs no agent (V52)."""
+        Taking a version of an outside ``task`` needs no agent (V52). While an agent is at its usage limit its
+        fallback has the role (V15); ``settings``: who has it in the settings, whatever the limits say."""
+        role_agent = self.cfg.role_agent if settings else self.ctx.role_agent
         if step == STEP_DEVELOP and external.is_external(task):
             return None
         if step == STEP_DEVELOP:
-            return self.cfg.role_agent('author')
+            return role_agent('author')
         if step != STEP_REVIEW:
             return None
-        author, reviewer = self.cfg.role_agent('author'), self.cfg.role_agent('reviewer')
+        author, reviewer = role_agent('author'), role_agent('reviewer')
         if (t or {}).get('developed_by') == reviewer and 'review' in self.cfg.agents[author]['capabilities']:
             return author
         return reviewer
@@ -469,7 +471,7 @@ class Pipeline:
     def author_identity(self, t, g, repo):
         """Git identity of who wrote the change: the roles may have changed since the work was done (V12)."""
         author = t.get('developed_by')
-        return self.commit_identity(author if author in self.cfg.agents else self.cfg.role_agent('author'), g, repo)
+        return self.commit_identity(author if author in self.cfg.agents else self.ctx.role_agent('author'), g, repo)
 
     def commit_identity(self, agent_id, g, repo):
         """Who signs a commit (V48): the ``git_identity`` of the agent, else the person git knows on this computer
@@ -528,7 +530,7 @@ class Pipeline:
         tid, ib = task['id'], task['integration_branch']
         self.fetch_base(repo, g, d, ib, self.repo_cfg(task), current)
         outside = external.is_external(task)
-        ident = self.commit_identity(None if outside else self.cfg.role_agent('author'), g, repo)
+        ident = self.commit_identity(None if outside else self.ctx.role_agent('author'), g, repo)
         pre = ['-c', f"user.name={ident['name']}", '-c', f"user.email={ident['email']}"] if ident else []
         # The settings of the computer must not change the form of the markers or reuse an old solution.
         pre += ['-c', 'merge.conflictStyle=merge', '-c', 'rerere.enabled=false']
@@ -1089,7 +1091,7 @@ class Pipeline:
         if t.get('refresh_needed') and self.refresh_before_develop(task, t, repo, g):
             return
         conflict = t.get('conflict_journal')
-        agent_id = self.cfg.role_agent('author')
+        agent_id = self.ctx.role_agent('author')
         recovering = t.get('protocol_recovery') is not None
         if recovering:
             partial, _ = self.changes(task, t, repo, g)
@@ -1114,7 +1116,9 @@ class Pipeline:
                 # During a conflict a round may be refused: the request stays until the merge is done.
                 notices.append(t['feedback'] if conflict else t.pop('feedback'))
             agent_cfg = self.cfg.agents[agent_id]
-            prompt = render(self.template(agent_cfg, 'code', DEFAULT_CODER_TEMPLATE),
+            # The instructions go with the role: a fallback follows those of the agent it takes the place of (V15).
+            prompt = render(self.template(self.cfg.agents[self.cfg.role_agent('author')], 'code', DEFAULT_CODER_TEMPLATE,
+                                          adapter=agent_cfg.get('adapter')),
                             self.values(task, t, {'notices': '\n'.join(notices)}))
             progress = t.get('validation_progress') or {}
             if progress.get('diagnosis') and progress['context'] == [self.mandate(task, t), t.get('base')]:
@@ -1218,26 +1222,27 @@ class Pipeline:
         self.ctx.log.warn('TASK', f"{t['id']}: {reason}; new round with a notice to the agent", task=t['id'], event='no_change')
 
     # --- validazione e pubblicazione
-    def reviewer_template(self, t, agent_cfg=None):
+    def reviewer_template(self, t, agent_cfg=None, *, settings=False):
         """Instructions of the reviewer role, with the skills of the agent that really reviews this task: after the
-        roles were swapped it can be the present author (``agent_for``)."""
+        roles were swapped it can be the present author (``agent_for``). ``settings``: see ``agent_for``."""
         return self.template(agent_cfg or self.cfg.agents[self.cfg.role_agent('reviewer')], 'review',
                              DEFAULT_REVIEWER_TEMPLATE,
-                             adapter=self.cfg.agents[self.agent_for(STEP_REVIEW, t)].get('adapter'))
+                             adapter=self.cfg.agents[self.agent_for(STEP_REVIEW, t, settings=settings)].get('adapter'))
 
     def mandate(self, task, t=None):
-        """Fingerprint of what is asked for the task. ``t``, its state, says who reviews it."""
+        """Fingerprint of what is asked for the task. ``t``, its state, says who reviews it. It follows the settings,
+        not the fallback in use for a time: a usage limit never cancels finished checks and reviews (V15)."""
         from .plan import plan_hash, same_role_names
         if external.is_external(task):  # no author: its instructions do not count, nor does the name of the branch
             return plan_hash({'task': {k: v for k, v in same_role_names(task).items()
                                        if k not in ('priority', 'status', 'stream', 'source')},
                               'description': self.task_description(task), 'validation': self.cfg.data['validation'],
-                              'reviewer': self.reviewer_template(t)})
+                              'reviewer': self.reviewer_template(t, settings=True)})
         # The key 'coder' is part of the fingerprint of the work already checked: never rename it (V50).
         return plan_hash({'task': {k: v for k, v in same_role_names(task).items() if k not in ('priority', 'status', 'stream')},
                           'description': self.task_description(task), 'validation': self.cfg.data['validation'],
                           'coder': self.template(self.cfg.agents[self.cfg.role_agent('author')], 'code', DEFAULT_CODER_TEMPLATE),
-                          'reviewer': self.reviewer_template(t)})
+                          'reviewer': self.reviewer_template(t, settings=True)})
 
     def promotion_guard(self, cancel):
         if (cancel is not None and cancel.is_set()) or self.ctx.log.failures or self.ctx.svc.get('safe_mode'):
@@ -1671,7 +1676,7 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if dest.exists():
             raise OrchestratorError('The report already exists and is not overwritten')
         dest.write_text(report, encoding='utf-8')
-        ident = self.commit_identity(self.cfg.role_agent('reviewer'), g, d)
+        ident = self.commit_identity(self.ctx.role_agent('reviewer'), g, d)
         try:
             g.run(d, 'add', '--', rel.as_posix())
             g.run(d, 'commit', '-m', f'docs(review): gate {candidate[:12]}', identity=ident)

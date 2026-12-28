@@ -135,6 +135,12 @@ def add_options(sp):
     sp.add_argument('--reviewer', choices=AGENT_ORDER, help='AI assistant that checks the code')
     sp.add_argument('--authors', '--coders', action=SameOption, type=int, metavar='N',
                     help='how many tasks can be written at the same time (--coders is the earlier name)')
+    sp.add_argument('--author-fallback', choices=AGENT_ORDER,
+                    help='AI assistant that takes over for the author at the usage limit')
+    sp.add_argument('--reviewer-fallback', choices=AGENT_ORDER,
+                    help='AI assistant that takes over for the reviewer at the usage limit')
+    from .settings import add_limit_options
+    add_limit_options(sp)       # without them: warnings at 50 and 75, limit at 90
     sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS, help='how often your permission is asked')
     sp.add_argument('--mode', metavar='NAME[:VERSION]',
                     help='kind of work: coding (default), writing, or a mode of your own. The newest version is used, '
@@ -572,6 +578,10 @@ def agent_config(cli, role, sessions, templates=True):
     return agent
 
 
+# Usage limits of a new project (V15).
+LIMITS = {'warn_at_percent': [50, 75], 'stop_at_percent': 90}
+
+
 def agent_ids(author, reviewer):
     """Two different assistants, also when both use the same program."""
     if author != reviewer:
@@ -600,6 +610,13 @@ def build_project(answers):
         'governance': {'humans': {'human': {'roles': ['operator']}}, 'plan_approvers': ['operator'],
                        'question_routing': {'default': 'operator'}},
     }
+    limits = answers.get('limits', LIMITS)
+    if limits:
+        data['quota'] = dict(limits)
+    for role, cli in (answers.get('fallbacks') or {}).items():
+        # An assistant of its own (V15): it follows the instructions of the one it takes the place of.
+        data['agents'][f'{cli}-{role}'] = agent_config(cli, role, authors if role == 'author' else 1, False)
+        data['roles'][f'{role}_fallback'] = f'{cli}-{role}'
     if answers['storage'] == 'github':
         branch = answers['branch']
         data['repositories'] = {'app': {'url': answers['url'], 'base_branch': branch, 'push': True,
@@ -1296,6 +1313,44 @@ class Wizard:
                 self.say('The same program does both jobs, as two separate assistants. A different program '
                          'usually checks the work more independently.', 'WARN')
         self.answers.update(author=author, reviewer=reviewer)
+        self.reserves(found)
+
+    def reserves(self, found):
+        """Who takes over at a usage limit, and the limits (V15): only from the options, the rest is told."""
+        from .settings import OFF, limits_typed
+        fallbacks = {}
+        for role in ('author', 'reviewer'):
+            cli = self.opt(f'{role}_fallback')
+            if cli is None:
+                continue
+            if cli not in found:
+                raise Stop(f'{AGENTS[cli]["label"]} was not found on this computer.', 1)
+            if cli == self.answers[role]:
+                raise Stop(f'--{role}-fallback: choose a different program from the one of the {role}: when one reaches '
+                           'its usage limit, the other one must still be free.')
+            fallbacks[role] = cli
+        typed = limits_typed(self.opt('warn_at'), self.opt('stop_at'))
+        limits = {'warn_at_percent': typed.get('warn_at', LIMITS['warn_at_percent']),
+                  'stop_at_percent': typed.get('stop_at', LIMITS['stop_at_percent'])}
+        if limits['stop_at_percent'] == OFF:
+            limits.pop('stop_at_percent')
+        self.answers.update(fallbacks=fallbacks, limits=limits if limits['warn_at_percent'] or len(limits) > 1 else {})
+
+    def limits_given(self):
+        return any(self.opt(k) is not None for k in ('warn_at', 'stop_at', 'author_fallback', 'reviewer_fallback'))
+
+    def tell_limits(self):
+        """At the end, when nobody chose them: the summary did not show them."""
+        if not self.scripted and not self.limits_given():
+            self.show_limits()
+
+    def show_limits(self):
+        from .settings import limits_text
+        limits = self.answers.get('limits', LIMITS)
+        text = limits_text(limits.get('warn_at_percent', []), limits.get('stop_at_percent'))
+        self.say(f'  Weekly quota of the AI assistants: {text} (change it with: ork settings)')
+        for role, cli in self.answers.get('fallbacks', {}).items():
+            self.say(f"  Takes over for the {role} at the usage limit: {AGENTS[cli]['label']}")
 
     # 4) authors at the same time
     def step_authors(self):
@@ -1436,6 +1491,8 @@ class Wizard:
             where = 'Google Drive' if ans['storage'] == 'gdrive' else 'this computer'
             self.say(f"  Project folder ({where}): {ans['project_dir']}" + (' (new)' if self.create_dir else ''))
         self.show_agents()
+        if self.scripted or self.limits_given():
+            self.show_limits()
         self.say(f"  Authors at the same time: {ans['authors']}")
         self.say(f"  How much it asks you: {ans['autonomy']}, {AUTONOMY_TEXT[ans['autonomy']]}")
         self.say(f"  Automatic check: {ans['check_text'][:100]}")
@@ -1651,12 +1708,14 @@ class Wizard:
         if not self.scripted and self.first_task():
             self.say(f'Next step: {start[0].lower()}{start[1:]}')
             self.offer_emails(here)
+            self.tell_limits()
             return 0
         self.say('Next steps:')
         self.say(f'  1. Describe the first piece of work: ork task add{here}'
                  + (' (or ork menu, then choice 6, New task).' if default else ''))
         self.say(f'  2. {start}')
         self.offer_emails(here)
+        self.tell_limits()
         return 0
 
 

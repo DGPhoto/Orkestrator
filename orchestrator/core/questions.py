@@ -30,6 +30,7 @@ LIFT = 'lift'        # quarantined branch: check it again
 ACCEPT = 'accept'    # quarantined branch: its present content is right
 CHECK = 'check'      # earlier process: look again now
 HOLD = 'hold'        # only this task stops, until its new question is answered (V23)
+QUOTA_SWITCH, QUOTA_WAIT, QUOTA_RAISE = 'quota_switch', 'quota_wait', 'quota_raise'  # usage limit of an AI (V15)
 RESTART = 'restart'  # start the task again from the present project; the old work stays as a reference (V23)
 
 PAUSE_ALL = ('Pause all work. This is tried again when you continue with: ork resume', PAUSE)
@@ -251,6 +252,13 @@ TOPICS = {
         'Tasks that need it are on hold, and nothing is lost.',
         (('I have solved the problem: go on.', RETRY), PAUSE_ALL),
         'Look at the Details, solve the problem, then choose 1.'),
+    # Its choices depend on the project: the code that asks gives them (``choices``).
+    'quota_limit': Topic(
+        '{usage}. This is the limit set for this project.',
+        'No new work starts with {agent}, so that your subscription does not run out. The work done so far is kept. '
+        'Without an answer, work continues by itself when the quota resets: {when}.',
+        (('Wait until the quota resets.', QUOTA_WAIT), ('Raise the limit for this period.', QUOTA_RAISE)),
+        'If the work is not urgent, wait: nothing is lost.'),
     'quarantine': Topic(
         'The version of the project on the branch {branch} is not the one Orkestrator knows.',
         'Someone may have changed it outside Orkestrator. To protect that work nothing is merged into this branch '
@@ -269,10 +277,11 @@ TOPICS = {
 # Written in English, with their own choices, by the code that asks them (storage.py).
 OWN_TEXT = ('storage_changes',)
 # Only a listed choice makes sense: other words would close the question and change nothing.
-ONLY_CHOICES = ('quarantine', 'process_recovery')
+ONLY_CHOICES = ('quarantine', 'process_recovery', 'quota_limit')
 
 DEFAULTS = {'who': 'The AI assistant', 'n': 'several', 'branch': 'of this task', 'program': 'unknown', 'path': 'unknown',
-            'why': 'see the details', 'command': 'unknown', 'step': 'while it was running', 'signin': 'Sign in again in its program.'}
+            'why': 'see the details', 'command': 'unknown', 'step': 'while it was running', 'signin': 'Sign in again in its program.',
+            'usage': 'An AI assistant has reached its usage limit', 'agent': 'this assistant', 'when': 'see ork agents'}
 STEP_WORDS = {'develop': 'while the AI was working on it', 'publish': 'during the automatic checks',
               'review': 'during the review', 'integrate': 'during the merge into the project'}
 
@@ -340,8 +349,10 @@ def earlier_topic(kind, problem):
     return (kind if kind in TOPICS else 'technical_block'), {}
 
 
-def compose(kind, problem, context='', alternatives=None, recommendation='', consequences='', topic=None, values=None):
-    """The fields of a question as the person reads them, with the engine's text kept in ``technical``."""
+def compose(kind, problem, context='', alternatives=None, recommendation='', consequences='', topic=None, values=None,
+            choices=None):
+    """The fields of a question as the person reads them, with the engine's text kept in ``technical``.
+    ``choices``: ((label, action), ...) instead of the ones of the topic."""
     technical = {'problem': problem[:6000], 'context': context[:4000], 'recommendation': recommendation[:2000],
                  'consequences': consequences[:2000]}
     if topic not in TOPICS:
@@ -350,8 +361,8 @@ def compose(kind, problem, context='', alternatives=None, recommendation='', con
     t = TOPICS[topic]
     words = {**DEFAULTS, **{k: ' '.join(str(v).split())[:300] for k, v in (values or {}).items() if v not in (None, '')}}
     what = t.what.format_map(words)
-    lines, details = [what, t.why], [problem, context]
-    choices, suggestion = list(t.choices), t.suggestion
+    lines, details = [what, t.why.format_map(words)], [problem, context]
+    choices, suggestion = list(choices or t.choices), t.suggestion
     if topic == 'agent_stop':
         # The question of the AI is what the person decides about: quoted after the explanation, as it was written.
         lines.append('It asks: ' + without_traceback(problem))
@@ -492,7 +503,7 @@ class Questions:
 
     def ask(self, *, task, recipient, problem, context='', alternatives=None, recommendation='',
             consequences='', blocked=None, kind='decision', phase=None, branch=None, sha=None, category='technical',
-            topic=None, values=None):
+            topic=None, values=None, choices=None):
         """Restituisce (domanda, nuova). Nessun duplicato per problemi invariati.
 
         ``problem`` è il testo tecnico del motore; ``topic`` e ``values`` scelgono il testo per l'utente (TOPICS)."""
@@ -507,7 +518,8 @@ class Questions:
              'phase': phase, 'branch': branch, 'sha': sha, 'status': OPEN, 'answer': None, 'answered_by': None,
              'answered_at': None, 'decision': None, 'fingerprint': fp}
         if kind not in OWN_TEXT:
-            q.update(compose(kind, problem, context, alternatives, recommendation, consequences, topic, values))
+            q.update(compose(kind, problem, context, alternatives, recommendation, consequences, topic, values,
+                             choices))
         self.data['next'] += 1
         self.data['items'].append(q)
         self.save()

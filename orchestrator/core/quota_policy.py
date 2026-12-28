@@ -1,6 +1,6 @@
 """V15A: quota policy for AI subscriptions (warnings, stop limit, fallback agents).
 
-Pure policy, not wired to the engine: the caller passes the usage readings, the configuration,
+Pure policy, used by the engine through ``quota_watch`` (V15): the caller passes the usage readings, the configuration,
 the clock (`now`, epoch seconds), the local time zone (`tz`) and the path of a small JSON state
 file. Nothing here starts processes, reads the user's home or looks at the real clock (except
 the age of a stale lock file, see `_StateLock`).
@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .roles import ROLE_NAMES as ROLES, canonical_keys, canonical_role, two_names
-from .util import write_json
+from .util import pid_alive, write_json
 
 STATE_VERSION = 1
 DEFAULT_WARN_AT = (50, 75)
@@ -75,6 +75,19 @@ class QuotaSettings:
     stop_at_percent: float = None
     author_fallback: str = None
     reviewer_fallback: str = None
+    # V15. Limits of single agents: {agent_id: {'warn_at_percent': (...), 'stop_at_percent': n or None}}.
+    agents: dict = None
+    windows: tuple = ('session', 'week')   # the windows that the limits look at
+    # In autonomous mode: ask also when no fallback can take over, instead of only waiting.
+    ask_without_fallback: bool = False
+
+    def warn_at(self, ids):
+        """Warning thresholds of a pool used by the agents ``ids``: those of each one, put together."""
+        found = [(self.agents or {}).get(aid, {}).get('warn_at_percent', self.warn_at_percent) for aid in ids]
+        return tuple(sorted(set().union(*found))) if found else tuple(self.warn_at_percent)
+
+    def stop_at(self, agent):
+        return (self.agents or {}).get(agent, {}).get('stop_at_percent', self.stop_at_percent)
 
     def fallback(self, role):
         role = canonical_role(role)
@@ -201,11 +214,13 @@ def format_reset(resets_at, now, tz=None):
     """Local time of a reset in English, independent of the system locale: 'Tue 23:00'.
 
     A reset six days or more away also shows the date ('Tue Dec 29 23:00') to avoid confusion
-    with today's weekday.
+    with today's weekday. The days are those of the local clock too: in the week when the clocks go
+    forward, six days are an hour shorter (V4C8B-X05).
     """
-    local = _local(resets_at, tz)
+    local, today = _local(resets_at, tz), _local(now, tz)
     day = _DAYS[local.weekday()]
-    if resets_at - now >= 6 * 86400:
+    if (resets_at - now >= 6 * 86400
+            or local.replace(tzinfo=None) - today.replace(tzinfo=None) >= dt.timedelta(days=6)):
         return f'{day} {_MONTHS[local.month - 1]} {local.day} {local:%H:%M}'
     return f'{day} {local:%H:%M}'
 
@@ -365,9 +380,9 @@ class _StateLock:
     """Exclusive lock beside the state file (O_EXCL works on Linux, macOS and Windows).
 
     Serializes the engine and an answer from the user, so a recorded choice is not
-    overwritten by a concurrent evaluation. A lock left by a crashed process is removed after
-    STALE seconds; if the lock cannot be taken in WAIT seconds the update goes ahead anyway
-    (the policy must never stop the engine).
+    overwritten by a concurrent evaluation. A lock left by a crashed process is removed at once
+    when the process it names has ended (V4C8B-X04), in any case after STALE seconds; if the lock
+    cannot be taken in WAIT seconds the update goes ahead anyway (the policy must never stop the engine).
     """
     STALE = 60
     WAIT = 5
@@ -388,7 +403,7 @@ class _StateLock:
                 return self
             except FileExistsError:
                 with contextlib.suppress(OSError):
-                    if time.time() - self.path.stat().st_mtime > self.STALE:
+                    if self._abandoned():
                         self.path.unlink()
                         continue
             except PermissionError:
@@ -401,6 +416,15 @@ class _StateLock:
             if time.monotonic() >= deadline:
                 return self
             time.sleep(0.02)
+
+    def _abandoned(self):
+        """True if nobody can still hold the lock. An owner that has not written its number yet, or a number
+        that now belongs to another program, is told by the age only."""
+        if abs(time.time() - self.path.stat().st_mtime) > self.STALE:   # also a clock that was moved back
+            return True
+        owner = self.path.read_bytes()
+        # Read twice: the lock may have passed to another process while the first one was looked for.
+        return owner.isdigit() and not pid_alive(int(owner)) and self.path.read_bytes() == owner
 
     def __exit__(self, *exc):
         if self.held:
@@ -494,11 +518,12 @@ def _with_last_readings(state, usage):
             for provider, windows in state['readings'].items()}
 
 
-def _collect_notices(state, usage, warn_at, now, tz, labels):
+def _collect_notices(state, usage, settings, agents, now, tz, labels):
     notices = []
-    if not warn_at:
-        return notices
     for provider in sorted(usage):
+        warn_at = settings.warn_at([aid for aid, pool in agents.items() if pool == provider])
+        if not warn_at:
+            continue
         for window in ('session', 'week'):
             if window not in usage[provider]:
                 continue
@@ -533,7 +558,7 @@ def _decide(role, state, usage, agents, roles, settings, autonomy, now, tz, take
     agent = roles.get(role)
     decision = Decision(role, agent, CONTINUE, agent)
     provider = agents.get(agent)
-    blocking = _blocking(state, usage, provider, settings.stop_at_percent) if provider else []
+    blocking = _blocking(state, usage, provider, settings.stop_at(agent)) if provider else []
     if not blocking:
         return decision
     text, resume = _describe_block(provider, blocking, now, tz, labels)
@@ -544,7 +569,7 @@ def _decide(role, state, usage, agents, roles, settings, autonomy, now, tz, take
     fallback = settings.fallback(role)
     if not (fallback and fallback in agents and fallback != agent and fallback not in taken
             and fallback != roles.get(other)
-            and not _blocking(state, usage, agents[fallback], settings.stop_at_percent)):
+            and not _blocking(state, usage, agents[fallback], settings.stop_at(fallback))):
         fallback = None
 
     def switch_to(target):
@@ -566,11 +591,11 @@ def _decide(role, state, usage, agents, roles, settings, autonomy, now, tz, take
         if choice['choice'] == CHOICE_SWITCH:
             target = choice['agent']
             if (target in agents and target != agent and target not in taken and target != roles.get(other)
-                    and not _blocking(state, usage, agents[target], settings.stop_at_percent)):
+                    and not _blocking(state, usage, agents[target], settings.stop_at(target))):
                 return switch_to(target)
         return wait()
 
-    if autonomy == AUTONOMOUS:
+    if autonomy == AUTONOMOUS and (fallback or not settings.ask_without_fallback):
         return switch_to(fallback) if fallback else wait()
 
     options = []
@@ -602,8 +627,10 @@ def compute(state, *, usage, agents, roles, settings, autonomy=None, now, tz=Non
     roles, _ = canonical_keys(roles)
     _prune(state, now)
     clean = normalize_usage(usage, now)
-    notices = _collect_notices(state, clean, settings.warn_at_percent, now, tz, labels)
-    clean = _with_last_readings(state, clean)
+    clean = {provider: {w: v for w, v in windows.items() if w in settings.windows} for provider, windows in clean.items()}
+    notices = _collect_notices(state, clean, settings, agents, now, tz, labels)
+    clean = {provider: {w: v for w, v in windows.items() if w in settings.windows}
+             for provider, windows in _with_last_readings(state, clean).items()}
     decisions, taken = {}, set()
     for role in ROLES:
         if roles.get(role) is None:

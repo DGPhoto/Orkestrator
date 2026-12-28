@@ -4,6 +4,7 @@ Le credenziali non stanno nella configurazione: solo nomi di variabili d'ambient
 di autenticazione già configurate dagli strumenti (es. `env.set_from_env`).
 """
 import copy
+import dataclasses
 import json
 import math
 import os
@@ -11,7 +12,7 @@ import re
 from pathlib import Path
 
 from .util import OrchestratorError, safe_name
-from . import email_notify, external, modes
+from . import email_notify, external, modes, quota_policy
 from . import storage as _storage
 from .plan import AUTONOMY_LEVELS
 from .roles import AUTHOR, EARLIER_AUTHOR, ROLE_NAMES, canonical_keys, canonical_role, two_names
@@ -106,13 +107,14 @@ DEFAULTS = {
                    'plan_approvers': ['operator'], 'operator_roles': ['operator']},
     'logging': {'max_bytes': 10 * 1024 * 1024, 'keep_archives': None, 'level': 'INFO'},
     'notifications': {'command': None, 'events': ['question', 'service_requires_human', 'safe_mode',
-                                                   'plan_complete', 'budget']},
+                                                   'plan_complete', 'budget', 'quota']},
     'monitoring': {'loop_seconds': 5, 'report_every_seconds': 15},
     'scheduling': {'step_order': ['integrate', 'review', 'publish', 'develop']},
 }
 
 ROOT_FIELD = 'project.json'
-SETTINGS_GROUPS = (*DEFAULTS, 'project', 'repositories', 'agents', 'roles', 'storage', 'autonomy', 'mode')
+SETTINGS_GROUPS = (*DEFAULTS, 'project', 'repositories', 'agents', 'roles', 'storage', 'autonomy', 'mode',
+                   'quota')
 
 AGENT_DEFAULTS = {
     'adapter': 'command', 'command': [], 'model': None, 'model_args': ['--model', '{model}'],
@@ -121,6 +123,11 @@ AGENT_DEFAULTS = {
     'quota': {'backoff_seconds': [900, 1800, 3600, 7200], 'alarm_after_hours': 6},
     'error_patterns': {}, 'cost_limit_usd': None, 'workdir': 'task', 'structured_output': 'auto',
 }
+
+# V15: agent that takes a role while the one in charge is at its usage limit (optional).
+FALLBACKS = {AUTHOR: 'author_fallback', 'reviewer': 'reviewer_fallback'}
+EARLIER_FALLBACK = 'coder_fallback'
+LIMIT_FIELDS = ('warn_at_percent', 'stop_at_percent')      # in the section quota, and in agents.<name>.quota
 
 _ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
 
@@ -226,6 +233,8 @@ def _validate_quota(path, quota, errors):
     delays = quota['backoff_seconds']
     if not isinstance(delays, list) or not all(map(_positive, delays)):
         errors.append(f'{path}.backoff_seconds: a list of positive numbers')
+    _, wrong = quota_policy.parse_settings({k: quota[k] for k in LIMIT_FIELDS if k in quota})
+    errors.extend(path + text.removeprefix('quota') for text in wrong)
 
 
 class ProjectConfig:
@@ -235,6 +244,7 @@ class ProjectConfig:
         self.data = _merge(DEFAULTS, data)
         # V50: `coder` is read as `author`; the file and `raw` stay as they are.
         roles, self.two_authors = canonical_keys(self.data.get('roles'))
+        roles, self.two_fallbacks = canonical_keys(roles, FALLBACKS[AUTHOR], EARLIER_FALLBACK)
         if roles is not None:
             self.data['roles'] = roles
         # V05: senza `storage` nulla cambia; con local/gdrive il remoto è la copia locale dell'istanza.
@@ -262,6 +272,51 @@ class ProjectConfig:
 
     def role_agent(self, role):
         return self.data['roles'].get(canonical_role(role))
+
+    def quota_settings(self, others=None):
+        """The usage limits of the project (V15) as a ``QuotaSettings``, or None when it has none: the work then goes
+        on as in version 3. ``others``: {role: agent} for the roles without a fallback in the settings."""
+        section, roles = self.data.get('quota'), self.data['roles']
+        agents = {}
+        for aid, agent in self.agents.items():
+            found = {k: agent['quota'][k] for k in LIMIT_FIELDS if k in agent['quota']}
+            if found:
+                parsed, _ = quota_policy.parse_settings(found)
+                # With no limits for the whole project, an agent that has its own gets the usual warnings too.
+                agents[aid] = {k: getattr(parsed, k) for k in (LIMIT_FIELDS if section is None else found)}
+        if section is None and not agents:
+            return None
+        parsed, _ = quota_policy.parse_settings({k: section[k] for k in LIMIT_FIELDS if k in section or ()}
+                                                if section is not None else {'warn_at_percent': []})
+        return dataclasses.replace(
+            parsed, agents=agents, windows=('session', 'week') if (section or {}).get('include_session') else ('week',),
+            ask_without_fallback=True,
+            **{field: roles.get(field) or (others or {}).get(role) for role, field in FALLBACKS.items()})
+
+    def _quota_errors(self):
+        """Problems of the section ``quota`` and of the fallbacks (V15)."""
+        errors, roles, section = [], self.data.get('roles') or {}, self.data.get('quota')
+        if section is not None:
+            _, wrong = quota_policy.parse_settings({k: section[k] for k in LIMIT_FIELDS if k in section})
+            errors += wrong
+            if type(section.get('include_session', False)) is not bool:
+                errors.append('quota.include_session: true or false')
+            errors += [f'quota.{k}: this setting belongs to roles: write roles.{k}'
+                       for k in (*FALLBACKS.values(), EARLIER_FALLBACK) if k in section]
+        if self.two_fallbacks:
+            field = FALLBACKS[AUTHOR]
+            errors.append(f'roles.{field}: ' + two_names(f'roles.{field}', f'roles.{EARLIER_FALLBACK}'))
+        given = {field: roles[field] for field in FALLBACKS.values() if roles.get(field) is not None}
+        parsed, wrong = quota_policy.parse_settings(given)
+        if not wrong:
+            wrong, _ = quota_policy.check_roles({r: roles.get(r) for r in ROLE_NAMES}, {aid: aid for aid in self.agents},
+                                                parsed)
+            wrong = [text for text in wrong if text.startswith('quota.')]   # author and reviewer: see ``validate``
+            for role, ability in ((AUTHOR, 'code'), ('reviewer', 'review')):
+                agent = self.agents.get(parsed.fallback(role))
+                if agent and ability not in agent['capabilities']:
+                    errors.append(f'roles.{FALLBACKS[role]}: the agent must have the capability "{ability}"')
+        return errors + ['roles' + text.removeprefix('quota') for text in wrong]
 
     def resolve_human(self, who=None, role_group=None):
         governance = self.data['governance']
@@ -517,6 +572,7 @@ class ProjectConfig:
             if int(a.get('max_sessions', 1)) < 1:
                 errors.append(_problem(f'agents.{aid}.max_sessions', f'agents.{aid}.max_sessions >= 1'))
         roles = d.get('roles') or {}
+        errors.extend(self._quota_errors())
         if self.two_authors:
             errors.append(_problem(f'roles.{AUTHOR} (roles.{EARLIER_AUTHOR}, its earlier name, has a different value: '
                                    f'keep only roles.{AUTHOR})',
@@ -647,7 +703,7 @@ def structure_errors(data):
         if isinstance(default, dict) and key in data:
             need(data[key], dict, key)
     # null is accepted where it always was (it reads as "not set"): project, repositories, roles.
-    for key in ('project', 'repositories', 'roles'):
+    for key in ('project', 'repositories', 'roles', 'quota'):
         if data.get(key) is not None:
             need(data[key], dict, key)
     if 'agents' in data:

@@ -31,12 +31,14 @@ from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, Se
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
                    priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
 from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, Questions, asked, assistant,
-                        resolve)
+                        QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
 from .procs import (CommandNotFound, ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
+from .quota_watch import QuotaWatch
 from .reports import dashboard_html, progress_md, write_tolerant
 from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
                        TEMPORARILY_UNAVAILABLE, Services)
 from .storage import Storage, StorageError, parse_choice
+from .roles import canonical_role
 from .state import (BLOCKED_DEPENDENCY, BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, PENDING, READY,
                     RUNNING_STATUS, STEP_DEVELOP, STEP_INTEGRATE, STEP_PUBLISH, STEP_REVIEW, SUSPENDED,
                     SVC_DEGRADED, SVC_IDLE, SVC_PAUSED, SVC_RUNNING, SVC_SAFE_MODE, SVC_STOPPED,
@@ -98,6 +100,7 @@ class Service:
         self.echo = echo
         self._load()  # provvisorio: `acquire` rilegge tutto con il lock in mano
         self.inline = inline
+        self._step = threading.local()  # roles of the step that runs in this thread (V15)
         self.jobs = {}
         self.lock = threading.RLock()
         self.cancel_all = threading.Event()
@@ -147,6 +150,7 @@ class Service:
         self.pipeline = Pipeline(self)
         self.mail = EmailNotices(self)       # V53: inactive without notifications.email
         self.log.listeners.append(self.mail.listen)
+        self.quota = QuotaWatch(self)        # V15: inactive without usage limits in project.json
         # V05: inattivo senza `storage` in project.json. The way to find Google Drive belongs to this
         # computer, not to the project: a second read keeps it.
         self.storage = Storage(self, getattr(getattr(self, 'storage', None), 'detector', None))
@@ -255,6 +259,12 @@ class Service:
 
     def stop_requested(self):
         return self.stopping or self.cancel_all.is_set()
+
+    def role_agent(self, role):
+        """Agent that has ``role`` now (V15): the one in the settings, or its fallback while it is at its usage limit.
+        A step keeps until its end the agents it started with."""
+        roles = getattr(self._step, 'roles', None) or self.quota.roles()
+        return roles[canonical_role(role)]
 
     def adapter(self, agent_id):
         if agent_id not in self._adapters:
@@ -874,15 +884,20 @@ class Service:
         if old.data['logging'] != lc:
             self.log.max_bytes, self.log.keep_archives = lc.get('max_bytes'), lc.get('keep_archives')
             self.log.min_level = LEVELS.get(lc.get('level'), LEVELS['INFO'])
+        self.quota.due = 0.0
         self.release_agents(replaced)
         self._requeue_waiting(roles_changed or bool(replaced))
         self._reroute_questions()
         self.save_svc()
 
+    def agents_in_charge(self):
+        """Agents with a role in the settings, as a fallback too, or because of a usage limit (V15)."""
+        return {aid for aid in (*self.config.data['roles'].values(), *self.quota.roles().values()) if aid}
+
     def release_agents(self, replaced=()):
         """Forget what was waiting for an agent that is no longer in charge. Also at start: the settings may have
         changed while Orkestrator was stopped. The usage limit of an agent still listed is kept: it is still true."""
-        active = set(self.config.data['roles'].values()) - set(replaced)
+        active = self.agents_in_charge() - set(replaced)
         for q in self.questions.items(OPEN):
             sid = q.get('service')
             if sid and not sid.startswith('network:') and sid not in active:
@@ -1083,7 +1098,9 @@ class Service:
             else:
                 if self.storage.ready:
                     self.storage.sync()
-                if self._reload_config():
+                settled = self._reload_config()
+                self.quota.check()
+                if settled:
                     if self.settle_mode():
                         self.mode_notes()
                     self.dispatch()
@@ -1326,7 +1343,7 @@ class Service:
         ``probe=False``: only a wait already recorded, no question to the AI service."""
         if step != STEP_DEVELOP or (s or {}).get('protocol_recovery') is not None:
             return None
-        agent = self.config.role_agent(AGENT_STEPS[step])
+        agent = self.role_agent(AGENT_STEPS[step])
         minimum = (self.config.agents[agent].get('quota') or {}).get('min_remaining_percent')
         if not minimum:
             return None
@@ -1411,9 +1428,9 @@ class Service:
             pending_review = {x['id'] for x in states.values() if x.get('step') in (STEP_PUBLISH, STEP_REVIEW)
                               and x.get('status') not in (DONE, SUSPENDED) and not self._parked(self.task(x['id']))}
             pending_review.update(j.tid for j in self.jobs.values() if j.step in (STEP_DEVELOP, STEP_PUBLISH, STEP_REVIEW))
-            reviewer = self.config.role_agent('reviewer')
+            reviewer = self.role_agent('reviewer')
             if (unverified is None and len(pending_review) >= workers.get('max_unreviewed_candidates', 1)
-                    and not self.services.usable(reviewer)):
+                    and (not self.services.usable(reviewer) or self.quota.hold(reviewer))):
                 return Hold(WAITING_SERVICE, 'too many candidates waiting for a review',
                             f"waits: {', '.join(sorted(pending_review))} must be reviewed first and {reviewer} is not available")
         # conflitti con i task attivi (avviati e non completati), salvo dipendenza esplicita
@@ -1447,6 +1464,11 @@ class Service:
                        REQUIRES_HUMAN: 'needs your attention, see the open questions',
                        }.get(self.services.get(agent)['status'], 'is not available')
                 return Hold(WAITING_SERVICE, f'{agent} {self.services.status(agent)}', f'waits: {agent} {why}')
+            held = self.quota.hold(agent)
+            if held:
+                return Hold(WAITING_SERVICE, f'{agent}: usage limit of the project reached',
+                            f'waits: {agent} has reached the usage limit set for this project; its quota resets '
+                            f'{self.quota.when(held)}')
             if agent_lane:
                 return agent_lane
             limit = self._budget(step)
@@ -1476,6 +1498,7 @@ class Service:
         job = Job(tid, step, task, s, self.clock.monotonic(), threading.Event(), agent=agent)
         job.extra['service_generations'] = {sid: self.services.get(sid).get('generation', 0)
                                             for sid in (agent, f"network:{task['repository']}") if sid}
+        job.extra['roles'] = self.quota.roles()
         self.jobs[tid] = job
         self.log.info('SCHEDULER', f'{tid}: step {step} started' + (f' with {agent}' if agent else ''), task=tid, agent=agent, event='step_start',
                       step='acquire' if self._acquires(job) else step)
@@ -1489,6 +1512,7 @@ class Service:
         cancel = job.cancel
         if self.cancel_all.is_set():
             cancel.set()
+        self._step.roles = job.extra.get('roles')
         try:
             with process_scope(self.process_registry, job.tid, cancel):
                 self.pipeline.run_step(job.task, job.state, job.step, cancel)
@@ -1502,6 +1526,8 @@ class Service:
         except Exception as ex:  # nessun errore di un passo diventa un arresto del coordinatore
             job.outcome = ('unexpected', ex)
             job.extra['traceback'] = traceback.format_exc()
+        finally:
+            self._step.roles = None  # without threads the next step runs in this one
         if job.outcome[0] not in ('ok', 'interrupted') and self._disk_error(job.outcome[1]):
             job.outcome = ('disk_full', job.outcome[1])
 
@@ -1514,6 +1540,8 @@ class Service:
             if job.outcome is None:
                 continue
             del self.jobs[tid]
+            if job.agent:
+                self.quota.due = 0.0  # it has just used some of its quota: look before the next step
             if job.outcome[0] == 'disk_full':
                 self._disk_retry = self.clock.now() + diskspace.RETRY_SECONDS
             self.apply_outcome(job)
@@ -1677,6 +1705,17 @@ class Service:
         """One line in the log window for a question about the whole project."""
         self.log.warn('QUESTIONS', f"{q['id']}: question recorded for {q['recipient']}", event='question_open', **self.shown(q))
 
+    def ask_quota(self, decision, usage, when, choices, about):
+        """The question about an agent at the usage limit of the project (V15, see ``QuotaWatch``)."""
+        q, new = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='quota_limit',
+                                    topic='quota_limit', problem=decision.message, choices=choices,
+                                    values={'usage': usage, 'agent': decision.agent, 'when': when}, category='technical')
+        q['quota'] = about
+        self.questions.save()
+        if new:
+            self.announce(q)
+            self.notify('question', f"q:{q['id']}", f"{q['id']}: {q['summary']} See the choices with: ork questions")
+
     # ------------------------------------------------------------------ stato generale
     def update_status(self):
         prev = self.svc.get('status')
@@ -1758,14 +1797,14 @@ class Service:
 
     def used_services(self):
         """State of the agents that have a role, and of the network. The others hold nothing back."""
-        idle = self.config.agents.keys() - set(self.config.data['roles'].values())
+        idle = self.config.agents.keys() - self.agents_in_charge()
         return [s for sid, s in self.services.data.items() if sid not in idle]
 
     def service_wait(self, states, remaining):
         """(status, reason) while tasks wait for a service: a usage limit, or something that is not a limit."""
         waits = {s['status'] for s in self.used_services() if s['status'] in WAITING}
         limited = waits & {WAITING_QUOTA, WAITING_RATE_LIMIT}
-        if limited or any((states.get(t['id']) or {}).get('development_wait') for t in remaining):
+        if limited or self.quota.holding or any((states.get(t['id']) or {}).get('development_wait') for t in remaining):
             return SVC_WAITING_QUOTA, 'waiting for the usage limit of an AI service to end'
         if self.svc.get('quarantined'):
             return SVC_WAITING_HUMAN, 'a branch of the project must be checked'
@@ -2097,6 +2136,11 @@ class Service:
             return {'ok': False, 'error': 'An earlier answer is still being saved: restart'}
         if action == ACCEPT:
             return self.accept_branch(q, who)
+        if action in (QUOTA_SWITCH, QUOTA_WAIT, QUOTA_RAISE):
+            # First: after a crash the request is read again, and a choice already saved is not changed.
+            refused = self.quota.answer(q, action)
+            if refused:
+                return {'ok': False, 'error': refused}
         self.store.put('answer-journal.json', {'who': who, 'args': a})
         result = self.replay_answer()
         if self.svc.get('answer_journal_error'):

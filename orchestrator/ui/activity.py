@@ -62,6 +62,11 @@ CATALOG = {
     'published': ('OK', 'Changes were submitted for review.'),
     'quarantine': ('ERROR', 'Work was isolated for safety. Please check the open questions.'),
     'question_open': ('QUESTION', 'Orkestrator needs your answer.'),
+    'quota_record': ('WARN', 'The record of the AI usage limits is not available.'),
+    'quota_resumed': ('OK', 'The AI assistant can be used again.'),
+    'quota_switch': ('WARN', 'Another AI assistant took over, because of a usage limit.'),
+    'quota_wait': ('WARN', 'An AI assistant is at its usage limit. Work continues when its quota resets.'),
+    'quota_warning': ('WARN', 'An AI assistant has used a large part of its quota.'),
     'recovered': ('WARN', 'Interrupted work was recovered.'),
     'redevelop_applied': ('INFO', 'Another round of changes was scheduled.'),
     'redevelop_skipped': ('WARN', 'The requested changes are still pending.'),
@@ -281,7 +286,7 @@ def describe(record, tz=None, word='task'):
             n = int(count.group(1))
             phrase = (f'The files in the project folder ({n}) were saved as the first version.' if n
                       else 'The project folder is empty: the project starts from zero.')
-    elif event in ('config_reload_rejected', 'mode_note', 'email_failed'):
+    elif event in ('config_reload_rejected', 'mode_note', 'email_failed') or event.startswith('quota_'):
         phrase = str(data.get('summary') or phrase)
     elif event == 'step_start':
         phrase = {

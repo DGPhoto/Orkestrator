@@ -26,6 +26,7 @@ from pathlib import Path
 
 from .history import _safe_text as hide_secrets    # the common filter: names, headers, addresses, known tokens
 from .plan import AUTONOMY_LEVELS, autonomy_role, priority_rank, task_approvals
+from .quota_watch import state_lines, waiting_until
 from .state import TASK_STATES
 
 SCHEMA = 1
@@ -818,6 +819,9 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
                        'renews': None if status in (None, 'AVAILABLE') else local_time(when, tz),
                        'level': 'OK' if status in (None, 'AVAILABLE') else 'ERROR' if status == 'REQUIRES_HUMAN' else 'WARN'})
 
+    quotas += [{'service': clean(label, 80, one_line=True), 'state': clean(text, 300, one_line=True), 'renews': None,
+                'level': level} for label, text, level in state_lines(svc.get('quota') or {}, now, tz)]      # V15
+
     order = sorted(range(len(tasks)), key=lambda i: _priority_key(plan, tasks[i]))
     next_up = [{'id': out_tasks[i]['id'], 'title': out_tasks[i]['title']} for i in order
                if out_tasks[i]['phase'] == NOT_STARTED][:NEXT_UP]
@@ -850,6 +854,7 @@ def _summary(model, states, svc, services, now, reader, worked, partial, eta):
         if svc.get('status') == 'WAITING_QUOTA':        # nothing goes on before the first service is back
             whens = [_epoch(sv.get('next_attempt') if sv.get('next_attempt') is not None else sv.get('until'))
                      for sv in services.values() if isinstance(sv, dict) and sv.get('status') == 'WAITING_QUOTA']
+            whens += waiting_until(svc.get('quota'), now)
             until = min((w for w in whens if w is not None), default=None)
         estimate = eta(eta_seconds(ended, g['total'] - g['done'], now, min([*signs, *ended], default=None) if signs else None,
                                    until), model['engine']['state'] in ('running', 'starting'))

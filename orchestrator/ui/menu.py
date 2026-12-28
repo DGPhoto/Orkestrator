@@ -43,6 +43,9 @@ REPORTS = (
     ('P', 'Progress', 'Show the whole project on one screen, with the time still needed.', 'do_progress'),
     ('R', 'Report', 'Save a report of the plan, point by point, to read or to share.', 'do_report'),
 )
+# Shown after the reports (V15).
+AGENTS = ('A', 'AI assistants', 'Show who writes and who checks, and how much of their quota is used. Change it here.',
+          'do_agents')
 # Shown only when there is something to switch to (V14).
 SWITCH = ('S', 'Switch project', 'Choose another project for this menu. The others keep working.', 'do_switch')
 WITHOUT_PROJECT = ('do_switch', 'do_new_project', 'do_check')      # they work also when no project is chosen
@@ -384,10 +387,11 @@ class Menu:
                 return
             if not choice:
                 continue  # Enter alone, for example "to go on" after a choice: only the menu again (V28, V4UX-13)
-            item = next((i for i in (*ITEMS, *REPORTS, SWITCH) if i[0] == choice.upper()), None)
+            item = next((i for i in (*ITEMS, *REPORTS, AGENTS, SWITCH) if i[0] == choice.upper()), None)
             if item is None:
                 self.say(f'"{one_line(choice, 40)}" is not a choice. Type one of the numbers from 0 to 9, or H '
-                         'for the history, P for the progress, R for a report, then press Enter.', 'ERROR')
+                         'for the history, P for the progress, R for a report, A for the AI assistants, then press '
+                         'Enter.', 'ERROR')
                 continue
             self.say('')
             self.say(f'{item[1]}: {item[2]}')
@@ -427,11 +431,14 @@ class Menu:
             (questions, approvals), _ = waiting_for_you(instance)
             n = len(questions) + len(approvals)
             count = f' ({n})'
+            for text, level in commands.quota_lines(instance, self.ctx):
+                self.say(text, level)
         for key, title, *_ in ITEMS:
             label = title + (count if key == '4' else '')
             if key == '0':
                 for letter, name, *_ in REPORTS:
                     self.say(f'  {letter}) {name}')
+                self.say(f'  {AGENTS[0]}) {AGENTS[1]}')
             if key == '0' and any(not same_folder(path, instance) for _, path in known):
                 self.say(f'  {SWITCH[0]}) {SWITCH[1]}')
             self.say(f'  {key}) {label}', 'QUESTION' if key == '4' and count not in ('', ' (0)') else None)
@@ -526,6 +533,10 @@ class Menu:
         now = self.read('Type O to open it when it is ready, or press Enter only to save it: ')
         return commands.cmd_report(self.args(all=False, format=kind, out=None, open=now.upper() == 'O'), self.ctx)
 
+    def do_agents(self):
+        from . import agents
+        return agents.menu(self, self.project())
+
     def do_project(self):
         from . import emails
         instance = self.project()
@@ -566,6 +577,9 @@ class Menu:
             self.say(f"AI assistant that {'writes the code' if coding else 'does the work'}: {assistant_name(cfg, roles['author'])}")
         if roles.get('reviewer'):
             self.say(f"AI assistant that checks the {'code' if coding else 'work'}: {assistant_name(cfg, roles['reviewer'])}")
+        from . import agents
+        for line in agents.settings_lines(cfg):
+            self.say(line)
         steps = [check_text(s) for s in cfg.data['validation']['steps'] if isinstance(s, dict)]
         self.say('Automatic checks: ' + ('; '.join(steps) or 'none'))
         storage = cfg.data.get('storage') or {}
