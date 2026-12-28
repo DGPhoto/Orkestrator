@@ -7,15 +7,23 @@ import copy
 import json
 import re
 
-from ..core.config import (EARLIER_FALLBACK, FALLBACKS, SESSION_FILE, STRUCTURE_ERRORS, ConfigError, load_config,
-                           room_for, session_record)
+from ..core.config import (EARLIER_FALLBACK, FALLBACKS, SECOND_MODES, SECOND_OFF, SECOND_ON_DEMAND, SECOND_ON_QUOTA,
+                           SECOND_SAMPLED, SESSION_FILE, STRUCTURE_ERRORS, ConfigError, load_config, room_for,
+                           session_record)
+from ..core.questions import assistant
 from ..core.roles import AUTHOR, EARLIER_AUTHOR
 from ..core.util import write_json
 from . import projects, sessions, updates
 from .commands import Stop, computer_reason, engine_state, find_instance, settings_problem
 
 PROJECT_OPTIONS = ('autonomy', 'authors', 'author', 'reviewer', 'validation', 'warn_at', 'stop_at', 'session_limits',
-                   'authors_pool', 'reviewers_pool', 'balancing')
+                   'authors_pool', 'reviewers_pool', 'balancing', 'second_review', 'second_reviewer', 'second_percent',
+                   'second_on_quota')
+SECOND_FIELDS = {'second_review': 'second_mode', 'second_reviewer': 'second_reviewer', 'second_percent': 'second_percent',
+                 'second_on_quota': 'second_on_quota'}      # V36: option -> name in the section review
+SECOND_TEXT = {'off': 'never', 'always': 'for every task',
+               'when_same_llm': 'when the author and the first reviewer use the same AI',
+               'sampled': 'for a part of the tasks', 'on_demand': 'only when you ask, with: ork review again TASK'}
 POOLS = {AUTHOR: 'authors_pool', 'reviewer': 'reviewers_pool'}     # V35: several assistants for one role
 NONE = 'none'       # typed to take a fallback away
 OFF, USUAL = 'off', 'default'       # typed for a limit
@@ -41,6 +49,7 @@ def add_options(sp):
     sp.add_argument('--session-limits', choices=('on', 'off'),
                     help='use the warnings and the limit also for the quota of a few hours, not only for the weekly one')
     add_sharing_options(sp)
+    add_second_options(sp)
     sp.add_argument('--auto-update', choices=('on', 'off'), help='install the new versions automatically, or not')
     sp.add_argument('--update-channel', choices=('stable', 'preview'),
                     help='which versions: only finished ones, or also previews')
@@ -66,6 +75,103 @@ def add_sharing_options(sp):
                     help='AI assistants that can write the code, the first one first (one name: only that one)')
     sp.add_argument('--reviewers-pool', metavar='A,B',
                     help='AI assistants that can check the code; nobody checks a change that it wrote')
+
+
+def _word(text):
+    return text.strip().lower().replace('-', '_')
+
+
+def add_second_options(sp, programs=None):
+    """Also for ``ork new-project`` (V36), where an assistant is one of ``programs``."""
+    sp.add_argument('--second-review', type=_word, choices=SECOND_MODES,
+                    help='when another AI must approve the work too, before it is merged: off (used without this option); '
+                         'always; when_same_llm: if the author and the reviewer use the same AI; sampled: for a part of the '
+                         'tasks; on_demand: only with ork review again')
+    sp.add_argument('--second-reviewer', metavar='ASSISTANT', choices=programs,
+                    help='AI assistant for the second review: not the same AI as the author')
+    sp.add_argument('--second-percent', metavar='N', help='with sampled: percentage of the tasks (without it: 25)')
+    sp.add_argument('--second-on-quota', choices=SECOND_ON_QUOTA,
+                    help='when the second reviewer is at its usage limit: wait for it, or skip its review; a review that is '
+                         'skipped is always shown')
+
+
+def second_typed(a):
+    """What was typed about the second review; the rest is left out."""
+    wanted = {k: getattr(a, k) for k in SECOND_FIELDS if getattr(a, k, None) is not None}
+    if 'second_percent' in wanted:
+        wanted['second_percent'] = _percent(wanted['second_percent'], '--second-percent')
+    return wanted
+
+
+def second_text(second):
+    """The second review of the settings, for a person."""
+    text = SECOND_TEXT[second.mode]
+    if second.mode == SECOND_SAMPLED:
+        text += f' ({second.percent:g}%)'
+    if second.mode != SECOND_OFF:
+        text += (f', by {second.agent}' if second.agent else '') + '. At its usage limit: ' + (
+            'the work waits for it' if second.on_quota == 'wait' else 'its review is skipped')
+    return text
+
+
+def change_second(ctx, raw, wanted):
+    """Write the second review in ``raw`` (project.json). Without a name, an assistant of another AI is found."""
+    review, agents, roles = dict(raw.get('review') or {}), raw.setdefault('agents', {}), raw.get('roles') or {}
+    review.update({field: wanted[k] for k, field in SECOND_FIELDS.items() if k in wanted and k != 'second_reviewer'})
+    mode, typed, now = review.get('second_mode', SECOND_OFF), wanted.get('second_reviewer'), review.get('second_reviewer')
+    if typed == NONE:
+        review.pop('second_reviewer', None)
+        now = typed = None
+    author = (_listed(roles.get(_role_key(roles))) or [None])[0]
+    taken = [aid for key, value in roles.items() for aid in _listed(value)]
+
+    def ai(aid):
+        return assistant(aid, agents.get(aid))['who']
+    if typed:
+        found = _find_agent(ctx, agents, 'reviewer', typed, now, taken)
+        if found in taken:
+            raise Stop(f'"{found}" already has another job in this project. Choose another assistant for the second review, or '
+                       'add one with: ork agents add')
+        if ai(found) == ai(author):
+            raise Stop(f'"{found}" uses the same AI as the author, "{author}": its review would not be independent. Choose an '
+                       'assistant of another AI.')
+        review['second_reviewer'] = found
+    elif mode != SECOND_OFF and not now:
+        review['second_reviewer'] = _another_ai(ctx, agents, taken, ai, author)
+        if review['second_reviewer'] is None:
+            review.pop('second_reviewer')
+            if mode != SECOND_ON_DEMAND:
+                raise Stop('A second review needs an AI assistant of another AI than the author, and none was found on this '
+                           'computer. Install one, sign in once, then try again.', 1)
+    raw['review'] = review
+
+
+def check_second(raw):
+    """A change of the other jobs must leave the second reviewer free, and of another AI than the author."""
+    review, agents, roles = raw.get('review') or {}, raw.get('agents') or {}, raw.get('roles') or {}
+    second = review.get('second_reviewer')
+    if review.get('second_mode', SECOND_OFF) == SECOND_OFF or second not in agents:
+        return
+    writers = [*_listed(roles.get(_role_key(roles))), *_listed(roles.get(FALLBACKS[AUTHOR]))]
+    same = next((aid for aid in writers if aid in agents and aid != second
+                 and assistant(aid, agents[aid])['who'] == assistant(second, agents[second])['who']), None)
+    if same or second in [aid for value in roles.values() for aid in _listed(value)]:
+        why = f'"{same}" would write the work with the same AI' if same else 'it would have two jobs'
+        raise Stop(f'"{second}" gives the second review, and {why}. Choose another one with --second-reviewer, or turn the '
+                   'second review off with --second-review off, in the same command.')
+
+
+def _another_ai(ctx, agents, taken, ai, author):
+    """An assistant that can review and is not the AI of the author, added if its program is here. None: there is none."""
+    from .wizard import AGENT_ORDER
+    for aid, agent in agents.items():
+        if aid not in taken and isinstance(agent, dict) and _fits(agent, 'reviewer') and ai(aid) != ai(author) \
+                and ctx.which(str((agent.get('command') or [''])[0])):
+            return aid
+    for cli in AGENT_ORDER:
+        if cli != program_of(agents.get(author)) and ctx.which(cli):
+            return _find_agent(ctx, agents, 'reviewer', cli, None, taken)
+    return None
 
 
 def names_typed(text, option):
@@ -319,6 +425,8 @@ def _values(cfg):
             'session_limits': 'on' if settings and 'session' in settings.windows else 'off',
             **{field: ', '.join(cfg.pools[role]) if len(cfg.pools[role]) > 1 else NONE for role, field in POOLS.items()},
             'balancing': (data.get('quota') or {}).get('balancing', 'off'),
+            'second_review': cfg.second_review.mode, 'second_reviewer': cfg.second_review.agent or NONE,
+            'second_percent': cfg.second_review.percent, 'second_on_quota': cfg.second_review.on_quota,
             **{f'limits of {aid}': text for aid, text in own.items() if text}}
 
 
@@ -330,7 +438,7 @@ def change_project(ctx, instance, wanted, confirm=None):
     """Write in project.json the settings in ``wanted`` ({'autonomy', 'authors', 'author', 'reviewer',
     'validation' (a list of words), 'author_fallback', 'reviewer_fallback', and 'warn_at', 'stop_at',
     'session_limits' for the assistant 'agent' or for all, and 'authors_pool', 'reviewers_pool' (lists of names),
-    'balancing' (V35)}). Returns {name: [before, after]} of what changed, {} for
+    'balancing' (V35), and 'second_review', 'second_reviewer', 'second_percent', 'second_on_quota' (V36)}). Returns {name: [before, after]} of what changed, {} for
     nothing.
 
     A setting given here also takes the place of the same option of the session in progress. ``confirm``:
@@ -352,6 +460,9 @@ def change_project(ctx, instance, wanted, confirm=None):
             change_limits(new, wanted, wanted.get('agent'))
         if wanted.get('balancing'):
             change_balancing(new, wanted['balancing'])
+        if any(k in wanted for k in SECOND_FIELDS):
+            change_second(ctx, new, wanted)
+        check_second(new)
         if wanted.get('authors') is not None:
             new['workers'] = {**new.get('workers', {}), 'development': wanted['authors']}
         if wanted.get('authors') is not None or wanted.get('author') or wanted.get('authors_pool'):
@@ -424,6 +535,12 @@ def tell(ctx, instance, changes):
                 'reviewers_pool': _pool_text('checks the work', value),
                 'balancing': 'each new step goes to the assistant with the most weekly quota to spare' if value == 'on'
                 else 'the work is not shared according to the quota: the first assistant of each role does it',
+                'second_review': f'a second review by another AI: {SECOND_TEXT.get(str(value), value)}',
+                'second_reviewer': 'no assistant is chosen for the second review' if value == NONE
+                else f'the second review is done by {value}',
+                'second_percent': f'part of the tasks with a second review: {value}%',
+                'second_on_quota': 'when the second reviewer is at its usage limit, ' + (
+                    'the work waits for it' if value == 'wait' else 'its review is skipped, and this is always shown'),
                 'session_limits': 'the limits are used ' + ('also for the quota of a few hours' if value == 'on'
                                                              else 'only for the weekly quota'),
                 }.get(name) or (name.startswith('limits of ') and f'{name}: {value}') or None
@@ -462,6 +579,7 @@ def cmd_settings(a, ctx):
         wanted['session_limits'] = a.session_limits
     if a.balancing is not None:
         wanted['balancing'] = a.balancing
+    wanted.update(second_typed(a))
     wanted.update({POOLS[role]: names for role, names in pools_typed(a).items()})
     updating = a.auto_update is not None or a.update_channel is not None
     if a.authors is not None and not 1 <= a.authors <= sessions.MAX_AUTHORS:

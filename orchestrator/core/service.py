@@ -21,12 +21,12 @@ from ..adapters import make_adapter
 from ..adapters.provider_limits import describe, quota_pool
 from . import diskspace
 from . import external, modes
-from .config import ConfigError, ReloadBlocked, load_config
+from .config import SECOND_OFF, ConfigError, ReloadBlocked, load_config
 from .diskspace import is_disk_full
 from .email_notify import EmailNotices
 from .eventlog import LEVELS, EventLog, read_events
 from .gitops import GitError, IntegrityError, StopRequested
-from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
+from .pipeline import (STEP_AUDIT, BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
                    priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
@@ -51,9 +51,10 @@ from .util import (Clock, LockBusy, OrchestratorError, ProcessLock, iso, pid_ali
 
 EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
 CARRIED_OUT = '.carried-out.json'  # end of the name of a stop carried out that no saved state records (V43)
-AGENT_STEPS = {STEP_DEVELOP: 'author', STEP_REVIEW: 'reviewer'}
+AGENT_STEPS = {STEP_DEVELOP: 'author', STEP_REVIEW: 'reviewer', STEP_AUDIT: 'reviewer'}
+REVIEWS = (STEP_REVIEW, STEP_AUDIT)
 SECONDS_KEY = {STEP_DEVELOP: 'development_seconds', STEP_PUBLISH: 'validation_seconds',
-               STEP_REVIEW: 'review_seconds', STEP_INTEGRATE: 'integration_seconds'}
+               STEP_REVIEW: 'review_seconds', STEP_INTEGRATE: 'integration_seconds', STEP_AUDIT: 'review_seconds'}
 
 
 class InstanceBusy(OrchestratorError):
@@ -118,12 +119,15 @@ class BalancedQuota(QuotaWatch):
 
     ``state/service.json``, under ``balancing``: ``{'leads': {role: agent}, 'agents': quota_policy.standings(...),
     'chosen': {role: {'agent', 'task', 'text', 'at'}}}``. In the state of a task, ``balance``: ``{'author': who keeps
-    it, 'authors': [who worked on it], 'reviewer': the last one}``."""
+    it, 'authors': [who worked on it], 'reviewer': the last one}``.
+
+    V36: the agent of the second review has no role, so its limits have no question and no fallback. It gets the same
+    warnings, and ``second_quota`` in ``state/service.json`` says until when it may not start: ``{agent: time}``."""
 
     def __init__(self, service):
         super().__init__(service)
         self.real, self.service = service, _LeadView(service, self)
-        self._seen, self._fresh, self._members = None, {}, {}
+        self._seen, self._fresh, self._members, self._got = None, {}, {}, {}
 
     @property
     def on(self):
@@ -150,19 +154,55 @@ class BalancedQuota(QuotaWatch):
 
     def view(self):
         cfg = self.real.config
-        if not cfg.balancing:
+        second = cfg.second_review
+        second = second.agent if second.mode != SECOND_OFF else None
+        if not cfg.balancing and not second:
             return cfg
         leads = self.leads()
+        others = {**({f'shared_{aid}': aid for aid in self.members()} if cfg.balancing else {}),
+                  **({'second_review': second} if second else {})}
         if self._seen is None or self._seen[0] is not cfg or self._seen[1] != leads:
             changed = copy.copy(cfg)
             # The others have a job too: they are never proposed as a reserve.
-            changed.data = {**cfg.data, 'roles': {**cfg.data['roles'], **{f'shared_{aid}': aid for aid in self.members()},
-                                                  **leads}}
+            changed.data = {**cfg.data, 'roles': {**cfg.data['roles'], **others, **leads}}
             self._seen = (cfg, leads, changed)
         return self._seen[2]
 
     # --- one look
     def check(self):
+        now, before, self._got = self.real.clock.now(), dict(self.record.get('pools') or {}), {}
+        look = now >= self.due
+        self._check_roles()
+        if look:
+            self._check_second(now, before)
+
+    def _check_second(self, now, before):
+        """The limits of the agents that review a second time (V36), after the look at the roles."""
+        svc, cfg = self.real, self.real.config
+        settings = cfg.quota_settings()
+        agents = {} if settings is None else {
+            aid: quota_pool(aid, cfg.agents[aid], cfg.data['env']) for aid in sorted(svc.second_agents())}
+        if not agents:
+            svc.svc.pop('second_quota', None)
+            return
+        if self._work_left():
+            self._got.update(super()._read({aid: pool for aid, pool in agents.items() if pool not in self._got}))
+        usage = {pool: self._got[pool] for pool in agents.values() if pool in self._got}
+        labels = pool_labels(agents, cfg.agents)
+        result = quota_policy.evaluate(self.path, usage=usage, agents=agents, roles={}, settings=settings, now=now,
+                                       tz=self.tz, labels=labels)
+        record = svc.svc['quota'] = dict(self.record)
+        pools = record.get('pools') or {}
+        record['pools'] = {**before, **pools}  # the last reading of a service that did not answer now
+        record['pools'] = {**super()._pools(usage, agents, labels, settings, now), **pools}
+        if not result.state_read:
+            return  # what was decided before stays in force
+        self._warn(result.notices, now)
+        table = quota_policy.standings(quota_policy.load_state(self.path), usage, agents, settings, now)
+        svc.svc['second_quota'] = held = {aid: s['limit_until'] for aid, s in table.items() if s['limit_until']}
+        self.due = min([self.due, *(t for t in held.values() if t > now)])
+
+    def _check_roles(self):
         svc, cfg, self._fresh, self._members = self.real, self.real.config, {}, {}
         if not self.on:
             svc.svc.pop('balancing', None)
@@ -197,7 +237,12 @@ class BalancedQuota(QuotaWatch):
 
     def _read(self, agents):
         new = {aid: pool for aid, pool in agents.items() if pool not in self._fresh}
-        return {**{pool: self._fresh[pool] for pool in agents.values() if pool in self._fresh}, **super()._read(new)}
+        out = {**{pool: self._fresh[pool] for pool in agents.values() if pool in self._fresh}, **super()._read(new)}
+        self._got.update(out)
+        return out
+
+    def _work_left(self):
+        return super()._work_left() or any(t.get('audit_request') for t in self.real.store.tasks().values())
 
     def _pools(self, usage, agents, labels, settings, now):
         agents = {**self._members, **agents}
@@ -224,11 +269,21 @@ class BalancedQuota(QuotaWatch):
         until = (self.table.get(agent) or {}).get('limit_until') if self.on and held is None else None
         if until and until > self.real.clock.now():
             return {'action': quota_policy.WAIT, 'agent': agent, 'until': until}
-        return held
+        until = self._second_held().get(agent) if held is None else None
+        return {'action': quota_policy.WAIT, 'agent': agent, 'until': until} if until else held
+
+    def _second_held(self):
+        found, now = self.real.svc.get('second_quota'), self.real.clock.now()
+        return {aid: t for aid, t in (found if isinstance(found, dict) else {}).items() if t > now}
+
+    def over(self, agent):
+        """``agent`` cannot start because of its quota, for a limit of the project or of the service itself."""
+        return self.hold(agent) is not None or ((self.real.services.data.get(agent) or {}).get('status') == WAITING_QUOTA
+                                                and not self.real.services.usable(agent))
 
     @property
     def holding(self):
-        return super().holding or self.on and any(map(self.hold, self.members()))
+        return super().holding or bool(self._second_held()) or self.on and any(map(self.hold, self.members()))
 
     # --- who gets a step
     def team(self, task, s, step):
@@ -1104,9 +1159,22 @@ class Service:
         self.save_svc()
 
     def agents_in_charge(self):
-        """Agents with a role in the settings, as a fallback too, because of a usage limit (V15) or shared (V35)."""
+        """Agents with a role in the settings, as a fallback too, because of a usage limit (V15), shared (V35), or for a
+        second review (V36)."""
         return {aid for aid in (*self.config.data['roles'].values(), *self.quota.roles().values(),
-                                *(self.quota.members() if self.config.balancing else ())) if aid}
+                                *(self.quota.members() if self.config.balancing else ()), *self.second_agents()) if aid}
+
+    def second_agents(self):
+        """Agents that review a second time: the one of the settings and those of the requests not carried out yet (V36)."""
+        settings = self.config.second_review
+        found = [settings.agent] if settings.mode != SECOND_OFF else []
+        for t in self.store.tasks().values():
+            req = t.get('audit_request') if t.get('status') == DONE else t.get('second_asked')
+            found.append(req['agent'] if req else None)
+        return {aid for aid in found if aid in self.config.agents}
+
+    def quota_over(self, agent):
+        return self.quota.over(agent)
 
     def release_agents(self, replaced=()):
         """Forget what was waiting for an agent that is no longer in charge. Also at start: the settings may have
@@ -1366,7 +1434,7 @@ class Service:
         if lim.get('development_hours') is not None and step == STEP_DEVELOP and scope.get('development_seconds', 0) >= lim['development_hours'] * 3600:
             return (f"development time limit of {lim['development_hours']} h reached",
                     f"the development time limit of {lim['development_hours']} h is reached")
-        if lim.get('reviews') is not None and step == STEP_REVIEW and scope.get('reviews', 0) + sum(j.step == STEP_REVIEW for j in self.jobs.values()) >= lim['reviews']:
+        if lim.get('reviews') is not None and step in REVIEWS and scope.get('reviews', 0) + sum(j.step in REVIEWS for j in self.jobs.values()) >= lim['reviews']:
             return f"limit of {lim['reviews']} reviews reached", f"the limit of {lim['reviews']} reviews is reached"
         sessions = scope.get('sessions', 0) if scope is w else sum((c.get('sessions') or {}).values())
         if lim.get('agent_sessions') is not None and sessions + sum(j.step in AGENT_STEPS and not self._acquires(j) for j in self.jobs.values()) >= lim['agent_sessions']:
@@ -1552,6 +1620,40 @@ class Service:
                 self.log.info('SCHEDULER', f'{tid}: resumed by itself ({step})', task=tid, event='resumed')
             self.launch(task, s, step)
             states[tid] = s
+        self._dispatch_audits(states)
+
+    def _dispatch_audits(self, states):
+        """Reviews of merged tasks (V36), with what the other tasks leave free: they hold nothing back."""
+        for tid, s in states.items():
+            req, task = s.get('audit_request'), self.task(tid)
+            if not req or s.get('status') != DONE or tid in self.jobs or tid in self._held or self.stopping:
+                continue
+            aid = req['agent']
+            if not task or 'review' not in (self.config.agents.get(aid) or {}).get('capabilities', ()):
+                self._audit_failed(s, 'the task is no longer in the plan' if not task else f'"{aid}" can no longer review')
+                self.store.save_task(s)
+                continue
+            hold = self._audit_hold(task, aid)
+            if hold is None:
+                self.launch(task, s, STEP_AUDIT)
+            elif req.get('waiting') != hold.message:
+                req['waiting'] = hold.message
+                self.store.save_task(s)
+
+    def _audit_hold(self, task, agent):
+        rid, ib = task['repository'], task['integration_branch']
+        if self.process_blocker(task) is not None:
+            return Hold('conflict', 'process', 'waits: an earlier process has not ended yet')
+        if self.quarantined(rid, ib):
+            return Hold(WAITING_SERVICE, 'quarantine', f'waits: branch {ib} must be checked first, see the open questions')
+        if not self.services.usable(f'network:{rid}'):
+            return Hold(WAITING_SERVICE, 'network', f'waits: the repository {rid} cannot be reached')
+        return self._agent_hold(agent, STEP_AUDIT, self._agent_lane(agent))
+
+    def _audit_failed(self, s, why):
+        self.pipeline.audit_over(s, error=why[:500])
+        text = f"{s['id']}: the review after the merge could not be done: {why[:500]}. The merge was not changed."
+        self.log.warn('REVIEW', text, task=s['id'], agent=s['audits'][-1]['agent'], event='audit_failed', summary=text)
 
     def quota_hold(self, s, step, probe=True):
         """Hold while the author has less than `min_remaining_percent` left.
@@ -1673,42 +1775,53 @@ class Service:
         net = f'network:{rid}'
         if not self.services.usable(net):
             return Hold(WAITING_SERVICE, f'the network to {rid} is not available', f'waits: the repository {rid} cannot be reached')
-        if role:
-            if not self.services.usable(agent):
-                why = {WAITING_QUOTA: 'has reached its usage limit',
-                       REQUIRES_HUMAN: 'needs your attention, see the open questions',
-                       }.get(self.services.get(agent)['status'], 'is not available')
-                return Hold(WAITING_SERVICE, f'{agent} {self.services.status(agent)}', f'waits: {agent} {why}')
-            held = self.quota.hold(agent)
-            if held:
-                return Hold(WAITING_SERVICE, f'{agent}: usage limit of the project reached',
-                            f'waits: {agent} has reached the usage limit set for this project; its quota resets '
-                            f'{self.quota.when(held)}')
-            if agent_lane:
-                return agent_lane
-            limit = self._budget(step)
-            if limit:
-                return Hold(WAITING_BUDGET, limit[0], f'waits: {limit[1]}')
+        held = self._agent_hold(agent, step, agent_lane) if role else None
+        if held:
+            return held
         if step_lane:
             return step_lane
         if step == STEP_INTEGRATE and self.missing_approvals(task, 'integrate'):
             return Hold('approval', 'approvals for the merge are missing')
         return None
 
+    def _agent_hold(self, agent, step, agent_lane):
+        """Hold if this agent cannot start a step now: its service, its usage limit, its sessions, the budget."""
+        if not self.services.usable(agent):
+            why = {WAITING_QUOTA: 'has reached its usage limit',
+                   REQUIRES_HUMAN: 'needs your attention, see the open questions',
+                   }.get(self.services.get(agent)['status'], 'is not available')
+            return Hold(WAITING_SERVICE, f'{agent} {self.services.status(agent)}', f'waits: {agent} {why}')
+        held = self.quota.hold(agent)
+        if held:
+            return Hold(WAITING_SERVICE, f'{agent}: usage limit of the project reached',
+                        f'waits: {agent} has reached the usage limit set for this project; its quota resets '
+                        f'{self.quota.when(held)}')
+        if agent_lane:
+            return agent_lane
+        limit = self._budget(step)
+        return Hold(WAITING_BUDGET, limit[0], f'waits: {limit[1]}') if limit else None
+
     # ------------------------------------------------------------------ esecuzione
     def launch(self, task, s, step):
         tid = task['id']
-        team, why = self.quota.team(task, s, step)
-        with self._as_team(team):
-            agent = self.pipeline.agent_for(step, s, task)
+        audit = step == STEP_AUDIT      # V36: the task stays completed
+        if audit:
+            team, why, agent = self.quota.roles(), {}, s['audit_request']['agent']
+            s['audit_request'].pop('waiting', None)
+        else:
+            if step == STEP_REVIEW:
+                self.pipeline.settle_second(s)
+            team, why = self.quota.team(task, s, step)
+            with self._as_team(team):
+                agent = self.pipeline.agent_for(step, s, task)
         if agent:
             self.services.note_attempt(agent)
         self.quota.note(s, step, agent, team, why)
         if not s.get('started') and 'autonomy' not in s:
             # V06: il livello in vigore all'avvio resta per questo task anche se cambia dopo.
             s['autonomy'] = self.config.data.get('autonomy')
-        s['status'] = RUNNING_STATUS[step]
-        s['step'] = step
+        if not audit:
+            s.update(status=RUNNING_STATUS[step], step=step)
         s.pop('waiting_reason', None)
         s.pop('development_wait', None)
         s['job'] = {'step': step, 'started': self.clock.now(), 'pid': None, 'process_registry': True}
@@ -1772,6 +1885,12 @@ class Service:
         t, task = job.state, job.task
         tid = task['id']
         kind, ex = job.outcome
+        merged = {k: t.get(k) for k in ('status', 'step', 'blocked')} if job.step == STEP_AUDIT else {}
+        if merged and kind not in ('ok', 'interrupted', 'disk_full', 'ServiceWait', 'ServiceHuman'):
+            # No question for work already merged: the request ends with its reason.
+            if t.get('audit_request'):
+                self._audit_failed(t, str(ex) or type(ex).__name__)
+            kind, ex = 'ok', None
         dur = self.clock.monotonic() - job.started
         key = None if self._acquires(job) else SECONDS_KEY.get(job.step)
         if key:
@@ -1875,6 +1994,9 @@ class Service:
             if not self._git_pending(t):
                 self._reset_development(t, pending['reason'])
                 applied = True
+        if merged:
+            t.update(merged)
+            t.pop('waiting_reason', None)
         try:
             if refused:
                 raise refused[0]  # the task is never saved before its question
@@ -2283,6 +2405,9 @@ class Service:
         if cmd == 'task-deliver':
             need(op)
             return self.cmd_deliver(a['task'], who)
+        if cmd == 'review-again':
+            need(op)
+            return self.cmd_review_again(a['task'], a.get('agent'), who)
         if cmd == 'task-complete-manual':
             need(op)
             t = self.task(a['task'])
@@ -2528,6 +2653,55 @@ class Service:
         return {'ok': True, 'message': f"the present version of {external.source_branch(task)} will be taken for {tid}"
                 + ('. The approval of its merge must be given again' if dropped else '')}
 
+    def cmd_review_again(self, tid, agent, who):
+        """One more review by another AI (V36): needed for the merge if the task is not merged yet, else only an opinion.
+        While a step is running the request stays in its folder, so that neither a stop nor a restart can lose it."""
+        task, cfg = self.task(tid), self.config
+        if not task:
+            return {'ok': False, 'error': 'the task does not exist'}
+        t = self.store.task(tid)
+        merged = bool(t) and t.get('status') == DONE
+        if task.get('status') == 'manual' or not t or not t.get('started') or merged and not (t.get('integrated_sha') and t.get('base')):
+            return {'ok': False, 'error': f'{tid} has no work of an AI to review'}
+        agent = agent or cfg.second_review.agent
+        if not agent:
+            return {'ok': False, 'error': 'choose who reviews: add --with and the name of an AI assistant'}
+        if agent not in cfg.agents:
+            return {'ok': False, 'error': f'the AI assistant "{agent}" is not in the settings of this project'}
+        if 'review' not in cfg.agents[agent]['capabilities']:
+            return {'ok': False, 'error': f'"{agent}" cannot review: it has not the capability "review"'}
+        for author in self.pipeline.writers(task, t):
+            if cfg.provider(author) == cfg.provider(agent):
+                return {'ok': False, 'error': f'"{agent}" uses the same AI as "{author}", which wrote this work: choose another one'}
+        if not merged and agent == (t.get('reviewed_by') or cfg.role_agent('reviewer')):
+            return {'ok': False, 'error': f'"{agent}" is already the reviewer of {tid}: choose another one'}
+        if tid in self._process_holds:
+            return {'ok': False, 'error': 'Earlier processes of this task have not ended yet: try again later'}
+        if tid in self.jobs:
+            self._held.add(tid)
+            return {'ok': True, 'deferred': True}
+        if t.get('integration_journal'):
+            return {'ok': False, 'error': f'{tid} is being merged: ask again when it is completed'}
+        request = {'agent': agent, 'by': who, 'at': iso(self.clock.now())}
+        if merged:
+            if t.get('audit_request'):
+                return {'ok': False, 'error': f"{tid} already waits for a review by \"{t['audit_request']['agent']}\""}
+            t['audit_request'] = {**request, 'n': max((x['n'] for x in t.get('audits') or []), default=0) + 1}
+            text = f'"{agent}" will review {tid} as it was merged. The merge is not changed.'
+        else:
+            t['second_asked'] = {**request, 'n': (t.get('second_asked') or {}).get('n', 0) + 1}
+            waiting = self.pipeline.second_turn(t)
+            if waiting:
+                if waiting['agent'] != agent:
+                    self.pipeline.clear_protocol(t)     # a reply of the agent chosen before
+                waiting.update(agent=agent, asked=t['second_asked']['n'])
+            else:
+                self.pipeline.ask_second(task, t)
+            text = f'"{agent}" must approve {tid} too before it is merged.'
+        self.store.save_task(t)
+        self.quota.due = 0.0
+        return {'ok': True, 'message': text}
+
     @staticmethod
     def _git_pending(t):
         return any(t.get(key) for key in ('publish_journal', 'refresh_journal', 'integration_journal'))
@@ -2591,7 +2765,7 @@ class Service:
                  last_review=None, gate_mandate=None, report='', regate=False,
                  feedback='Mandato modificato: rivalutare il lavoro esistente. ' + reason.strip())
         for key in ('protocol_recovery', 'failed_test_retry', 'validation_progress', 'gate_file',
-                    'gate_publish_error', 'regate_sha', 'summary'):
+                    'gate_publish_error', 'regate_sha', 'summary', 'second_review'):
             t.pop(key, None)
         t['counters'].update(protocol_errors=0, validation_failures=0, fix_rounds=0,
                              no_change=0, stalls=0, regates=0)

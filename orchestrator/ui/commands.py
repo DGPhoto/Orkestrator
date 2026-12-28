@@ -10,6 +10,7 @@
   ork task add                                    describe a new task, step by step (same as menu choice 6)
   ork email [setup | test | on | off]             notifications by email (V53, see emails.py)
   ork task deliver T1 [--show]                    take the new version of work done outside, or show its review (V52)
+  ork review again T1 [--with ASSISTANT]          one more review by another AI, also after the merge (V36)
   ork progress [--watch] | report [--format html] the whole project on one screen, or in a file (V13, see progress.py)
   ork projects [--remove NAME | --move [NAME]]    the projects of this computer (V14, see projects.py)
   ork new-project [--name N --storage S --project-dir D --github-url U --yes ...]
@@ -1322,6 +1323,30 @@ def balance_lines(instance):
     return lines(_read(instance / 'state' / 'service.json', {}).get('balancing'))
 
 
+def review_lines(instance, tasks):
+    """[(sentence, level)], at most two: second reviews that were skipped and reviews after the merge to look at (V36)."""
+    skipped, later = [], []
+    for task in tasks:
+        state = _read(instance / 'state' / 'tasks' / f"{task.get('id')}.json", {}) if isinstance(task, dict) else {}
+        second, audits = state.get('second_review'), state.get('audits')
+        if isinstance(second, dict) and second.get('state') == 'skipped':
+            skipped.append((task['id'], str(second.get('reason') or 'reason not known')))
+        last = audits[-1] if isinstance(audits, list) and audits and isinstance(audits[-1], dict) else {}
+        if last and last.get('verdict') != 'APPROVED':
+            later.append(task['id'])
+
+    def names(ids):
+        return ', '.join(map(str, ids[:5])) + (f' and {len(ids) - 5} more' if len(ids) > 5 else '')
+    out = []
+    if skipped:
+        why = {reason for _, reason in skipped}
+        out.append((f'Second review skipped: {names([tid for tid, _ in skipped])}'
+                    + (f' ({one_line(why.pop(), 100)}).' if len(why) == 1 else '. See why with: ork report'), 'WARN'))
+    if later:
+        out.append((f'Not approved by a review after the merge: {names(later)}. See: ork report', 'WARN'))
+    return out
+
+
 def cmd_status(a, ctx):
     from . import projects
     if getattr(a, 'all', False):
@@ -1382,7 +1407,9 @@ def cmd_status(a, ctx):
     from .emails import status_line
     emails = status_line(instance, _read(instance / 'project.json', {}))
     shared = balance_lines(instance)
-    room = max(1, STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others) - bool(emails) - len(shared))
+    room = STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others) - bool(emails) - len(shared)
+    reviews = review_lines(instance, plan)[:max(0, room - 1)]
+    room = max(1, room - len(reviews))
     problems = limit_problems(instance, ctx)
     if len(problems) > room:
         rest = problems[room - 1:]
@@ -1397,6 +1424,8 @@ def cmd_status(a, ctx):
         ctx.write('AI limits: none reached')
     for line in shared:
         ctx.write(line)
+    for text, level in reviews:
+        ctx.write(text, level)
 
     error = (last_error(instance) or (problem and 'not enough free space on the disk, see the first line')
              or (sudden and 'the last run ended suddenly, see the first line'))
@@ -1653,6 +1682,12 @@ AI assistants and usage limits (docs/V4-V15.md):
   ork settings --authors-pool codex,claude --balancing on
                       Share the work between several assistants, according to the quota that each one has
                       left (also --reviewers-pool; docs/V4-V35.md)
+A second review by another AI (docs/V4-V36.md):
+  ork settings --second-review always
+                      Merge only what another AI approves too (also when_same_llm, sampled, on_demand, off;
+                      --second-reviewer ASSISTANT, --second-percent N, --second-on-quota wait|skip)
+  ork review again T1 --with ASSISTANT
+                      One more review of the task T1. After the merge it is only an opinion: nothing is undone
 Notifications by email (docs/V4-V53.md):
   ork email           Show the settings (setup: set them, step by step; test: send a test email;
                       on, off: turn the emails on or off)
@@ -1695,6 +1730,8 @@ ABOUT = {
             'version of a task done outside Orkestrator (deliver).',
     'update': 'Look for a new version of Orkestrator and install it now.',
     'settings': 'Show or change the settings of your project and the automatic updates.',
+    'review': 'Ask another AI assistant to review a task again. Before the merge its approval is needed too; after the '
+              'merge it is only an opinion: nothing is undone.',
     'approvals': 'Show the approvals that are waiting for you.',
     'approve': 'Give an approval that is waiting for you, without other questions.',
     'history': 'Show the last work sessions: when they began and ended, their options and what you did.',
@@ -1718,7 +1755,7 @@ EXAMPLES = {
     'history': 'ork history --last 3 --grep approved', 'email': 'ork email test',
     'projects': 'ork projects --remove my-app',
     'progress': 'ork progress --watch --interval 10', 'report': 'ork report --format html --open',
-    'agents': 'ork agents set --author claude --reviewer codex',
+    'agents': 'ork agents set --author claude --reviewer codex', 'review': 'ork review again T1 --with claude',
 }
 
 
@@ -1782,6 +1819,51 @@ def cmd_deliver(a, ctx):
     return request(ctx, instance, 'task-deliver', {'task': task['id']}, 'operator_roles',
                    f'The present version of the branch {source_branch(task)} will be taken, checked and reviewed.',
                    'Orkestrator is not running. The version will be taken when it starts.')
+
+
+def cmd_review(a, ctx):
+    """``ork review again TASK --with ASSISTANT`` (V36)."""
+    from .agents import _load
+    instance = find_instance(a, ctx)
+    if not a.task:
+        raise Stop('Write the number of the task, for example: ork review again T1')
+    tasks = [t for t in _read(instance / 'state' / 'plan' / 'current.json', {}).get('tasks') or [] if isinstance(t, dict)]
+    task = next((t for t in tasks if str(t.get('id')).casefold() == a.task.casefold()), None)
+    if task is None:
+        raise Stop(f'The task {a.task} is not in the plan in use.', 1)
+    state, cfg = _read(instance / 'state' / 'tasks' / f"{task['id']}.json", {}), _load(instance)
+    if not state.get('started'):
+        raise Stop(f"The task {task['id']} has not started yet: there is nothing to review.", 1)
+    merged = state.get('status') == 'DONE'
+    agent = _another_reviewer(cfg, task, state, a.agent, merged)
+    if merged:
+        done = (f"{agent} will review the task {task['id']} as it was merged. Nothing is undone. See the result with: "
+                'ork report')
+    else:
+        done = f"{agent} must approve the task {task['id']} too before it is merged."
+    return request(ctx, instance, 'review-again', {'task': task['id'], 'agent': agent}, 'operator_roles', done,
+                   'Orkestrator is not running. The review will be done when it starts.')
+
+
+def _another_reviewer(cfg, task, state, typed, merged):
+    """The assistant for one more review: the one typed (its name or its program), else the one of the settings, else any
+    that can do it. The engine checks it again."""
+    from .settings import program_of
+    author = None if is_external(task) else cfg.provider(state.get('developed_by') or cfg.role_agent('author'))
+    first = state.get('reviewed_by') or cfg.role_agent('reviewer')
+    able = [aid for aid, agent in cfg.agents.items() if 'review' in agent['capabilities'] and cfg.provider(aid) != author
+            and (merged or aid != first) and typed in (None, aid, program_of(agent))]
+    able.sort(key=lambda aid: (aid != typed, aid != cfg.second_review.agent, aid == first))
+    if able:
+        return able[0]
+    if typed:
+        raise Stop(f'"{typed}" cannot review this task again. ' + ANOTHER_AI.format('' if merged else ', and not the first reviewer'), 1)
+    raise Stop('No assistant of this project can review this task again. '
+               + ANOTHER_AI.format('' if merged else ', and not the first reviewer'), 1)
+
+
+ANOTHER_AI = ('It must be another AI than the author{}. See the assistants with: ork agents. Add one with: ork agents add '
+              'PROGRAM --role reviewer')
 
 
 TASK_OPTIONS = ('title', 'description', 'criteria', 'paths', 'priority', 'repository', 'branch')
@@ -1855,6 +1937,7 @@ COMMANDS = {
     'update': cmd_update, 'settings': cmd_settings, 'email': cmd_email,
     'approvals': cmd_approvals, 'approve': cmd_approve, 'history': cmd_history,
     'projects': cmd_projects, 'progress': cmd_progress, 'report': cmd_report, 'agents': cmd_agents,
+    'review': cmd_review,
 }
 DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
@@ -1948,6 +2031,12 @@ def parser():
     from . import emails
     emails.add_options(add('email'))
     add_options(add('new-project'))
+    sp = add('review')
+    sp.add_argument('action', nargs='?', choices=('again',), default='again', help='again: ask for one more review')
+    sp.add_argument('task', nargs='?', metavar='TASK', help='number of the task, for example T1')
+    sp.add_argument('--with', dest='agent', metavar='ASSISTANT',
+                    help='who reviews: a name shown by ork agents, codex or claude; not the same AI as the author (without it: '
+                         'the second reviewer of the settings)')
     sp = add('task')
     sp.add_argument('action', nargs='?', choices=('add', 'deliver'), default='add',
                     help='add: describe a new task; deliver: take the new version of work done outside')

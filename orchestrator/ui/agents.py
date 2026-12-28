@@ -9,7 +9,8 @@ import re
 
 from ..adapters.provider_limits import quota_pool
 from ..core import quota_policy
-from ..core.config import FALLBACKS, STRUCTURE_ERRORS, ConfigError, load_config
+from ..core.config import (FALLBACKS, SECOND_MODES, SECOND_OFF, SECOND_ON_DEMAND, SECOND_ON_QUOTA, SECOND_SAMPLED,
+                           STRUCTURE_ERRORS, ConfigError, load_config)
 from ..core.quota_watch import pool_labels, shares_service, state_lines
 from ..core.roles import AUTHOR
 from ..core.util import write_json
@@ -66,6 +67,9 @@ def jobs(cfg):
     for role, pool in cfg.pools.items():        # V35
         for aid in pool[1:]:
             out.setdefault(aid, []).append(JOBS[role] + ('' if cfg.balancing else ' only while the balancing is on'))
+    second = cfg.second_review
+    if second.mode != SECOND_OFF and second.agent in cfg.agents:        # V36
+        out.setdefault(second.agent, []).append('checks the work a second time')
     return {**out, **{aid: [] for aid in cfg.agents if aid not in out}}
 
 
@@ -128,7 +132,7 @@ def settings_lines(cfg):
     settings, roles = cfg.quota_settings(), cfg.data['roles']
     lines = [f'Takes over for the {role} at the usage limit: {roles[field]}' for role, field in FALLBACKS.items()
              if roles.get(field)]
-    lines += sharing_lines(cfg)
+    lines += sharing_lines(cfg) + second_lines(cfg)
     if settings is None:
         return lines
     if cfg.data.get('quota') is not None:
@@ -145,6 +149,12 @@ def sharing_lines(cfg):
         return []
     return [f'Several assistants for one job ({"; ".join(pools)}). Balancing by quota: '
             + ('on' if cfg.balancing else 'off, only the first one works')]
+
+
+def second_lines(cfg):
+    """V36. Nothing while there is no second review."""
+    from .settings import second_text
+    return [] if cfg.second_review.mode == SECOND_OFF else [f'Second review: {second_text(cfg.second_review)}']
 
 
 # --- the list -------------------------------------------------------------------------------------
@@ -207,7 +217,7 @@ def show(ctx, instance, cfg):
     saved = _read(instance / 'state' / 'service.json', {})
     for label, text, level in state_lines(saved.get('quota') or {}, now, ctx.tz):
         ctx.write(f'{label}: {text}.', level)
-    for line in [*sharing_lines(cfg), *(quota_policy.balance_lines(saved.get('balancing')) if cfg.balancing else ())]:
+    for line in [*second_lines(cfg), *sharing_lines(cfg), *(quota_policy.balance_lines(saved.get('balancing')) if cfg.balancing else ())]:
         ctx.write(line)
     for text in doubts(cfg):
         ctx.write(text, 'WARN')
@@ -317,7 +327,8 @@ def menu(io, instance):
         ('author_fallback', 'Who takes over for the author at the usage limit'),
         ('reviewer_fallback', 'Who takes over for the reviewer at the usage limit'),
         ('limits', 'The warnings and the limit on the quota'), ('add', 'Add an assistant'),
-        ('sharing', 'Several assistants for one job, according to their quota')], '')
+        ('sharing', 'Several assistants for one job, according to their quota'),
+        ('second', 'A second review by another AI')], '')
     if not choice:
         return 0
     if choice == 'add':
@@ -326,6 +337,8 @@ def menu(io, instance):
         return _menu_limits(io, instance)
     if choice == 'sharing':
         return _menu_sharing(io, instance)
+    if choice == 'second':
+        return _menu_second(io, instance)
     return _menu_role(io, instance, choice)
 
 
@@ -390,6 +403,45 @@ def _menu_sharing(io, instance):
                                                           'spare')], 'off')
         if on == 'on':
             wanted['balancing'] = on
+    if not io.confirm('Save this change?'):
+        return 0
+    return change(io.ctx, instance, wanted)
+
+
+def _menu_second(io, instance):
+    """V36. After "never" there is nothing else to ask."""
+    from .settings import SECOND_TEXT, _fits, _percent, program_of
+    from .wizard import AGENT_ORDER, AGENTS
+    cfg = _load(instance)
+    now, author = cfg.second_review, cfg.role_agent(AUTHOR)
+    mode = io.ask_choice('When must another AI approve the work too, before it is merged?',
+                         [(m, SECOND_TEXT[m][:1].upper() + SECOND_TEXT[m][1:]) for m in SECOND_MODES], now.mode)
+    if mode == SECOND_OFF:
+        return change(io.ctx, instance, {'second_review': mode})
+    busy = {*cfg.data['roles'].values(), *(aid for pool in cfg.pools.values() for aid in pool)}
+    choices = [(aid, aid) for aid, agent in cfg.agents.items()
+               if aid not in busy and _fits(agent, REVIEWER) and cfg.provider(aid) != cfg.provider(author)]
+    present = {program_of(cfg.agents[aid]) for aid, _ in choices}
+    choices += [(cli, f"{AGENTS[cli]['label']} (a new assistant)") for cli in AGENT_ORDER
+                if cli not in present and cli != program_of(cfg.agents[author]) and io.ctx.which(cli)]
+    wanted = {'second_review': mode}
+    if choices:
+        ids = [aid for aid, _ in choices]
+        wanted['second_reviewer'] = io.ask_choice('Which assistant does the second review?', choices,
+                                                  now.agent if now.agent in ids else ids[0])
+    elif mode != SECOND_ON_DEMAND:
+        raise Stop('A second review needs an AI assistant of another AI than the author, and none was found on this computer. '
+                   'Install one, sign in once, then try again.', 1)
+    while mode == SECOND_SAMPLED:
+        text = io.read(f'Percentage of the tasks, from 1 to 100 (Enter: {now.percent:g}): ')
+        try:
+            wanted['second_percent'] = _percent(text, 'percentage') if text else now.percent
+            break
+        except Stop as ex:
+            io.say(str(ex).partition(': ')[2], 'ERROR')
+    wanted['second_on_quota'] = io.ask_choice('And when that assistant is at its usage limit?', list(zip(SECOND_ON_QUOTA, (
+        'Wait until it can work again', 'Skip its review: the first one decides alone, and you see it in the status'))),
+        now.on_quota)
     if not io.confirm('Save this change?'):
         return 0
     return change(io.ctx, instance, wanted)

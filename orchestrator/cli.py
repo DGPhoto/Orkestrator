@@ -11,6 +11,7 @@
   python -m orchestrator --instance DIR scope add TASK PATH... [--as ID] --reason TEXT
   python -m orchestrator --instance DIR task suspend|reactivate|redevelop TASK [--as ID] --reason TEXT
   python -m orchestrator --instance DIR task deliver TASK [--as ID]    (take the new version of outside work, V52)
+  python -m orchestrator --instance DIR task review-again TASK [AGENT] [--as ID]    (one more review, V36)
   python -m orchestrator --instance DIR task priority TASK P2 [--as ID] --reason TEXT
   python -m orchestrator --instance DIR task complete-manual TASK [--as ID] [--note TEXT]
   python -m orchestrator --instance DIR budget set KEY VALUE [--as ID]
@@ -467,7 +468,8 @@ def main(argv=None):
     sp.add_argument('--reason', required=True)
     who(sp)
     sp = sub.add_parser('task')
-    sp.add_argument('action', choices=['suspend', 'reactivate', 'redevelop', 'deliver', 'priority', 'complete-manual'])
+    sp.add_argument('action', choices=['suspend', 'reactivate', 'redevelop', 'deliver', 'review-again', 'priority',
+                                       'complete-manual'])
     sp.add_argument('task')
     sp.add_argument('value', nargs='?')
     sp.add_argument('--reason', default='')
@@ -582,6 +584,8 @@ def main(argv=None):
                 return send(instance, 'task-complete-manual', a.who, {'task': a.task, 'note': a.note})
             if a.action == 'deliver':
                 return send(instance, 'task-deliver', a.who, {'task': a.task})
+            if a.action == 'review-again':
+                return send(instance, 'review-again', a.who, {'task': a.task, 'agent': a.value})
             if not a.reason:
                 p.error('--reason is required')
             if a.action == 'priority':

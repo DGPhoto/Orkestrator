@@ -68,7 +68,7 @@ SERVICE_TEXT = {'WAITING_QUOTA': 'subscription limit reached', 'WAITING_RATE_LIM
 STEP_END_EVENTS = {'develop_done', 'develop_timeout', 'no_change', 'validation_ok', 'validation_failed', 'gate',
                    'integrated', 'step_error', 'agent_error', 'protocol_error', 'interrupted', 'blocked',
                    'quarantine', 'service_wait', 'published', 'refresh', 'process_registry_error', 'regate',
-                   'validation_diagnosed'}
+                   'validation_diagnosed', 'second_review_skipped', 'audit_done', 'audit_failed'}
 # Written when a new engine process takes over: steps still open belong to a process that died
 ENGINE_START_EVENTS = {'stale_lock', 'start'}
 
@@ -442,7 +442,7 @@ def _time_worked(seconds, partial):
 
 
 # First line of a gate report: written by pipeline.py today, and before 4.0 ("# Gate automatico (agent)").
-REVIEW_HEADER = re.compile(r'\s*#+\s*(automatic review|gate)\b', re.IGNORECASE)
+REVIEW_HEADER = re.compile(r'\s*#+\s*(automatic (second )?review|review after the merge|gate)\b', re.IGNORECASE)
 
 
 def _review_summary(text, clean):
@@ -535,6 +535,51 @@ def _phase(state, open_questions, pending_stages, deps_done):
     if not state or not state.get('started'):
         return NOT_STARTED if deps_done else WAITING_TASKS
     return STEP_PHASE.get(_word(state.get('step')), NOT_STARTED)
+
+
+def _verdict(value, clean):
+    return VERDICT_TEXT.get(value) or clean(value, 80, one_line=True).replace('_', ' ').lower()
+
+
+def _other_reviews(reader, state, clean, tz):
+    """The second review and those after the merge (V36), in order. ``note``: what one line of the task must tell."""
+    out, rec = [], state.get('second_review')
+    if isinstance(rec, dict) and isinstance(state.get('verdict'), str):
+        who = clean(rec.get('agent') or '-', 80, one_line=True)
+        one = {'title': 'Second review', 'summary': None, 'note': None, 'level': 'INFO'}
+        if rec.get('state') == 'done' and isinstance(rec.get('verdict'), str):
+            out.append({**one, 'text': f"{_verdict(rec['verdict'], clean)} ({who})", 'summary': _review_summary(rec.get('report'), clean)})
+        elif rec.get('state') == 'skipped':
+            out.append({**one, 'text': f"skipped, {clean(rec.get('reason') or 'reason not known', 200, one_line=True)}: the first review "
+                                       'decided alone', 'note': 'second review skipped', 'level': 'WARN'})
+        elif rec.get('state') == 'pending':
+            out.append({**one, 'text': f'still to do ({who})', 'note': 'second review to do'})
+    audits = [x for x in _list(state.get('audits')) if isinstance(x, dict)]
+    for x in audits:
+        who, when = clean(x.get('agent') or '-', 80, one_line=True), local_time(x.get('at'), tz) or '-'
+        one = {'title': 'Later review', 'summary': None, 'note': None, 'level': 'INFO'}
+        if isinstance(x.get('verdict'), str):
+            good, last = x['verdict'] == 'APPROVED', x is audits[-1]
+            out.append({**one, 'text': f"{_verdict(x['verdict'], clean)} ({who}, {when}); the merge was not changed",
+                        'summary': _review_summary(_gate_text(reader, {'gate_file': x.get('file')}), clean),
+                        'note': None if good or not last else 'a later review did not approve it', 'level': 'INFO' if good else 'WARN'})
+        else:
+            out.append({**one, 'text': f"it could not be done ({who}, {when}): {clean(x.get('error') or '-', 300, one_line=True)}",
+                        'level': 'WARN'})
+    req = state.get('audit_request')
+    if isinstance(req, dict):
+        out.append({'title': 'Later review', 'text': f"asked to {clean(req.get('agent') or '-', 80, one_line=True)}, "
+                    + clean(req.get('waiting') or 'still to do', 300, one_line=True), 'summary': None,
+                    'note': 'a later review is to be done', 'level': 'INFO'})
+    return out
+
+
+def _review_lines(task, escape):
+    """'Title: verdict — summary' for each review of a task, the first one first: [(text, level)]."""
+    first = [{'title': 'Review', 'text': task['review'].get('first') or task['review']['verdict'],
+              'summary': task['review']['summary'], 'level': 'INFO'}] if task['review'] else []
+    return [(f"{x['title']}: {escape(x['text'])}" + (f" — {escape(x['summary'])}" if x['summary'] else ''), x['level'])
+            for x in first + task.get('other_reviews', [])]
 
 
 def _priority_key(plan, task):
@@ -730,6 +775,9 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         phase = _phase(s, t_open, stages, ready) if known else UNKNOWN
         verdict = s.get('verdict') if isinstance(s.get('verdict'), str) else None
         gate = _gate_text(r, s) if verdict or s.get('gate_file') else None
+        second = s.get('second_review') if isinstance(s.get('second_review'), dict) else {}
+        first_verdict = second['first'].get('verdict') if isinstance(second.get('first'), dict) else None   # V36
+        first_verdict = first_verdict if isinstance(first_verdict, str) else None
         blocked = s.get('blocked') if isinstance(s.get('blocked'), dict) else {}
         counters = s.get('counters') if isinstance(s.get('counters'), dict) else {}
         fix_rounds = counters.get('fix_rounds')
@@ -769,8 +817,10 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
             'fix_rounds': fix_rounds if isinstance(fix_rounds, int) and not isinstance(fix_rounds, bool) else 0,
             'checks': _checks(s, clean),
             'review': None if not verdict else {
-                'verdict': VERDICT_TEXT.get(verdict) or clean(verdict, 80, one_line=True).replace('_', ' ').lower(),
-                'summary': _review_summary(gate, clean)},
+                'verdict': _verdict(verdict, clean),
+                'summary': _review_summary(gate, clean),
+                **({'first': _verdict(first_verdict, clean)} if first_verdict else {})},
+            'other_reviews': _other_reviews(r, s, clean, tz),
             'blocked_reason': ('Its progress could not be read.' if phase == UNKNOWN else
                                clean(blocked.get('reason'), one_line=True) if phase in (BLOCKED, WAITING_YOU) else None),
             'approvals': [stage_text(st) for st in stages],
@@ -985,8 +1035,7 @@ def render_terminal(model, color=None, stream=None, env=None):
                 out.append('     ' + ' · '.join(when))
             if t['checks']['result']:
                 out.append(paint(f"     Tests: {t['checks']['text']}", 'OK' if t['checks']['result'] == 'passed' else 'WARN'))
-            if t['review']:
-                out.append(f"     Review: {t['review']['verdict']}" + (f" — {t['review']['summary']}" if t['review']['summary'] else ''))
+            out += ['     ' + (paint(text, level) if level == 'WARN' else text) for text, level in _review_lines(t, str)]
             if t['blocked_reason']:
                 out.append(paint(f"     Why: {t['blocked_reason']}", t['level']))
             if t['merged']:
@@ -1039,7 +1088,8 @@ def _screen_task(t):
         text += f" - {t['blocked_reason']}"
     elif t['fix_rounds'] and t['phase'] in ACTIVE:
         text += f" (correction round {t['fix_rounds']})"
-    return text, level
+    notes = [x['note'] for x in t.get('other_reviews', []) if x['note']]
+    return text + (f" - {', '.join(notes)}" if notes else ''), level
 
 
 def _screen_project(p, group):
@@ -1168,8 +1218,7 @@ def render_markdown(model):
             checks = ', '.join(f"{md(c['name'])} {'passed' if c['passed'] else 'failed' if c['passed'] is False else 'unknown'}"
                                for c in t['checks']['items'])
             out.append(f"- Tests: {md(t['checks']['text'])}" + (f" ({checks})" if checks else ''))
-            if t['review']:
-                out.append(f"- Review: {md(t['review']['verdict'])}" + (f" — {md(t['review']['summary'])}" if t['review']['summary'] else ''))
+            out += [f'- {text}' for text, _ in _review_lines(t, md)]
             if t['blocked_reason']:
                 out.append(f"- Why: {md(t['blocked_reason'])}")
             for a in t['approvals']:
@@ -1275,8 +1324,7 @@ def render_html(model):
             checks = ', '.join(f"{e(c['name'])} {'passed' if c['passed'] else 'failed' if c['passed'] is False else 'unknown'}"
                                for c in t['checks']['items'])
             out.append(f"<li>Tests: {e(t['checks']['text'])}" + (f" ({checks})" if checks else '') + '</li>')
-            if t['review']:
-                out.append(f"<li>Review: {e(t['review']['verdict'])}" + (f" — {e(t['review']['summary'])}" if t['review']['summary'] else '') + '</li>')
+            out += [f'<li class="WARN">{text}</li>' if level == 'WARN' else f'<li>{text}</li>' for text, level in _review_lines(t, e)]
             if t['blocked_reason']:
                 out.append(f"<li class=\"{e(t['level'])}\">Why: {e(t['blocked_reason'])}</li>")
             for a in t['approvals']:

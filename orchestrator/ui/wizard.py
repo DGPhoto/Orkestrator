@@ -139,9 +139,10 @@ def add_options(sp):
                     help='AI assistant that takes over for the author at the usage limit')
     sp.add_argument('--reviewer-fallback', choices=AGENT_ORDER,
                     help='AI assistant that takes over for the reviewer at the usage limit')
-    from .settings import add_limit_options, add_sharing_options
+    from .settings import add_limit_options, add_second_options, add_sharing_options
     add_limit_options(sp)       # without them: warnings at 50 and 75, limit at 90
     add_sharing_options(sp)
+    add_second_options(sp, AGENT_ORDER)
     sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS, help='how often your permission is asked')
     sp.add_argument('--mode', metavar='NAME[:VERSION]',
                     help='kind of work: coding (default), writing, or a mode of your own. The newest version is used, '
@@ -625,6 +626,13 @@ def build_project(answers):
         data['roles'][role] = [data['roles'][role], *(f'{cli}-{role}' for cli in clis)]
     if answers.get('balancing') == 'on':
         data['quota'] = {**data.get('quota', {}), 'balancing': 'on'}
+    if answers.get('second'):
+        second = dict(answers['second'])        # V36: an assistant of its own too
+        cli, aid = second.pop('second_reviewer', None), None
+        if cli:
+            aid = f'{cli}-second-reviewer'
+            data['agents'][aid] = agent_config(cli, 'reviewer', 1, False)
+        data['review'] = {**second, **({'second_reviewer': aid} if aid else {})}
     if answers['storage'] == 'github':
         branch = answers['branch']
         data['repositories'] = {'app': {'url': answers['url'], 'base_branch': branch, 'push': True,
@@ -1334,6 +1342,7 @@ class Wizard:
         self.answers.update(author=author, reviewer=reviewer)
         self.reserves(found)
         self.sharing()
+        self.second_review(found)
 
     def reserves(self, found):
         """Who takes over at a usage limit, and the limits (V15): only from the options, the rest is told."""
@@ -1374,9 +1383,52 @@ class Wizard:
                                             'spare? (No: only the first one works.)') else 'off'
         self.answers.update(pools=others, balancing=balancing or 'off')
 
+    def second_review(self, found):
+        """V36: from the options. The question comes after the creation: see ``offer_second_review``."""
+        from .settings import SECOND_FIELDS, second_typed
+        typed = {SECOND_FIELDS[k]: v for k, v in second_typed(self.a).items()}
+        mode = typed.get('second_mode', 'off')
+        if typed and mode == 'off':
+            if len(typed) > ('second_mode' in typed):
+                raise Stop('--second-reviewer, --second-percent and --second-on-quota go with --second-review, for example: '
+                           '--second-review always')
+            typed = {}
+        if typed:
+            writers = {self.answers['author'], self.answers['fallbacks'].get('author'), *self.answers['pools'].get('author', ())}
+            cli = typed.get('second_reviewer') or next((c for c in found if c not in writers), None)
+            if cli in writers:
+                raise Stop('--second-reviewer: choose a different program from those that write the work.')
+            if cli is None and mode != 'on_demand':
+                raise Stop('--second-review needs an AI assistant with a different program from those that write the work, and '
+                           'none was found on this computer.', 1)
+            if cli and cli not in found:
+                raise Stop(f'{AGENTS[cli]["label"]} was not found on this computer.', 1)
+            typed.update({'second_reviewer': cli} if cli else {})
+        self.found = found
+        self.answers['second'] = typed
+
+    def offer_second_review(self):
+        """When one program writes and checks, and another one is here. The project exists: nothing here can undo it."""
+        from .settings import change_project, tell
+        ans = self.answers
+        other = next((c for c in self.found if c != ans['author']), None)
+        if self.scripted or self.opt('second_review') is not None or ans['author'] != ans['reviewer'] or other is None \
+                or ans['fallbacks'].get('author') == other or other in ans['pools'].get('author', ()):
+            return
+        try:
+            self.say('')
+            if self.yes_no(f"{AGENTS[ans['author']]['label']} writes and checks the work. Should {AGENTS[other]['label']} check it "
+                           'too, before it is merged? You can change it later with: ork settings --second-review'):
+                tell(self.ctx, ans['instance'], change_project(self.ctx, ans['instance'], {
+                    'second_review': 'when_same_llm', 'second_reviewer': other}))
+        except (EOFError, KeyboardInterrupt):
+            self.say('')
+        except (Stop, OSError) as ex:
+            self.say(f'The second review was not set: {plain_error(ex) if isinstance(ex, OSError) else ex}', 'WARN')
+
     def limits_given(self):
         return any(self.opt(k) is not None for k in ('warn_at', 'stop_at', 'author_fallback', 'reviewer_fallback',
-                                                     'authors_pool', 'reviewers_pool', 'balancing'))
+                                                     'authors_pool', 'reviewers_pool', 'balancing', 'second_review'))
 
     def tell_limits(self):
         """At the end, when nobody chose them: the summary did not show them."""
@@ -1393,6 +1445,12 @@ class Wizard:
         for role, clis in self.answers.get('pools', {}).items():
             names = ', '.join(AGENTS[cli]['label'] for cli in (self.answers[role], *clis))
             self.say(f'  Assistants for the {role}: {names}. Balancing by quota: {self.answers["balancing"]}')
+        second = self.answers.get('second')
+        if second:
+            from .settings import SECOND_TEXT
+            by = second.get('second_reviewer')
+            self.say(f"  Second review by another AI: {SECOND_TEXT[second['second_mode']]}"
+                     + (f" ({AGENTS[by]['label']})" if by else ''))
 
     # 4) authors at the same time
     def step_authors(self):
@@ -1744,6 +1802,7 @@ class Wizard:
             self.running_before(others)
         except (EOFError, KeyboardInterrupt):
             self.say('')
+        self.offer_second_review()
         # Not the default project (its settings were left as they are): a plain command would work on another one.
         here = '' if default else f" --instance \"{ans['instance']}\""
         start = f'Start working: ork start{here}' + (' (or menu choice 1).' if default else '')

@@ -272,7 +272,13 @@
       }
     },
     "review": {
-      "type": "object"
+      "type": "object",
+      "properties": {
+        "second_reviewer": {"type": ["string", "null"], "minLength": 1, "description": "V36. Agent that gives a second review. Its AI service must not be the one of the author, and it has no other role."},
+        "second_mode": {"enum": ["off", "always", "when_same_llm", "sampled", "on_demand"], "default": "off", "description": "V36. When a version needs a second review before the merge. when_same_llm: the author and the first reviewer use the same AI service. sampled: for second_percent of the tasks. on_demand: only with ork review again."},
+        "second_percent": {"type": "number", "minimum": 1, "maximum": 100, "default": 25},
+        "second_on_quota": {"enum": ["wait", "skip"], "default": "wait", "description": "V36. When the second reviewer is at its usage limit: wait for it, or go on with the first review only."}
+      }
     },
     "validation": {
       "type": "object",

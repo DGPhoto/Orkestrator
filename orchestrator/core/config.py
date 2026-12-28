@@ -10,11 +10,13 @@ import math
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 from .util import OrchestratorError, safe_name
 from . import email_notify, external, modes, quota_policy
 from . import storage as _storage
 from .plan import AUTONOMY_LEVELS
+from .questions import assistant
 from .roles import AUTHOR, EARLIER_AUTHOR, ROLE_NAMES, canonical_keys, canonical_role, two_names
 from .procs import secret_like_name
 
@@ -129,6 +131,19 @@ FALLBACKS = {AUTHOR: 'author_fallback', 'reviewer': 'reviewer_fallback'}
 EARLIER_FALLBACK = 'coder_fallback'
 LIMIT_FIELDS = ('warn_at_percent', 'stop_at_percent')      # in the section quota, and in agents.<name>.quota
 BALANCING = ('on', 'off')   # V35: quota.balancing
+# V36: review.second_mode, review.second_on_quota and the part of the tasks for "sampled".
+SECOND_OFF, SECOND_ALWAYS, SECOND_SAME, SECOND_SAMPLED, SECOND_ON_DEMAND = SECOND_MODES = (
+    'off', 'always', 'when_same_llm', 'sampled', 'on_demand')
+SECOND_ON_QUOTA = ('wait', 'skip')
+SECOND_PERCENT = 25
+
+
+class SecondReview(NamedTuple):
+    """The second review of the settings (V36). ``agent`` is None when nobody was chosen."""
+    mode: str
+    agent: str
+    percent: float
+    on_quota: str
 
 _ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
 
@@ -292,6 +307,44 @@ class ProjectConfig:
 
     def role_agent(self, role):
         return self.data['roles'].get(canonical_role(role))
+
+    def provider(self, aid):
+        """The AI service behind an agent, to tell if two of them are the same LLM (V36). An agent of a program that is
+        not known is a service of its own."""
+        return assistant(aid, self.agents.get(aid))['who']
+
+    @property
+    def second_review(self):
+        """Who gives a second review and when (V36). Without the settings: never."""
+        review = self.data['review']
+        return SecondReview(review.get('second_mode', SECOND_OFF), review.get('second_reviewer'),
+                            review.get('second_percent', SECOND_PERCENT), review.get('second_on_quota', SECOND_ON_QUOTA[0]))
+
+    def _second_errors(self):
+        errors, (mode, agent, percent, on_quota) = [], self.second_review
+        if mode not in SECOND_MODES:
+            errors.append('review.second_mode: use ' + ', '.join(f'"{m}"' for m in SECOND_MODES))
+        if type(percent) not in (int, float) or not 1 <= percent <= 100:
+            errors.append('review.second_percent: a number from 1 to 100')
+        if on_quota not in SECOND_ON_QUOTA:
+            errors.append('review.second_on_quota: "wait" or "skip"')
+        if agent is not None and not (isinstance(agent, str) and agent):
+            return errors + ['review.second_reviewer: the name of an agent']
+        if errors or mode == SECOND_OFF:
+            return errors
+        if agent is None:
+            return [] if mode == SECOND_ON_DEMAND else ['review.second_reviewer: required by review.second_mode']
+        if agent not in self.agents:
+            return [f'review.second_reviewer: agent {agent} is not configured']
+        roles = self.data.get('roles') or {}
+        if 'review' not in self.agents[agent]['capabilities']:
+            errors.append(f'review.second_reviewer: the agent {agent} must have the capability "review"')
+        if agent in roles.values() or any(agent in pool for pool in self.pools.values()):
+            errors.append(f'review.second_reviewer: {agent} already has another job')
+        for aid in dict.fromkeys([*self.pools[AUTHOR], roles.get(FALLBACKS[AUTHOR])]):
+            if aid in self.agents and aid != agent and self.provider(aid) == self.provider(agent):
+                errors.append(f'review.second_reviewer: {agent} is the same AI as {aid}, which writes the work')
+        return errors
 
     @property
     def balancing(self):
@@ -624,6 +677,7 @@ class ProjectConfig:
         roles = d.get('roles') or {}
         errors.extend(self._quota_errors())
         errors.extend(self._pool_errors())
+        errors.extend(self._second_errors())
         if self.two_authors:
             errors.append(_problem(f'roles.{AUTHOR} (roles.{EARLIER_AUTHOR}, its earlier name, has a different value: '
                                    f'keep only roles.{AUTHOR})',

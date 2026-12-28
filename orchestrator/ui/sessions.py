@@ -56,7 +56,8 @@ def note_request(ctx, instance, cmd, args):
         if args.get('reason') != NEW_TASK_REASON:       # a new task is recorded with its title
             note(ctx, instance, 'command', argv=['plan', 'apply', '--reason', str(args.get('reason') or '')])
     else:
-        words = [str(v) for k, v in args.items() if k in ('task', 'service', 'key', 'value', 'priority', 'paths')]
+        words = [str(v) for k, v in args.items() if v is not None
+                 and k in ('task', 'agent', 'service', 'key', 'value', 'priority', 'paths')]
         note(ctx, instance, 'command', argv=[cmd, *words, *(['--now'] if args.get('now') else [])])
 
 

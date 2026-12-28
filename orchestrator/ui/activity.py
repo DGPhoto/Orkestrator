@@ -16,6 +16,9 @@ CATALOG = {
     'answer': ('OK', 'Your answer was saved.'),
     'answer_reconcile': ('WARN', 'The answer records were reconciled.'),
     'approval': ('OK', 'Approval was recorded.'),
+    'audit_done': ('WARN', 'The review after the merge found something to look at. The merge was not changed.'),
+    'audit_failed': ('WARN', 'The review after the merge could not be done.'),
+    'audit_start': ('INFO', 'Review of work already merged started.'),
     'blocked': ('QUESTION', 'Work is on hold. Your answer is needed.'),
     'branch_not_accepted': ('WARN', 'The branch could not be accepted. Nothing was changed.'),
     'budget_reached': ('WARN', 'The budget limit was reached.'),
@@ -84,6 +87,7 @@ CATALOG = {
     'safe_mode_cleared': ('OK', 'The safety pause ended.'),
     'scheduler': ('INFO', 'Could not check the starting version.'),
     'selected': ('INFO', 'Selected for work.'),
+    'second_review_skipped': ('WARN', 'The second review was skipped: the first one decides alone.'),
     'service_available': ('OK', 'The AI service is available again.'),
     'service_requires_human': ('ERROR', 'The AI service needs attention. Check the open questions.'),
     'service_reset_rejected': ('WARN', 'The AI service gave an unreliable reset time.'),
@@ -140,6 +144,7 @@ REQUESTS = {
     'pause': 'Work was paused, as you asked.', 'resume': 'Work continues, as you asked.',
     'stop': 'Your request to stop was received.', 'answer': 'Your answer was received.',
     'approve': 'Your approval was received.', 'plan-apply': 'Your change to the plan was received.',
+    'review-again': 'Your request for another review was received.',
     'scope-add': 'Your change to the plan was received.', 'priority-set': 'The new priority was received.',
 }
 # Why an AI step failed: the engine writes the kind of failure between brackets in its message.
@@ -238,10 +243,17 @@ def describe(record, tz=None, word='task'):
     if event in ('blocked', 'question_open'):
         phrase = question_text(data, phrase)
     if event == 'gate':
+        who = 'The second reviewer' if data.get('second') else 'The reviewer'
         if data.get('verdict') == 'APPROVED':
-            level, phrase = 'OK', 'The reviewer approved the changes.'
+            level, phrase = 'OK', f'{who} approved the changes.'
         elif data.get('verdict') == 'STOP':
-            phrase = 'The reviewer asked to stop work.'
+            phrase = f'{who} asked to stop work.'
+        else:
+            phrase = f'{who} requested changes.'
+    elif event == 'review_start' and data.get('second'):
+        phrase = 'Second review started.'
+    elif event == 'audit_done' and data.get('verdict') == 'APPROVED':
+        level, phrase = 'OK', 'The review after the merge found no problem.'
     elif event in ('service_wait', 'service_wait_repaired'):
         if str(record.get('agent') or '').startswith('network:'):
             phrase = 'The online copy of the project cannot be reached. Check the internet connection.'
@@ -287,7 +299,8 @@ def describe(record, tz=None, word='task'):
             n = int(count.group(1))
             phrase = (f'The files in the project folder ({n}) were saved as the first version.' if n
                       else 'The project folder is empty: the project starts from zero.')
-    elif event in ('config_reload_rejected', 'mode_note', 'email_failed', 'agent_chosen') or event.startswith('quota_'):
+    elif event in ('config_reload_rejected', 'mode_note', 'email_failed', 'agent_chosen', 'second_review_skipped',
+                   'audit_failed') or event.startswith('quota_'):
         phrase = str(data.get('summary') or phrase)
     elif event == 'step_start':
         phrase = {
@@ -295,6 +308,7 @@ def describe(record, tz=None, word='task'):
             'publish': 'Preparing changes for review.',
             'review': 'Preparing for review.',
             'integrate': 'Merging changes into the project.',
+            'audit': 'Preparing a review of work already merged.',
         }.get(data.get('step'), phrase)
     if level == 'QUESTION':
         question = data.get('question')
