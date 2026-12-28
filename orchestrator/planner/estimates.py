@@ -1,6 +1,7 @@
 """Local effort estimates and timing samples from completed work."""
 import json
 import math
+import re
 import sys
 from collections import defaultdict
 from statistics import median
@@ -55,27 +56,71 @@ def divide(points, goals, source):
     return [points * (share / total) for share in shares]
 
 
-def _events(root, directory):
-    folder = root / directory
+def _log_lines(folder, name, suffix):
     try:
         archive = folder / 'archive'
-        files = sorted(archive.glob('events-*.jsonl')) if direct_path(archive) else []
+        files = sorted(archive.glob(f'{name}-*.{suffix}')) if direct_path(archive) else []
     except (OSError, RuntimeError):
         files = []
-    for path in files + [folder / 'events.jsonl']:
+    for path in files + [folder / f'{name}.{suffix}']:
         try:
             if not direct_path(path) or not path.is_file() or path.stat().st_nlink != 1:
                 continue
             with path.open(encoding='utf-8-sig', errors='replace') as stream:
-                for line in stream:
-                    try:
-                        record = json.loads(line)
-                    except (ValueError, RecursionError):
-                        continue
-                    if isinstance(record, dict):
-                        yield record
+                yield from stream
         except (OSError, RuntimeError):
             continue
+
+
+def _events(root, directory):
+    for line in _log_lines(root / directory, 'events', 'jsonl'):
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+# The service records the full ID in data.sha and its first 12 digits in the message.
+_MERGED = re.compile(r'([\w.-]+): merged ([0-9a-fA-F]{7,64}) into \S+')
+
+
+def _integration_id(record):
+    data = record.get('data')
+    for fields in (data, record):
+        if isinstance(fields, dict):
+            for key in ('sha', 'integrated_sha'):
+                value = fields.get(key)
+                if isinstance(value, str) and re.fullmatch('[0-9a-fA-F]{7,64}', value):
+                    return value.lower()
+    message = record.get('message')
+    if isinstance(message, str):
+        match = _MERGED.fullmatch(message)
+        if match and match[1] == record.get('task'):
+            return match[2].lower()
+
+
+def _supplement_ids(root, samples, directory):
+    missing = {tid for tid, row in samples.items() if not row.get('sha') and 'lines' not in row}
+    if missing and directory == 'state':
+        for record in _events(root, 'logs'):
+            tid = record.get('task')
+            if record.get('event') == 'integrated' and isinstance(tid, str) and tid in missing:
+                sha = _integration_id(record)
+                if sha:
+                    samples[tid]['sha'] = sha
+                    missing.remove(tid)
+    if missing:
+        for line in _log_lines(root / 'logs', 'orchestrator', 'log'):
+            fields = line.split(maxsplit=3)
+            if len(fields) == 4 and fields[1] == 'INFO' and fields[2] in missing:
+                match = _MERGED.fullmatch(fields[3].rstrip())
+                if match and match[1] == fields[2]:
+                    samples[match[1]]['sha'] = match[2].lower()
+                    missing.remove(match[1])
+                    if not missing:
+                        break
 
 
 def _samples(events):
@@ -108,6 +153,7 @@ def _samples(events):
             totals[tid]['lines'] = changed
         if event == 'integrated' and totals[tid].get('develop'):
             completed[tid] = totals.pop(tid)
+            completed[tid]['sha'] = _integration_id(record)
     return completed
 
 
@@ -115,11 +161,13 @@ def history(root):
     for directory in ('state', 'logs'):
         samples = _samples(_events(root, directory))
         if samples:
+            _supplement_ids(root, samples, directory)
             return samples, f'{directory}/events.jsonl'
     return {}, 'defaults'
 
 
 def calibrate(samples, source, sources):
+    from_events = sum('lines' in row for row in samples.values())
     for branch in sources.values():
         for tid, count in branch.lines.items():
             samples[tid].setdefault('lines', count)
@@ -134,12 +182,17 @@ def calibrate(samples, source, sources):
     fixed = sum(medians[phase] or default for phase, default in DEFAULT_FIXED_HOURS.items())
     rate = median(rates) if rates else medians['develop'] or DEFAULT_HOURS_PER_POINT
     return dict(source=source, sample_size=len(samples), line_sample_size=len(rates),
+                line_sources={'events': from_events, 'git': len(rates) - from_events},
                 median_hours=medians, phase_counts=counts, fixed_hours=fixed, hours_per_point=rate)
 
 
 def summary(calibration):
     c = calibration
     fallback = ''
+    breakdown = ''
+    if c['line_sample_size']:
+        sources = c['line_sources']
+        breakdown = f", {sources['events']} from events and {sources['git']} from local Git history"
     if c['sample_size']:
         labels = {'publish': 'checks', 'review': 'review', 'integrate': 'integration'}
         missing = [label for phase, label in labels.items() if not c['phase_counts'][phase]]
@@ -148,6 +201,6 @@ def summary(calibration):
         if not c['line_sample_size']:
             fallback += 'One point uses the median development time. '
     return (f"Timing from {c['source']} ({c['sample_size']} completed tasks, "
-            f"{c['line_sample_size']} with changed line counts). {fallback}"
+            f"{c['line_sample_size']} with changed line counts{breakdown}). {fallback}"
             f"Fixed cost {c['fixed_hours']:.3f} h per task. Development {c['hours_per_point']:.3f} h per point. "
             "Times are estimates, not promises.")

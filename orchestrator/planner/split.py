@@ -133,8 +133,9 @@ def _replace(plan, tid, goals, weights):
                      objective=part.get('objective', title), description=part['description'],
                      allowed_paths=part['allowed_paths'],
                      acceptance_criteria=part['acceptance_criteria'])
-        if part.get('depends_on'):
-            child['depends_on'] = parent.get('depends_on', []) + part['depends_on']
+        if parent.get('depends_on') or part.get('depends_on'):
+            dependencies = parent.get('depends_on', []) + part.get('depends_on', [])
+            child['depends_on'] = list(dict.fromkeys(dependencies))
         if parent.get('development_branch'):
             child['development_branch'] = f"{parent['development_branch']}-{number}"
         children.append(child)

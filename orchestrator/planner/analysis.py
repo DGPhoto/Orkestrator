@@ -22,6 +22,7 @@ class BranchEvidence:
     changes: dict
     sizes: dict = field(default_factory=dict)
     lines: dict = field(default_factory=dict)
+    has_history: bool = False
 
 
 class Measurements:
@@ -32,7 +33,7 @@ class Measurements:
     def collect(self, root, plan, config):
         if self.sources is None:
             samples, source = estimates.history(root)
-            missing = {tid for tid, row in samples.items() if 'lines' not in row}
+            missing = {tid: row['sha'] for tid, row in samples.items() if 'lines' not in row}
             branches = evidence(root, plan, config, missing)
             self.sources = {key: BranchEvidence(*values) for key, values in branches.items()}
             self.calibration = estimates.calibrate(samples, source, self.sources)
@@ -318,6 +319,9 @@ def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, sc
     measurements = measurements or Measurements()
     measurements.collect(root, plan, config)
     report['calibration'] = measurements.calibration
+    if (measurements.calibration['line_sample_size'] < measurements.calibration['sample_size']
+            and not any(branch.has_history for branch in measurements.sources.values())):
+        report['warnings'].append('No local repository history is available to fill in missing line counts.')
     report['baselines'] = []
     branches = set()
     for tid, task in tasks.items():

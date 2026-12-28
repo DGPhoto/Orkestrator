@@ -48,7 +48,8 @@ def goals(config, task, folder, out, assignment, plan, manual):
         return [], {}
     if not 2 <= len(parts) <= 4:
         raise DraftError('Ask the reviewer for 2 to 4 parts.')
-    ids = {f"{task['id']}{n}" for n in range(1, len(parts) + 1)}
+    allowed = set(task.get('depends_on', []))
+    allowed.update(f"{task['id']}{n}" for n in range(1, len(parts) + 1))
     sections = {}
     for index, part in enumerate(parts, 1):
         tid = f"{task['id']}{index}"
@@ -64,8 +65,10 @@ def goals(config, task, folder, out, assignment, plan, manual):
                 raise DraftError(f'Each part needs a list of names or statements for {field}.')
         if not part['allowed_paths'] or not part['acceptance_criteria']:
             raise DraftError('Each part needs files and acceptance criteria.')
-        if not set(part['depends_on']) <= ids:
-            raise DraftError('The reviewer may only add dependencies between the new parts.')
+        for dependency in part['depends_on']:
+            if dependency not in allowed:
+                raise DraftError(f'{tid} cannot depend on {dependency!r}. Only the new parts and the '
+                                 'original prerequisites are allowed as dependencies.')
         for name in part['allowed_paths']:
             if context.is_directory(folder, name):
                 raise DraftError('Name individual files for each part instead of directories.')

@@ -157,6 +157,18 @@ def _owner(subject, prefixes):
         return None
 
 
+def _numstat(git, folder, base, head):
+    stats = git.run(folder, 'diff', '--numstat', '-z', '--no-renames', base, head, '--')
+    paths = set()
+    lines = 0
+    for entry in filter(None, stats.split('\0')):
+        added, removed, path = entry.split('\t', 2)
+        paths.add(path)
+        if added.isdecimal() and removed.isdecimal():
+            lines += int(added) + int(removed)
+    return paths, lines
+
+
 def _changes(git, folder, ref, prefixes, need_lines):
     lookup = dict(sorted(prefixes.items(), key=lambda pair: -len(pair[0])))
     log = git.run(folder, 'log', '--no-merges', '--format=%H%x09%P%x09%s', ref, '--')
@@ -177,15 +189,12 @@ def _changes(git, folder, ref, prefixes, need_lines):
             # One diff gives both the names and the line counts. A binary
             # change still counts as a file, with no measurable text lines.
             try:
-                stats = git.run(folder, 'diff', '--numstat', '-z', '--no-renames', base, head, '--')
+                paths, count = _numstat(git, folder, base, head)
             except GitError:
                 incomplete.add(tid)
             else:
-                for entry in filter(None, stats.split('\0')):
-                    added, removed, path = entry.split('\t', 2)
-                    changed[tid].add(path)
-                    if added.isdecimal() and removed.isdecimal():
-                        lines[tid] += int(added) + int(removed)
+                changed[tid].update(paths)
+                lines[tid] += count
                 continue
         changed[tid].update(git.diff_paths(folder, base, head))
     return ({tid: len(files) for tid, files in sorted(changed.items()) if files},
@@ -231,33 +240,78 @@ def _branch_inventory(git, folder, ref):
     return names, sizes
 
 
-def evidence(root, plan, config, need_lines=()):
+def _locations(root, folders, rid, branch):
+    integration = root / 'worktrees' / '_integration' / safe_name(f'{rid}__{branch}')
+    try:
+        if integration.resolve().is_relative_to(root):
+            yield integration
+    except (RuntimeError, OSError):
+        pass
+    yield from folders[rid]
+
+
+def _bare(folder):
+    return (folder / 'HEAD').is_file() and (folder / 'objects').is_dir()
+
+
+def _integration_lines(git, repositories, commits):
+    """Use the first local copy containing each integration and its first parent."""
+    lines = {}
+    for tid, sha in commits.items():
+        for folder in repositories:
+            try:
+                _, lines[tid] = _numstat(git, folder, sha + '^1', sha)
+                break
+            except GitError:
+                continue
+    return lines
+
+
+def _branch_history(git, locations, repositories, ref, prefixes, by_title):
+    names, sizes = None, {}
+    for folder in repositories:
+        try:
+            names, sizes = _branch_inventory(git, folder, ref)
+            changes, lines = _changes(git, folder, ref, prefixes, by_title)
+            return names, changes, sizes, lines, True
+        except GitError:
+            continue
+    for folder in locations:
+        if names is None and folder.is_dir() and not _bare(folder):
+            names, sizes = _inventory(folder)
+    return names, {}, sizes, {}, False
+
+
+def evidence(root, plan, config, need_lines):
     """One inventory and one history scan per repository and integration branch."""
     folders = local_folders(config)
     result = {}
     git = LocalGit(root)
-    for (rid, branch), prefixes in _prefixes(plan, root).items():
-        integration = root / 'worktrees' / '_integration' / safe_name(f'{rid}__{branch}')
-        locations = list(folders[rid])
-        try:
-            if integration.resolve().is_relative_to(root):
-                locations.insert(0, integration)
-        except (RuntimeError, OSError):
-            pass
-        ref = f'refs/heads/{branch}'
-        names, sizes, changes, lines = None, {}, {}, {}
-        for folder in locations:
-            bare = (folder / 'HEAD').is_file() and (folder / 'objects').is_dir()
-            if bare or (folder / '.git').exists():
-                try:
-                    names, sizes = _branch_inventory(git, folder, ref)
-                    changes, lines = _changes(git, folder, ref, prefixes, need_lines)
-                    break
-                except GitError:
-                    pass
-            if names is None and not bare and folder.is_dir():
-                names, sizes = _inventory(folder)
-        result[rid, branch] = names, changes, sizes, lines
+    # A recorded integration takes precedence over any guesses from commit titles.
+    by_title = {tid for tid, sha in need_lines.items() if not sha}
+    pending = {tid: sha for tid, sha in need_lines.items() if sha}
+    assignments = {t['id']: (t['repository'], t['integration_branch']) for t in plan['tasks']}
+    branches = _prefixes(plan, root)
+    if config and pending.keys() - assignments.keys():
+        # Older samples can belong to a branch no longer used by the selected plan.
+        for rid, repo in config.data['repositories'].items():
+            for branch in repo['integration_branches']:
+                branches.setdefault((rid, branch), None)
+    for key, prefixes in branches.items():
+        rid, branch = key
+        locations = list(_locations(root, folders, rid, branch))
+        repositories = [f for f in locations if (f / '.git').exists() or _bare(f)]
+        commits = {tid: sha for tid, sha in pending.items() if assignments.get(tid, key) == key}
+        measured = _integration_lines(git, repositories, commits)
+        for tid in measured:
+            del pending[tid]
+        if prefixes is None:
+            names, changes, sizes, lines, has_history = None, {}, {}, {}, False
+        else:
+            names, changes, sizes, lines, has_history = _branch_history(
+                git, locations, repositories, f'refs/heads/{branch}', prefixes, by_title)
+        lines.update({tid: n for tid, n in measured.items() if n})
+        result[key] = names, changes, sizes, lines, has_history or bool(measured)
     return result
 
 

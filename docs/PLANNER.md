@@ -222,7 +222,15 @@ The Planner looks for completed tasks in `state/events.jsonl`, then in the servi
 
 - For each task with an `integrated` event and measured development time, the Planner adds up the recorded work intervals for each phase. It pairs `step_start` with the corresponding end event, such as `develop_done`, `validation_ok`, `gate` or `integrated`. It ignores gaps between jobs, unfinished intervals, damaged records and intervals interrupted by a restart.
 - The fixed cost adds the separate median durations for checks, review and integration. A missing phase uses its own default.
-- One point represents 100 changed lines for calibration. The Planner takes the median of each measured task's development hours × 100 / changed lines. It uses a positive `data.changed_lines` count when present. Otherwise it counts additions and deletions in the local commits identified under **Changed files** below. Binary files contribute no lines. If no task has a usable line count, the median development duration supplies the time for one point. Without usable history all rates use the defaults.
+- One point represents 100 changed lines for calibration. The Planner takes the median of each measured task's development hours × 100 / changed lines. For example, a task that took one hour and added 150 lines and removed 50 contributes 0.5 hours per point.
+
+The report separates line counts from events and from local Git history. In JSON, `calibration.line_sample_size` is the number of tasks with a positive count. The two counts in `calibration.line_sources` (`events` and `git`) add up to that total.
+
+1. A positive `data.changed_lines` in the task's events takes priority.
+2. Otherwise the Planner looks for the integration commit recorded in the `integrated` event (`data.sha`) or in the service log, including archived logs. It adds the insertions and deletions between that commit and its first parent, even for a merge or a commit whose title omits the task ID. Binary files contribute no lines.
+3. For older records without a commit identifier, the Planner can still match commit titles as described under **Changed files** below.
+
+The Planner reads the instance's local integration copy first. It can also use an existing local repository configured for the project. It never fetches history or changes the working files. When no local history is available to fill in missing counts, the report warns you. Tasks without a usable count still contribute to the phase durations. If no task has a usable count, one point uses the median development duration. Without usable timing samples, all rates use the defaults.
 
 ## Counts and thresholds
 
@@ -279,6 +287,8 @@ The request uses the same read-only command checks, temporary workspace and time
 The reviewer receives the task ID, title, objective, description including any description file, allowed paths and acceptance criteria (up to 32 KiB together). The Planner can add a filtered list of file names within those paths, excerpts of cited files within them and the README, up to 128 KiB total. The [project and tool context](#tools-to-consider) includes tool descriptions when available. Other assignments stay private. Keep sensitive data out of the selected assignment.
 
 Each part needs a title, instructions, individual files and acceptance criteria. The Planner checks the files against the original paths and project rules. Parts sharing a file must be ordered by a dependency. Each original criterion must appear unchanged in at least one part. Check the assignments and dependencies under **After**.
+
+Each part inherits the original task's prerequisites, even if the reviewer omits them. Its `depends_on` list can repeat those prerequisites and name other new parts. The Planner keeps each dependency once. For example, if A needs P, both `["P", "A1"]` and `["A1"]` give A2 the same prerequisites. The Planner rejects cycles and names any unknown task or additional task from the plan that the reviewer tries to add as a prerequisite.
 
 The reviewer is asked to mark files used for context as read-only. If a part mentions a file outside its own allowed paths, a warning names the part and file beside the full instructions under **After**. This check includes files assigned to another part even if they do not exist yet. A reference grants no permission to edit the file. The Planner rejects direct edit instructions it recognizes, such as “Change `plan.json`.” Check each warning yourself because wording can vary.
 
