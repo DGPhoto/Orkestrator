@@ -248,6 +248,21 @@ class Split(unittest.TestCase):
         self.assertFalse(self.out.exists())
         self.tasks.append(task('U', 'doc/u'))
         self.write()
+        # A occupies one slot. F1 and F2 run in sequence, adding only fixed cost.
+        rejected = self.run_split()
+        comparison = rejected.split('Split F into F1, F2.')[1].split('Split A into')[0]
+        self.assertIn('The estimated critical path takes the same time', comparison)
+        self.assertIn('No improvement. The parts do not overlap', comparison)
+        self.assertIn('fixed cost', comparison)
+        self.assertNotIn('Average parallelism increases', comparison)
+        self.assertIn('No proposal saved', rejected)
+        self.assertFalse(self.out.exists())
+
+        # Give both parts first access to the slots without changing the conflict ranking.
+        plan = json.loads(self.source.read_bytes())
+        plan['priorities'] = ['high', 'normal']
+        engine.tasks_by_id(plan)['F']['priority'] = 'high'
+        self.source.write_text(engine.plan_text(plan), encoding='utf-8')
         log = self.run_split().split('Tasks to check in order')[1]
         self.assertLess(log.index('X  Conflicts'), log.index('F  Conflicts'))
         self.assertLess(log.index('F  Conflicts'), log.index('A  Conflicts'))

@@ -128,6 +128,76 @@ class WeightedPlanner(unittest.TestCase):
         self.assertIn('Average parallelism increases', log)
         self.assertTrue((self.out / 'plan.json').is_file())
 
+    def use_three_slots(self):
+        settings = self.root / 'project.json'
+        config = json.loads(settings.read_bytes())
+        config['workers']['development'] = 3
+        save(settings, config)
+
+    def split_beside_long_task(self, points, dependencies):
+        self.use_three_slots()
+        parent = task('A', allowed_paths=['feature/*'], description='Build a feature.', estimate=points)
+        save(self.plan, dict(schema_version=1, tasks=[parent, task('B', estimate=10)]))
+        self.review.return_value = {'parts': [
+            dict(title=name, description='Implement ' + name, allowed_paths=[f'feature/{name}.py'],
+                 acceptance_criteria=['Checks pass'], depends_on=deps)
+            for name, deps in zip(('first', 'second', 'join'), dependencies)]}
+        log = self.cli('split', '--assist', '--task', 'A', '--out', self.out)
+        self.assertEqual(log.count('Critical path  B  |  10.500 estimated hours'), 2)
+        return log
+
+    def test_tie_rejects_parallel_parts_that_finish_later_due_to_fixed_cost(self):
+        log = self.split_beside_long_task(0.75, [[], [], ['A1', 'A2']])
+        self.assertIn('No improvement', log)
+        self.assertIn('fixed cost', log)
+        self.assertIn('1.000 hours of work', log)
+        self.assertIn('1.500 h instead of 1.250 h', log)
+        self.assertNotIn('Average parallelism increases', log)
+        self.assertFalse((self.out / 'plan.json').exists())
+
+    def test_tie_rejects_serial_parts_despite_higher_weighted_average(self):
+        log = self.split_beside_long_task(0.75, [[], ['A1']])
+        self.assertIn('Weighted average parallelism  1.12', log)
+        self.assertIn('Weighted average parallelism  1.17', log)
+        self.assertIn('No improvement', log)
+        self.assertIn('do not overlap', log)
+        self.assertIn('fixed cost', log)
+        self.assertIn('0.500 hours of work', log)
+        self.assertNotIn('Average parallelism increases', log)
+        self.assertFalse((self.out / 'plan.json').exists())
+
+    def test_tie_accepts_parallel_parts_that_finish_before_original_task(self):
+        log = self.split_beside_long_task(9, [[], [], ['A1', 'A2']])
+        self.assertIn('same time', log)
+        self.assertIn('7.000 h instead of 9.500 h', log)
+        proposal = json.loads((self.out / 'plan.json').read_bytes())
+        sim = self.analyze(*proposal['tasks'])['simulation']
+        self.assertEqual(sim['schedule'], [['A1', 'A2', 'B'], ['A3']])
+        self.assertEqual(sim['timeline']['A3']['finish_hours'], 7)
+
+    def test_automatic_split_skips_serial_parts_even_when_narrower_paths_let_them_start_early(self):
+        self.use_three_slots()
+        # C and E block F but not its parts. A shared resource still serializes F1 and F2.
+        tasks = [task('B', estimate=15, allowed_paths=['doc/b.md'], description='Edit doc/b.md'),
+                 task('C'), task('E', depends_on=['C']),
+                 task('F', estimate=1, allowed_paths=['src/*'], shared_resources=['catalog'],
+                      description='Index src/a.py. Export src/b.py.'),
+                 task('G', estimate=3, allowed_paths=['lib/*'], depends_on=['F'],
+                      description='Parse lib/a.py. Display lib/b.py.')]
+        for tid in ('H', 'J'):
+            tasks.append(task(tid, allowed_paths=[f'lib/{tid}.py'], description=f'Edit lib/{tid}.py',
+                              depends_on=['F']))
+        save(self.plan, dict(schema_version=1, tasks=tasks))
+        log = self.cli('split', '--out', self.out)
+        first, second = log.split('Split G into G1, G2.')
+        self.assertIn('Split F into F1, F2.', first)
+        self.assertIn('2.000 h instead of 5.000 h', first)
+        self.assertIn('do not overlap', first)
+        self.assertIn('same time', second)
+        saved = json.loads((self.out / 'plan.json').read_bytes())
+        self.assertEqual([t['id'] for t in saved['tasks']], ['B', 'C', 'E', 'F', 'G1', 'G2', 'H', 'J'])
+        self.review.assert_not_called()
+
     def test_local_split_persists_proportional_shares_of_inferred_weight(self):
         parent = task('A', allowed_paths=['src/*'],
                       description='Index src/a.py and src/b.py. Export src/c.py.')

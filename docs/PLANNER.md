@@ -196,7 +196,7 @@ A starts first. Its scope overlaps both B and C, so only A starts. D waits for A
 
 ## How time estimates work
 
-Times are estimates. Approval delays, service availability, and the actual difficulty of the work can change the outcome. The map shows the same critical path, hours and timing source as the analysis. Each task in the analysis has a weight in points and an estimated duration in hours on its map card.
+Times are estimates. Approval delays, service availability, and the actual difficulty of the work can change the outcome. The map shows the same critical path, hours and timing source as the analysis. Both the analysis report and the map cards show each task's weight in points and estimated duration in hours.
 
 ### Set or check the weight
 
@@ -284,11 +284,15 @@ The reviewer is asked to mark files used for context as read-only. If a part men
 
 For task A, every split needs the IDs A1 and A2. If either is already in the plan, even with different capitalization, the Planner stops before contacting the reviewer. It checks any additional IDs when it validates the proposal. If the plan or the selected task's description file changes during review, the Planner discards the proposal. Check the latest instructions and run the command again.
 
-With or without `--assist`, the Planner saves a proposal if the **estimated critical path is shorter**, or if **the hours are equal and weighted average parallelism increases**. A longer schedule is rejected even if the split removes conflicts or lets more tasks start immediately. If the estimate does not improve, the Planner explains why and exits successfully without saving a proposal.
+With or without `--assist`, the Planner saves a proposal if the **estimated critical path is shorter**. If the estimated hours are equal, **at least two parts must overlap in time and the last part must finish no later than the original task**. A part starting exactly when another finishes does not count as overlap. Extra checks, review and integration increase total work and can raise weighted average parallelism even when every part runs in sequence. That increase alone does not qualify.
+
+The Planner rejects a longer schedule even if the split removes conflicts or lets more tasks start immediately. If no split improves the estimate, the Planner explains why and exits successfully without saving a proposal.
 
 The parts share the original development points in proportion to their file and allowed path contributions from the table above. Each part pays the full fixed cost. The proposal saves each share as `estimate` so that analyzing or mapping the same proposal with the same history reproduces the comparison. The Planner uses the same local measurements for both sides.
 
 For example, split one task into three equally weighted parts. The first two run together and the third needs both. With two free slots and default rates, a 9-point task takes 9.5 hours. Each part takes 3.5 hours. The path takes 7 hours even though total work rises to 10.5 hours. For a 0.75-point task, the estimate rises from 1.25 to 1.5 hours. The extra fixed cost on the path outweighs the time saved by working in parallel.
+
+Now let an independent 10-point task run in a third slot. The plan takes 10.5 hours in both cases, with or without the split. The Planner accepts the 9-point split because the parts overlap and finish 2.5 hours earlier. It rejects the 0.75-point split because the last part finishes 0.25 hours later.
 
 If work starts or finishes during the review, check the latest state and repeat the comparison. A failed review or invalid proposal returns exit code 1. The output folder may remain empty. Nothing is applied automatically.
 

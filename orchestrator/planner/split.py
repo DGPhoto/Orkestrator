@@ -129,8 +129,9 @@ def _replace(plan, tid, goals, weights):
         child = copy.deepcopy(parent)
         child.pop('description_file', None)  # Its instructions are now inline.
         title = part.get('title', f"{parent['title']} ({number})")
-        child.update(id=f'{tid}{number}', estimate=weights[number - 1], title=title, objective=part.get('objective', title),
-                     description=part['description'], allowed_paths=part['allowed_paths'],
+        child.update(id=f'{tid}{number}', estimate=weights[number - 1], title=title,
+                     objective=part.get('objective', title), description=part['description'],
+                     allowed_paths=part['allowed_paths'],
                      acceptance_criteria=part['acceptance_criteria'])
         if part.get('depends_on'):
             child['depends_on'] = parent.get('depends_on', []) + part['depends_on']
@@ -196,7 +197,31 @@ def _check_parts(before, after, proposal, tid, ids, reviewed):
             raise DraftError(f'Cannot split {tid}. Check the files named in each instruction.')
 
 
-def _improves(before, after, ids):
+def _improves_tie(old, new, parent, ids, fixed):
+    # Extra checks alone raise work / elapsed time. Look for actual concurrent parts.
+    if parent not in old['timeline'] or any(tid not in new['timeline'] for tid in ids):
+        print('No improvement. The schedule does not include all the work being compared.')
+        return False
+    intervals = sorted((new['timeline'][tid]['start_hours'], new['timeline'][tid]['finish_hours'])
+                       for tid in ids)
+    overlap = any(right[0] < left[1] for left, right in zip(intervals, intervals[1:]))
+    original = old['timeline'][parent]['finish_hours']
+    finish = max(end for _, end in intervals)
+    print('The estimated critical path takes the same time.')
+    if finish != original:
+        print(f'The last part finishes at {finish:.3f} h instead of {original:.3f} h.')
+    if overlap and finish <= original:
+        print('The parts overlap and finish no later than the original task.')
+        return True
+    if not overlap:
+        print('No improvement. The parts do not overlap.')
+    else:
+        print('No improvement. The parts overlap but finish later than the original task.')
+    print(f'The fixed cost of extra checks, review and integration adds {(len(ids) - 1) * fixed:.3f} hours of work.')
+    return False
+
+
+def _improves(before, after, parent, ids):
     if after['conflicts']:
         delta = len(after['conflicts']) - len(before['conflicts'])
         print(f'\nConflicts remain. Change in conflicting pairs {delta:+d}.')
@@ -212,31 +237,28 @@ def _improves(before, after, ids):
         print('The estimated number of starts with available slots does not increase.')
     old, new = before['simulation'], after['simulation']
     change = new['critical_path_hours'] - old['critical_path_hours']
-    parallel = new['weighted_average_parallelism'] > old['weighted_average_parallelism']
     if new['steps'] < old['steps']:
         print('The schedule uses fewer steps (start groups).')
     elif new['steps'] > old['steps']:
         print('The split adds steps (start groups).')
-    if parallel:
-        print('Average parallelism increases when weighted by time.')
-    if change < 0:
-        print(f'The estimated critical path is {-change:.3f} hours shorter.')
-        return True
-    if change == 0 and parallel:
-        print('The estimated critical path takes the same time.')
-        return True
+    fixed = after['calibration']['fixed_hours']
     if change > 0:
         print(f'No improvement. The estimated critical path is {change:.3f} hours longer.')
         extra = len(new['critical_path']) - len(old['critical_path'])
-        fixed = after['calibration']['fixed_hours']
         if extra > 0:
             print(f'The fixed cost of checks, review and integration adds {extra * fixed:.3f} hours '
                   f'to this path ({fixed:.3f} hours per task).')
             if extra * fixed > change:
                 print('This outweighs the development time saved on the path.')
+        return False
+    if change == 0:
+        if not _improves_tie(old, new, parent, ids, fixed):
+            return False
     else:
-        print('No improvement. The estimated time is unchanged and weighted parallelism does not increase.')
-    return False
+        print(f'The estimated critical path is {-change:.3f} hours shorter.')
+    if new['weighted_average_parallelism'] > old['weighted_average_parallelism']:
+        print('Average parallelism increases when weighted by time.')
+    return True
 
 
 def _suggest(plan, selected, config, source, out, include_completed, assisted, catalog):
@@ -305,7 +327,7 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted, c
                                         proposal, children, catalog)
         print(f"\nSplit {tid} into {', '.join(ids)}.")
         _show('After', proposal, after, ids, references=references)
-        if _improves(before, after, ids):
+        if _improves(before, after, tid, ids):
             return proposal, text, before
     return None
 
