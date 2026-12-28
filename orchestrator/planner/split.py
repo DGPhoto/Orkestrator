@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..core import plan as engine
 from ..core.config import ConfigError, load_config
-from . import analysis, assist, context, tools
+from . import analysis, assist, context, estimates, tools
 from .draft import _destination, _rename_noreplace
 from .evidence import cited_files
 from .reviewer import DraftError
@@ -121,7 +121,7 @@ def _goals(task, row, text, folder):
     return goals
 
 
-def _replace(plan, tid, goals):
+def _replace(plan, tid, goals, weights):
     proposal = copy.deepcopy(plan)
     parent = engine.tasks_by_id(proposal)[tid]
     children = []
@@ -129,7 +129,7 @@ def _replace(plan, tid, goals):
         child = copy.deepcopy(parent)
         child.pop('description_file', None)  # Its instructions are now inline.
         title = part.get('title', f"{parent['title']} ({number})")
-        child.update(id=f'{tid}{number}', title=title, objective=part.get('objective', title),
+        child.update(id=f'{tid}{number}', estimate=weights[number - 1], title=title, objective=part.get('objective', title),
                      description=part['description'], allowed_paths=part['allowed_paths'],
                      acceptance_criteria=part['acceptance_criteria'])
         if part.get('depends_on'):
@@ -167,8 +167,9 @@ def _show(label, plan, report, ids, *, references=None):
             print(f'    - {criterion}')
 
 
-def _analyze(plan, config, path, include_completed):
-    report = analysis.analyze(plan, config.root, config, remaining_only=not include_completed)
+def _analyze(plan, config, path, include_completed, measurements):
+    report = analysis.analyze(plan, config.root, config, remaining_only=not include_completed,
+                              measurements=measurements)
     report.update(plan_file=str(path), include_completed=include_completed)
     if report['errors']:
         raise DraftError(analysis.render(report))
@@ -210,21 +211,37 @@ def _improves(before, after, ids):
     if after['first_start']['limited_count'] <= before['first_start']['limited_count']:
         print('The estimated number of starts with available slots does not increase.')
     old, new = before['simulation'], after['simulation']
+    change = new['critical_path_hours'] - old['critical_path_hours']
+    parallel = new['weighted_average_parallelism'] > old['weighted_average_parallelism']
     if new['steps'] < old['steps']:
-        print('The remaining work takes fewer steps.')
+        print('The schedule uses fewer steps (start groups).')
+    elif new['steps'] > old['steps']:
+        print('The split adds steps (start groups).')
+    if parallel:
+        print('Average parallelism increases when weighted by time.')
+    if change < 0:
+        print(f'The estimated critical path is {-change:.3f} hours shorter.')
         return True
-    if new['steps'] == old['steps'] and new['average_parallelism'] > old['average_parallelism']:
-        print('Average parallelism increases with the same number of steps.')
+    if change == 0 and parallel:
+        print('The estimated critical path takes the same time.')
         return True
-    if new['steps'] > old['steps']:
-        print('No improvement. The split adds steps to the critical path.')
+    if change > 0:
+        print(f'No improvement. The estimated critical path is {change:.3f} hours longer.')
+        extra = len(new['critical_path']) - len(old['critical_path'])
+        fixed = after['calibration']['fixed_hours']
+        if extra > 0:
+            print(f'The fixed cost of checks, review and integration adds {extra * fixed:.3f} hours '
+                  f'to this path ({fixed:.3f} hours per task).')
+            if extra * fixed > change:
+                print('This outweighs the development time saved on the path.')
     else:
-        print('No improvement. The split saves no steps and average parallelism does not increase.')
+        print('No improvement. The estimated time is unchanged and weighted parallelism does not increase.')
     return False
 
 
 def _suggest(plan, selected, config, source, out, include_completed, assisted, catalog):
-    before = _analyze(plan, config, source, include_completed)
+    measurements = analysis.Measurements()
+    before = _analyze(plan, config, source, include_completed, measurements)
     tasks = engine.tasks_by_id(plan)
     if selected is not None and selected not in tasks:
         raise DraftError(f'Unknown task. Choose an ID from {source}.')
@@ -272,8 +289,10 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted, c
         except DraftError as exc:
             print(f'No split for {tid}. {exc}')
             continue
-        proposal = _replace(plan, tid, goals)
-        after = _analyze(proposal, config, out / 'plan.json', include_completed)
+        branch = task['repository'], task['integration_branch']
+        weights = estimates.divide(row['weight'], goals, measurements.sources[branch])
+        proposal = _replace(plan, tid, goals, weights)
+        after = _analyze(proposal, config, out / 'plan.json', include_completed, measurements)
         ids = [task['id'] for task in proposal['tasks'] if task['id'] not in tasks]
         references = _check_parts(before, after, proposal, tid, ids, sections is not None)
         if sections is not None:

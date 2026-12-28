@@ -1,6 +1,7 @@
 """Local file names and past task sizes. Never fetch, check out a branch or create logs."""
 import os
 import re
+import stat
 import subprocess
 from collections import defaultdict
 from itertools import chain
@@ -156,10 +157,12 @@ def _owner(subject, prefixes):
         return None
 
 
-def _changes(git, folder, ref, prefixes):
+def _changes(git, folder, ref, prefixes, need_lines):
     lookup = dict(sorted(prefixes.items(), key=lambda pair: -len(pair[0])))
     log = git.run(folder, 'log', '--no-merges', '--format=%H%x09%P%x09%s', ref, '--')
     changed = defaultdict(set)
+    lines = defaultdict(int)
+    incomplete = set()
     for line in log.splitlines():
         fields = line.split('\t', 2)
         if len(fields) != 3:
@@ -168,14 +171,34 @@ def _changes(git, folder, ref, prefixes):
         if not re.fullmatch('[0-9a-f]+', head) or not re.fullmatch('[0-9a-f]+', base):
             continue
         tid = _owner(subject, lookup)
-        if tid:
-            changed[tid].update(git.diff_paths(folder, base, head))
-    return {tid: len(files) for tid, files in sorted(changed.items()) if files}
+        if not tid:
+            continue
+        if tid in need_lines and tid not in incomplete:
+            # One diff gives both the names and the line counts. A binary
+            # change still counts as a file, with no measurable text lines.
+            try:
+                stats = git.run(folder, 'diff', '--numstat', '-z', '--no-renames', base, head, '--')
+            except GitError:
+                incomplete.add(tid)
+            else:
+                for entry in filter(None, stats.split('\0')):
+                    added, removed, path = entry.split('\t', 2)
+                    changed[tid].add(path)
+                    if added.isdecimal() and removed.isdecimal():
+                        lines[tid] += int(added) + int(removed)
+                continue
+        changed[tid].update(git.diff_paths(folder, base, head))
+    return ({tid: len(files) for tid, files in sorted(changed.items()) if files},
+            {tid: count for tid, count in lines.items() if count and tid not in incomplete})
 
 
-def _file_names(folder):
-    """Fallback when the branch is unavailable. Read names only, skipping links and metadata."""
-    names = set()
+def _inventory(folder):
+    """Use only directory metadata when the integration branch is unavailable."""
+    names, sizes = set(), {}
+
+    def unlinked(info):
+        return not (stat.S_ISLNK(info.st_mode) or
+                    getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
     def failed(error):
         raise error
@@ -183,15 +206,32 @@ def _file_names(folder):
     try:
         for directory, dirs, files in os.walk(folder, onerror=failed):
             here = Path(directory)
-            dirs[:] = [d for d in dirs if d.lower() != '.git' and not (here / d).is_symlink()]
+            dirs[:] = [d for d in dirs if d.lower() != '.git' and unlinked((here / d).lstat())]
             for name in files:
-                names.add((here / name).relative_to(folder).as_posix())
+                path = here / name
+                rel = path.relative_to(folder).as_posix()
+                names.add(rel)
+                info = path.lstat()
+                if unlinked(info) and stat.S_ISREG(info.st_mode):
+                    sizes[rel] = info.st_size
     except OSError:
-        return None
-    return names
+        return None, {}
+    return names, sizes
 
 
-def evidence(root, plan, config):
+def _branch_inventory(git, folder, ref):
+    names, sizes = set(), {}
+    listing = git.run(folder, 'ls-tree', '-r', '-l', '-z', ref, '--')
+    for record in filter(None, listing.split('\0')):
+        meta, sep, path = record.partition('\t')
+        names.add(path if sep else record)
+        fields = meta.split()
+        if sep and len(fields) == 4 and fields[0] in ('100644', '100755') and fields[3].isdigit():
+            sizes[path] = int(fields[3])
+    return names, sizes
+
+
+def evidence(root, plan, config, need_lines=()):
     """One inventory and one history scan per repository and integration branch."""
     folders = local_folders(config)
     result = {}
@@ -205,20 +245,19 @@ def evidence(root, plan, config):
         except (RuntimeError, OSError):
             pass
         ref = f'refs/heads/{branch}'
-        names, changes = None, {}
+        names, sizes, changes, lines = None, {}, {}, {}
         for folder in locations:
             bare = (folder / 'HEAD').is_file() and (folder / 'objects').is_dir()
             if bare or (folder / '.git').exists():
                 try:
-                    tree = git.run(folder, 'ls-tree', '-r', '-z', '--name-only', ref, '--')
-                    names = set(filter(None, tree.split('\0')))
-                    changes = _changes(git, folder, ref, prefixes)
+                    names, sizes = _branch_inventory(git, folder, ref)
+                    changes, lines = _changes(git, folder, ref, prefixes, need_lines)
                     break
                 except GitError:
                     pass
             if names is None and not bare and folder.is_dir():
-                names = _file_names(folder)
-        result[rid, branch] = names, changes
+                names, sizes = _inventory(folder)
+        result[rid, branch] = names, changes, sizes, lines
     return result
 
 

@@ -1,6 +1,7 @@
 """Deterministic plan checks and an estimate of which tasks can start together."""
 import math
 from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
 
@@ -9,9 +10,32 @@ from ..core import plan as engine
 from ..core.gitops import Perimeter
 from ..core.state import DONE, FIXING, RUNNING_STATUS, SUSPENDED
 from ..core.util import read_json, safe_name
+from . import estimates
 from .context import server_definition, settings_file
 from .evidence import cited_files, evidence
 from .tools import tool_line
+
+
+@dataclass
+class BranchEvidence:
+    names: set | None
+    changes: dict
+    sizes: dict = field(default_factory=dict)
+    lines: dict = field(default_factory=dict)
+
+
+class Measurements:
+    """Freeze local measurements for both sides of a comparison."""
+    def __init__(self):
+        self.sources = None
+
+    def collect(self, root, plan, config):
+        if self.sources is None:
+            samples, source = estimates.history(root)
+            missing = {tid for tid, row in samples.items() if 'lines' not in row}
+            branches = evidence(root, plan, config, missing)
+            self.sources = {key: BranchEvidence(*values) for key, values in branches.items()}
+            self.calibration = estimates.calibrate(samples, source, self.sources)
 
 
 def load_plan(root, explicit):
@@ -86,30 +110,29 @@ def _work_plan(plan, root, report, remaining_only, with_details):
     return {**plan, 'tasks': tasks}
 
 
-def _parallel(ready, conflicts, limit=None):
-    selected = []
+def _parallel(ready, conflicts, limit=None, active=()):
+    selected = list(active)
     for tid in ready:
+        if len(selected) == limit:
+            break
         if all(frozenset((tid, other)) not in conflicts for other in selected):
             selected.append(tid)
-            if len(selected) == limit:
-                break
-    return selected
+    return selected[len(active):]
 
 
-def _critical_path(schedule, tasks, conflicts):
-    """Trace one binding constraint per step, preferring actual dependencies."""
-    if not schedule:
-        return []
-    path = [schedule[-1][0]]
-    for previous in reversed(schedule[:-1]):
-        tid = path[-1]
-        deps = tasks[tid].get('depends_on', [])
-        # Otherwise a conflicting peer or a full set of slots delayed this task.
-        blocker = next((p for p in previous if p in deps), None)
-        if blocker is None:
-            blocker = next((p for p in previous if frozenset((tid, p)) in conflicts), previous[0])
-        path.append(blocker)
-    return path[::-1]
+def _blocker(tid, finished, deps, conflicts):
+    """Trace the constraint released at this start, preferring a direct dependency."""
+    for other in finished:
+        if other in deps[tid]:
+            return other
+    for other in finished:
+        if frozenset((tid, other)) in conflicts:
+            return other
+    return finished[0] if finished else None
+
+
+# Keep simultaneous finishes together, including fractional shares of a split.
+HOUR_DIGITS = 9
 
 
 def _simulate(plan, tasks, conflicts, config, report):
@@ -128,22 +151,43 @@ def _simulate(plan, tasks, conflicts, config, report):
     report['first_start'] = {'theoretical': selected, 'theoretical_count': len(selected),
                              'workers': workers, 'max_sessions': sessions, 'limited': limited,
                              'limited_count': len(limited) if limited is not None else None}
-    # Each task occupies a slot for one step. No size estimate in time units is available.
-    wave = selected[:limit]
-    schedule = []
+    durations = {row['id']: row['estimated_hours'] for row in report['tasks']}
+    active, previous, timeline = {}, {}, {}
+    schedule, finished = [], []
     done = set()
-    while wave:
-        schedule.append(wave)
-        done.update(wave)
-        pending = [tid for tid in pending if tid not in done]
-        wave = _parallel((tid for tid in pending if deps[tid] <= done), conflicts, limit)
+    now = peak = 0
+    while pending or active:
+        ready = (tid for tid in pending if deps[tid] <= done)
+        batch = _parallel(ready, conflicts, limit, active)
+        if batch:
+            schedule.append(batch)
+            for tid in batch:
+                previous[tid] = _blocker(tid, finished, deps, conflicts)
+                active[tid] = round(now + durations[tid], HOUR_DIGITS)
+                timeline[tid] = dict(start_hours=now, finish_hours=active[tid])
+            pending = [tid for tid in pending if tid not in active]
+        if not active:
+            break
+        peak = max(peak, len(active))
+        now = min(active.values())
+        finished = [tid for tid, end in active.items() if end == now]
+        for tid in finished:
+            del active[tid]
+            done.add(tid)
     if pending:
         report['warnings'].append('These tasks need unapproved work and are excluded from the estimate  '
                                   + ', '.join(pending))
-    report['simulation'] = dict(schedule=schedule, steps=len(schedule),
-                                max_parallelism=max(map(len, schedule), default=0),
-                                average_parallelism=len(done) / len(schedule) if schedule else 0,
-                                critical_path=_critical_path(schedule, tasks, conflicts))
+    path = []
+    last = finished[0] if finished else None
+    while last is not None:
+        path.append(last)
+        last = previous[last]
+    work = round(math.fsum(durations[tid] for tid in timeline), HOUR_DIGITS)
+    report['simulation'] = dict(schedule=schedule, steps=len(schedule), timeline=timeline,
+                                total_hours=now, critical_path_hours=now, work_hours=work,
+                                max_parallelism=peak, critical_path=path[::-1],
+                                weighted_average_parallelism=work / now if now else 0,
+                                average_parallelism=len(done) / len(schedule) if schedule else 0)
 
 
 def _conflict(a, b, reasons):
@@ -180,7 +224,8 @@ def _size_limit(max_cited, typical):
     return max_cited if max_cited is not None else max(10, math.ceil(2 * (typical or 0)))
 
 
-def _task_report(task, file_text, predecessors, repo, names, changes, max_cited, scope_ratio):
+def _task_report(task, file_text, predecessors, repo, source, calibration, max_cited, scope_ratio):
+    names, changes = source.names, source.changes
     tid = task['id']
     patterns = task['allowed_paths']
     perimeter = Perimeter(repo, patterns)
@@ -201,7 +246,10 @@ def _task_report(task, file_text, predecessors, repo, names, changes, max_cited,
         warnings.append('No file names found. Add the files to the task description if known.')
     if outside:
         warnings.append('Files outside the allowed paths. Check the description and repository rules.')
-    row = {'id': tid, 'status': task.get('status', 'approved'), 'priority': task['priority'],
+    points, method = estimates.weight(task, text, cited, source.sizes, warnings)
+    hours = points * calibration['hours_per_point'] + calibration['fixed_hours']
+    row = {'weight': points, 'weight_source': method, 'estimated_hours': round(hours, HOUR_DIGITS),
+           'id': tid, 'status': task.get('status', 'approved'), 'priority': task['priority'],
            'repository': task['repository'], 'integration_branch': task['integration_branch'],
            'allowed_paths': patterns, 'allowed_count': allowed, 'depends_on': task.get('depends_on', []),
            'ancestors': sorted(predecessors), 'cited_files': cited, 'cited_count': len(cited) or None,
@@ -250,7 +298,7 @@ def _validate(plan, config):
 
 
 def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, scope_ratio=3,
-            with_details=False):
+            with_details=False, measurements=None):
     """Analyze an in-memory plan without installing it. The caller loads the optional configuration."""
     root = Path(root).resolve()
     report = {'errors': _validate(plan, config), 'warnings': [], 'conflicts': [], 'tasks': [], 'first_start': None}
@@ -266,15 +314,17 @@ def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, sc
     predecessors = engine.ancestors(work)
     conflicts = engine.concurrent_conflicts(work)
     report['conflicts'] = [_conflict(tasks[a], tasks[b], reasons) for a, b, reasons in conflicts.values()]
-    _simulate(work, tasks, conflicts, config, report)
     # Completed tasks still identify past commits on the integration branch.
-    sources = evidence(root, plan, config) if tasks else {}
+    measurements = measurements or Measurements()
+    measurements.collect(root, plan, config)
+    report['calibration'] = measurements.calibration
     report['baselines'] = []
     branches = set()
     for tid, task in tasks.items():
         repo = config.repo(task['repository']) if config else {}
         key = task['repository'], task['integration_branch']
-        names, changes = sources[key]
+        source = measurements.sources[key]
+        changes = source.changes
         if key not in branches:
             branches.add(key)
             typical = median(changes.values()) if changes else None
@@ -282,8 +332,9 @@ def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, sc
                                         'sample_size': len(changes), 'median_changed': typical,
                                         'max_cited': _size_limit(max_cited, typical), 'scope_ratio': scope_ratio})
         file_text = report['details'][tid]['file_text'] if with_details else _description_file(root, task)
-        report['tasks'].append(_task_report(task, file_text, predecessors[tid], repo, names, changes,
-                                            max_cited, scope_ratio))
+        report['tasks'].append(_task_report(task, file_text, predecessors[tid], repo, source,
+                                            measurements.calibration, max_cited, scope_ratio))
+    _simulate(work, tasks, conflicts, config, report)
     return report
 
 
@@ -323,9 +374,14 @@ def render(report):
               f"  |  {start['theoretical_count']} without slot limits",
               f"Conflicting pairs  {len(report['conflicts'])}",
               f"Main warnings  {main_warnings(report)}",
-              f"Steps  {sim['steps']}  |  Maximum parallelism  {sim['max_parallelism']}"
-              f"  |  Average parallelism  {sim['average_parallelism']:.2f}",
-              "Critical path  " + (' -> '.join(sim['critical_path']) or 'none')]
+              estimates.summary(report['calibration']),
+              f"Estimated time  {sim['total_hours']:.3f} h  |  Total work  {sim['work_hours']:.3f} h",
+              f"Weighted average parallelism  {sim['weighted_average_parallelism']:.2f}"
+              f"  |  Maximum parallelism  {sim['max_parallelism']}",
+              f"Start groups  |  Steps  {sim['steps']}"
+              f"  |  Average parallelism  {sim['average_parallelism']:.2f} starts per group",
+              "Critical path  " + (' -> '.join(sim['critical_path']) or 'none')
+              + f"  |  {sim['critical_path_hours']:.3f} estimated hours"]
     lines.extend(f'Warning  {w}' for w in report['warnings'])
     for baseline in report['baselines']:
         history = 'No past changes found'
@@ -351,6 +407,8 @@ def render(report):
     for row in report['tasks']:
         lines += ['', f"{row['id']}  {row['status']}  {row['priority']}  "
                       f"{row['repository']} / {row['integration_branch']}",
+                  f"  Estimated weight  {row['weight']:.3f} points ({row['weight_source']})"
+                  f"  |  {row['estimated_hours']:.3f} estimated hours",
                   f"  Depends on {listed(row['depends_on'])}  |  All predecessors {listed(row['ancestors'])}",
                   f"  Allowed paths  {listed(row['allowed_paths'])}",
                   f"  Cited files  {listed(row['cited_files']) if row['cited_files'] else 'unknown'}",

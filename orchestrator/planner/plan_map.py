@@ -7,11 +7,12 @@ from string import Template
 from textwrap import wrap
 
 from ..core import state
+from . import estimates
 from .analysis import main_warnings
 from .context import server_definition
 from .tools import tool_line
 
-WIDTH, HEIGHT = 292, 144
+WIDTH, HEIGHT = 292, 164
 COLUMN, ROW = WIDTH + 104, HEIGHT + 42
 LEFT, TOP = 56, 64
 
@@ -89,13 +90,18 @@ def _conflict(pair, positions):
             f'<path d="{path}" stroke-dasharray="7 5"/></g>')
 
 
-def _node(task, status, position, first, faded):
+def _node(task, status, position, first, faded, row):
     x, y = position
     tid, title, priority = _text(task['id']), _text(task['title']), _text(task['priority'])
     kind, label = status
     classes = f'node {kind}' + (' first' if first else '') + (' faded' if faded else '')
     badge = '<text class="badge" x="274" y="27" text-anchor="end">First start</text>' if first else ''
     name = f'{tid} · {title} · {label} · Priority {priority}' + (' · First start' if first else '')
+    timing = ''
+    if row:
+        value = f"{row['weight']:.3f} points · {row['estimated_hours']:.3f} h"
+        name += ' · ' + value
+        timing = f'<text x="18" y="108">{value}</text>'
     lines = wrap(_display(task['title']), width=28, max_lines=2, placeholder='…')
     heading = ''.join(f'<text class="heading" x="18" y="{59 + i * 22}">{_text(line)}</text>'
                       for i, line in enumerate(lines))
@@ -105,9 +111,10 @@ def _node(task, status, position, first, faded):
 <rect class="card" width="{WIDTH}" height="{HEIGHT}" rx="14"/>
 <text class="identifier" x="18" y="28">{tid}</text>{badge}
 {heading}
-<circle cx="23" cy="118" r="5"/>
-<text class="status" x="36" y="123">{label}</text>
-<text class="priority" x="274" y="123" text-anchor="end">Priority {priority}</text>
+{timing}
+<circle cx="23" cy="138" r="5"/>
+<text class="status" x="36" y="143">{label}</text>
+<text class="priority" x="274" y="143" text-anchor="end">Priority {priority}</text>
 </g>'''
 
 
@@ -118,6 +125,10 @@ def _items(values):
 
 
 def _panel(task, status, detail, conflicts, row):
+    timing = ''
+    if row:
+        timing = (f"<p>Estimated weight · {row['weight']:.3f} points ({row['weight_source']})"
+                  f" · {row['estimated_hours']:.3f} estimated hours</p>")
     tools = ''
     if 'tools_to_consider' in row:
         tools = '<h3>Tools to consider</h3>' + _items([tool_line(t) for t in row['tools_to_consider']])
@@ -130,7 +141,7 @@ def _panel(task, status, detail, conflicts, row):
 <form method="dialog"><button autofocus>Close</button></form>
 <h2 id="heading-{tid}">{tid} · {_text(task['title'])}</h2>
 <p>{status[1]} · Priority {_text(task['priority'])}</p>
-<h3>Description</h3><div class="description">{_text(description)}</div>
+{timing}<h3>Description</h3><div class="description">{_text(description)}</div>
 <h3>Objective</h3><p>{_text(task['objective'])}</p>
 <h3>Acceptance criteria</h3>{_items(task['acceptance_criteria'])}
 {tools}<h3>Allowed paths</h3><p>{_text(task['repository'])} / {_text(task['integration_branch'])}</p>
@@ -166,7 +177,7 @@ def render_map(plan, report):
             detail = details[tid]
             status = _status(task, detail)
             faded = detail['completed'] and not report['include_completed']
-            nodes.append(_node(task, status, positions[tid], tid in first, faded))
+            nodes.append(_node(task, status, positions[tid], tid in first, faded, rows.get(tid)))
             panels.append(_panel(task, status, detail, conflicts[tid], rows.get(tid, {})))
 
     mode = ('The estimate includes completed tasks and simulates the plan from the beginning.'
@@ -174,7 +185,11 @@ def render_map(plan, report):
     slots = ('Slot limits are unknown.' if start['limited'] is None
              else f"{start['theoretical_count']} could start without slot limits.")
     template = Template(Path(__file__).with_name('map.html').read_text(encoding='utf-8'))
+    sim = report['simulation']
     return template.substitute(
+        critical_path=_text(' → '.join(sim['critical_path']) or 'none'),
+        hours=f"{sim['critical_path_hours']:.3f}", parallelism=f"{sim['weighted_average_parallelism']:.2f}",
+        calibration=_text(estimates.summary(report['calibration'])),
         source=_text(report['plan_file']), remaining=len(tasks) - completed, completed=completed,
         starts=len(first), pairs=len(report['conflicts']), mode=mode, slots=slots,
         warnings=_text(main_warnings(report)), general=_items(report['warnings']) if report['warnings'] else '',

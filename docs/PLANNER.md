@@ -175,9 +175,11 @@ The opening summary shows how many tasks remain, how many completed tasks were e
 
 1. **Correct errors first.** A missing or unreadable plan, a dependency cycle or another plan error returns exit code 1. The analysis stops before estimating starts. A readable `project.json` lets the engine check the repositories, branches, roles and validation steps. Without usable settings, the report lists the missing checks.
 2. **Check the first start.** The estimate assumes free slots, available services and all required approvals. It gives priority to work in progress, then considers other approved tasks with no outstanding dependencies in priority order, breaking ties by ID. Each must be compatible with every task already chosen. The theoretical count uses this order. The second count caps it at the smaller of `workers.development` and the author's `max_sessions`. Unknown limits appear as `null` in JSON. Tasks still in progress remain in the estimate. The running service makes the final decision using the current state.
-3. **Check the whole schedule.** Each task takes one step, including work in progress. At every step the Planner fills available slots with compatible tasks whose prerequisites are complete. All tasks in that step finish before the next step begins. Without usable settings there is no slot limit. The estimate excludes unapproved tasks and warns about work waiting for them. File counts describe scope and do not estimate duration.
-   - **Steps** counts the groups needed to finish the scheduled work. **Critical path** shows one task per step. A task may wait for a dependency, a conflict to clear or a free slot. When several tasks could explain the delay, the Planner prefers a direct dependency, then a conflict, then the first task occupying a slot.
-   - **Maximum parallelism** is the largest group. **Average parallelism** is the number of scheduled tasks divided by the number of steps. Both are zero when no work can run.
+3. **Check the whole schedule.** Each task holds a slot for its estimated duration. The Planner assumes the full duration for work already in progress. Whenever one or more tasks finish, the Planner fills the free slots in the same order as for the first start. It checks dependencies and conflicts with tasks still running. Without usable settings there is no slot limit. The estimate excludes unapproved tasks and warns about work waiting for them.
+   - **Estimated time** measures the hours until the last task finishes. **Total work** adds up all task hours, including overlapping work.
+   - **Critical path** traces the tasks that determine the finish time. Starting at the last finish, the Planner follows the task that released each constraint. For simultaneous finishes it prefers a direct dependency, then a conflict, then a task that freed a slot. The hours on this path equal the estimated time for the schedule.
+   - **Weighted average parallelism** divides total work by estimated time. For example, two tasks running together for one hour followed by one task running alone for three hours give (2 + 3) / 4 = 1.25. **Maximum parallelism** counts the most tasks running at once. Both are zero when no work can run.
+   - **Steps** counts groups of simultaneous starts. The report still shows starts per group for comparison with older reports. These counts do not determine the split decision.
 4. **Review conflicts.** Each pair has a reason and shows the overlapping paths for each task. The engine considers overlapping allowed paths and shared resources in the same repository. It excludes tasks already ordered by direct or indirect dependencies and tasks without approved status. Pattern overlap is conservative. Narrow the paths when possible. Add a dependency if the order matters.
 5. **Review each task.** Compare its allowed paths with the files named in its description. An outside file may be a reference that the task only reads. Check whether it really needs permission to change that file.
 
@@ -191,6 +193,36 @@ For example, consider four approved tasks in the same repository with equal prio
 | D | `doc/d` | A |
 
 A starts first. Its scope overlaps both B and C, so only A starts. D waits for A. If A only changes `src/a`, narrowing its scope to that file lets A, B and C start in theory. With two slots, A and B start.
+
+## How time estimates work
+
+Times are estimates. Approval delays, service availability, and the actual difficulty of the work can change the outcome. The map shows the same critical path, hours and timing source as the analysis. Each task in the analysis has a weight in points and an estimated duration in hours on its map card.
+
+### Set or check the weight
+
+Add an optional field such as `"estimate": 3.5` to a task in the plan. Use a positive number of development points, excluding checks, review and integration. The Planner uses that number in place of its calculation. The engine ignores the field when scheduling work. Invalid values produce a warning and the Planner calculates the weight.
+
+Without an explicit estimate, add these contributions from the task description, including any readable description file.
+
+| Input | Points |
+| --- | --- |
+| Each distinct cited file | 0.5 plus its size in bytes divided by 16,384, with at most 2 extra points for size |
+| Each distinct literal allowed path | 0.25 |
+| Each distinct allowed path containing `*`, `?` or `[` | 1 |
+| Each acceptance criterion | 0.25 |
+| Each started block of 500 description characters | 0.25 |
+
+A file mentioned in the description and listed in the allowed paths contributes to both rows. File sizes come from the local integration branch or the local folder inventory. Only metadata is needed. A new file or a file with unknown size receives the base points.
+
+### Convert points to hours
+
+Estimated hours = weight × development hours per point + fixed hours per task. The defaults are 1 hour per point and 0.5 hours per task (0.15 for checks, 0.25 for review and 0.10 for integration).
+
+The Planner looks for completed tasks in `state/events.jsonl`, then in the service log `logs/events.jsonl` if the first source has no usable samples. Each source includes its `archive/events-*.jsonl` files in name order before the current file. The report names the source and counts the completed tasks and those with changed line counts.
+
+- For each task with an `integrated` event and measured development time, the Planner adds up the recorded work intervals for each phase. It pairs `step_start` with the corresponding end event, such as `develop_done`, `validation_ok`, `gate` or `integrated`. It ignores gaps between jobs, unfinished intervals, damaged records and intervals interrupted by a restart.
+- The fixed cost adds the separate median durations for checks, review and integration. A missing phase uses its own default.
+- One point represents 100 changed lines for calibration. The Planner takes the median of each measured task's development hours × 100 / changed lines. It uses a positive `data.changed_lines` count when present. Otherwise it counts additions and deletions in the local commits identified under **Changed files** below. Binary files contribute no lines. If no task has a usable line count, the median development duration supplies the time for one point. Without usable history all rates use the defaults.
 
 ## Counts and thresholds
 
@@ -212,7 +244,9 @@ Here, 10 cited files are within the limit and 11 trigger a warning. When compari
 
 ## Use the JSON report
 
-The JSON identifies the selected file in `plan_file` and records the `--all` setting in `include_completed`. A successful analysis includes `excluded_completed` (a count), `baselines` (history and limits by repository and branch), `errors`, general `warnings`, `conflicts`, `first_start` and `tasks`. Each task includes its own warnings, counts, outstanding dependencies and predecessors. The JSON retains the detailed comparison sample when available and the effective thresholds for each task. Each conflict includes a short explanation, detailed reasons and the overlapping paths by task in `scopes`. The report lists active task IDs in `in_progress`. The `simulation` object contains `schedule` (an ordered list of groups of task IDs), `steps`, `critical_path`, `max_parallelism` and `average_parallelism`. Without `--tools`, the same inputs, saved states, local files and history produce the same JSON bytes. Reviewer suggestions may vary.
+The JSON identifies the selected file in `plan_file` and records the `--all` setting in `include_completed`. A successful analysis includes `excluded_completed` (a count), `baselines` (history and limits by repository and branch), `errors`, general `warnings`, `conflicts`, `first_start` and `tasks`. Each task includes its own warnings, counts, outstanding dependencies and predecessors. The JSON retains the detailed comparison sample when available and the effective thresholds for each task. Each conflict includes a short explanation, detailed reasons and the overlapping paths by task in `scopes`. The report lists active task IDs in `in_progress`. Each analyzed task includes `weight`, `weight_source` (plan or assignment) and `estimated_hours`. The `calibration` object includes the source, sample counts, median hours by phase, fixed hours and hours per point.
+
+The `simulation` object records `total_hours`, `work_hours`, `critical_path`, `critical_path_hours`, `max_parallelism` and `weighted_average_parallelism`. The `timeline` gives each scheduled task's `start_hours` and `finish_hours` relative to the start of the plan. For compatibility, `schedule` lists groups of simultaneous starts, `steps` counts those groups and `average_parallelism` counts starts per group. Without `--tools`, the same inputs, saved states, local files and history produce the same JSON bytes. Reviewer suggestions may vary.
 
 Warnings, including conflicts, return exit code 0 for a valid plan. If the requested output cannot be saved, the command warns on standard error and keeps the plan's exit code. Check that the output was saved before using it. An earlier report may still exist.
 
@@ -250,9 +284,11 @@ The reviewer is asked to mark files used for context as read-only. If a part men
 
 For task A, every split needs the IDs A1 and A2. If either is already in the plan, even with different capitalization, the Planner stops before contacting the reviewer. It checks any additional IDs when it validates the proposal. If the plan or the selected task's description file changes during review, the Planner discards the proposal. Check the latest instructions and run the command again.
 
-With or without `--assist`, the Planner saves a proposal if the remaining work takes **fewer steps**, or if **average parallelism increases with the same number of steps**. A longer schedule is rejected even if the split removes conflicts or lets more tasks start immediately. If the estimate does not improve, the Planner explains why and exits successfully without saving a proposal.
+With or without `--assist`, the Planner saves a proposal if the **estimated critical path is shorter**, or if **the hours are equal and weighted average parallelism increases**. A longer schedule is rejected even if the split removes conflicts or lets more tasks start immediately. If the estimate does not improve, the Planner explains why and exits successfully without saving a proposal.
 
-For example, A and B both wait for P, which is already running. A and B both allow `src/*`. With two slots the schedule is P, then A, then B. Splitting A into A1 and A2 with separate files lets them run together after P. B still waits because its paths overlap both parts. Both schedules start with P alone and finish in three steps. Average parallelism rises from 1.00 to 1.33 and maximum parallelism rises from one to two. The Planner accepts the split, explains the two conflicts and suggests narrowing B's `src/*` if possible.
+The parts share the original development points in proportion to their file and allowed path contributions from the table above. Each part pays the full fixed cost. The proposal saves each share as `estimate` so that analyzing or mapping the same proposal with the same history reproduces the comparison. The Planner uses the same local measurements for both sides.
+
+For example, split one task into three equally weighted parts. The first two run together and the third needs both. With two free slots and default rates, a 9-point task takes 9.5 hours. Each part takes 3.5 hours. The path takes 7 hours even though total work rises to 10.5 hours. For a 0.75-point task, the estimate rises from 1.25 to 1.5 hours. The extra fixed cost on the path outweighs the time saved by working in parallel.
 
 If work starts or finishes during the review, check the latest state and repeat the comparison. A failed review or invalid proposal returns exit code 1. The output folder may remain empty. Nothing is applied automatically.
 
@@ -321,9 +357,10 @@ The first command prints both analyses. The second checks the saved proposal ind
 | First start without slot limits | A | A1, A2, B, C |
 | First start with two slots | A | A1, A2 |
 | D waits for | A | A1 and A2 |
-| Steps | 3 | 3 |
+| Estimated critical path | 7 hours | 5.5 hours |
+| Total work | 8.75 hours | 9.25 hours |
 | Maximum parallelism | 2 | 2 |
-| Average parallelism | 1.33 | 1.67 |
+| Weighted average parallelism | 1.25 | 1.68 |
 
 Check that A1 keeps the search criterion and A2 keeps the export criterion. Both keep the shortcut instruction and “Checks pass”. Try changing A to a single goal such as “Keep src/a and src/x identical.” with one matching criterion. Run `split` again with a fresh output folder. The report explains why the work stays together.
 
