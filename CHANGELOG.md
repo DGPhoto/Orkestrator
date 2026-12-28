@@ -1,11 +1,72 @@
 # Changelog
 
+## 4.0.0-rc2 (release candidate)
+
+Several projects at the same time, a live view of the work, control over the quota of the AI subscriptions, and work
+that is not only code. A project of rc1 works as it is; the options marked as off change nothing until you turn them on.
+The notes for users, with the update from rc1 and the known limitations, are in
+[docs/V4-RELEASE-NOTES.md](docs/V4-RELEASE-NOTES.md).
+
+### New
+
+- **Several projects at the same time**, each with its own engine, tasks, questions and log. `ork projects` lists them,
+  `--project NAME` chooses one, and `--all` works with `status`, `log`, `stop`, `progress` and `report`. The menu stays
+  on its project, also when another window uses another one. See [V14](docs/V4-V14.md).
+- **Project files outside the program folder.** New projects keep Orkestrator's files in your data folder. Earlier ones
+  work where they are; `ork projects --move` moves them.
+- **Live progress** with `ork progress`: bar, estimated time left (ETA), every task, what waits for you and the usage
+  limits. `--watch` keeps it updated, `ork start --progress-window` opens it in a new window. See [V13](docs/V4-V13.md).
+- **Reports to share** with `ork report`, as Markdown or HTML (`--format md|html`, `--out`, `--open`).
+- **Work sessions.** `ork --resume` goes on with the last session and its options; `ork history` shows the past ones.
+  Every choice of the menu now has a command without questions, for example `ork task add --title ...`, `ork settings`,
+  `ork approvals` and `ork approve`. See [V10](docs/V4-V10.md).
+- **AI assistants and quota.** `ork agents` shows and changes who writes, who checks and who takes over at a limit.
+  Orkestrator can warn when a part of the weekly quota is used and start no new work from a limit
+  (`ork settings --warn-at 50,75 --stop-at 90`). New projects start with these values; existing ones have no limit until
+  you set it. See [V15](docs/V4-V15.md).
+- **Quota balancing** (off): each new step goes to the assistant with the most weekly quota to spare. Nobody reviews the
+  version that they wrote. See [V35](docs/V4-V35.md).
+- **Second review by another AI** (off): only what both reviewers approve is merged. `ork review again TASK` asks for one
+  more review, also after the merge. See [V36](docs/V4-V36.md).
+- **Modes of work.** A mode holds the instructions and the skills of each role: Coding, Writing, or one of your own
+  (`ork new-project --mode writing`). See [V51](docs/V4-V51.md).
+- **Work done outside Orkestrator.** A task can name a branch where people or other tools publish their work
+  (`"source": {"branch": "..."}`): Orkestrator takes one exact version, checks it, reviews it and merges it, and never
+  writes on that branch. `ork task deliver T1` takes the next version. With only such tasks, `workers.development` can
+  be 0. See [V52](docs/V4-V52.md).
+- **Notifications by email** (off) with `ork email setup`, for the level of events that you choose. The password is never
+  in the project settings. See [V53](docs/V4-V53.md).
+- **Planner**, an internal tool for who writes plans: `python3 -m orchestrator.planner` drafts, analyses, maps and splits
+  a plan, and suggests tools for each task. It never applies anything by itself. See [PLANNER](docs/PLANNER.md).
+
+### Improved
+
+- **Installation.** An installation that is interrupted, also with Ctrl+C, no longer loses the version before; the next
+  run repairs it. Clearer messages for damaged records, old versions of Python and the permissions of macOS. See
+  [V41](docs/V4-V41.md).
+- **Updates and installations** take all the active projects into account, not only the present one.
+- **Questions of version 3** still open at the update keep their original text, with a safety copy. See
+  [V54](docs/V4-V54.md).
+
+### The role `coder` is now `author`
+
+The AI assistant that does the work is called **author**, because Orkestrator is not only for code.
+
+- Nothing to do: `coder` is still accepted in `project.json` (`roles`), in `plan.json` (`required_roles`) and in the
+  options `--coder` and `--coders` (now `--author` and `--authors`). Orkestrator never rewrites your files.
+- If you want the new name, replace `roles.coder` with `roles.author`. Tasks under way go on, and the checks and reviews
+  already done stay valid. If both names are there with different values, the settings are refused: keep `author`.
+- New projects use `author`, also for `templates/author.md` and the assistant names such as `claude-author`. Existing
+  names of files, assistants, branches and logs do not change.
+- Scripts that read messages: the setting is now shown as `roles.author`, whatever name is in the file.
+- An earlier version does not know `author`: before going back to it, write `coder` again. See
+  [V50](docs/V4-V50.md).
+
 ## 4.0.0-rc1 (release candidate)
 
 The product has a new name: **Orkestrator**. Version 4 puts simple commands, a menu, an installer and guides for
 beginners on top of the engine of version 3. The steps of the work stay the same: code, checks, independent review,
-merge. The notes for users, with the known limits and what comes in rc2, are in
-[docs/V4-RELEASE-NOTES.md](docs/V4-RELEASE-NOTES.md).
+merge. The notes for users of the present version are in [docs/V4-RELEASE-NOTES.md](docs/V4-RELEASE-NOTES.md).
 
 ### New
 

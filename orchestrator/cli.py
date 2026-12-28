@@ -10,6 +10,8 @@
   python -m orchestrator --instance DIR plan validate [FILE] | plan apply FILE [--as ID] --reason TEXT | plan status
   python -m orchestrator --instance DIR scope add TASK PATH... [--as ID] --reason TEXT
   python -m orchestrator --instance DIR task suspend|reactivate|redevelop TASK [--as ID] --reason TEXT
+  python -m orchestrator --instance DIR task deliver TASK [--as ID]    (take the new version of outside work, V52)
+  python -m orchestrator --instance DIR task review-again TASK [AGENT] [--as ID]    (one more review, V36)
   python -m orchestrator --instance DIR task priority TASK P2 [--as ID] --reason TEXT
   python -m orchestrator --instance DIR task complete-manual TASK [--as ID] [--note TEXT]
   python -m orchestrator --instance DIR budget set KEY VALUE [--as ID]
@@ -38,6 +40,7 @@ from pathlib import Path
 from . import __version__
 from .core.config import STRUCTURE_ERRORS, ConfigError, IdentityError, load_config
 from .core.eventlog import format_event, match, read_events
+from .core.external import done_tasks
 from .core.plan import plan_hash, validate_plan
 from .core import controlauth
 from .core.util import acquire_stable, iso, is_locked, pid_alive, read_json, stamp, write_json
@@ -126,6 +129,12 @@ def processed_result(instance, rid):
 
 def send(instance, cmd, who, args, wait=10.0):
     rid = post(instance, cmd, who, args)
+    from .ui import sessions
+    from .ui.commands import System
+    sessions.note_request(System(), instance, cmd, args)
+    if cmd == 'stop':
+        from .ui import projects
+        projects.stopped_alone(System(), instance)
     running = service_running(instance)
     if not running:
         print(f'Request {rid} queued: the service is not running, it will be applied at the next start.')
@@ -259,7 +268,7 @@ def cmd_plan(instance, a):
         path = Path(a.file) if a.file else instance / 'plan.json'
         cfg = load_config(instance)
         plan = read_json(path)
-        errors, warnings = validate_plan(plan, cfg, cfg.data['workers']['development'])
+        errors, warnings = validate_plan(plan, cfg, cfg.data['workers']['development'], done=done_tasks(instance))
         for w in warnings:
             print('warning:', w)
         for e in errors:
@@ -296,6 +305,9 @@ def _engine_with_use(a, instance, p):
     try:
         if a.cmd == 'supervise' and use.path is not None:
             os.environ[INSTALL_USE_ENV] = str(use.path)
+        if a.cmd == 'supervise':        # V10: the end of the work session is recorded here
+            from .ui.sessions import around_engine
+            return around_engine(instance, a.typed, lambda: _engine(a, instance, p))
         return _engine(a, instance, p)
     finally:
         if a.cmd == 'supervise' and use.path is not None:
@@ -456,7 +468,8 @@ def main(argv=None):
     sp.add_argument('--reason', required=True)
     who(sp)
     sp = sub.add_parser('task')
-    sp.add_argument('action', choices=['suspend', 'reactivate', 'redevelop', 'priority', 'complete-manual'])
+    sp.add_argument('action', choices=['suspend', 'reactivate', 'redevelop', 'deliver', 'review-again', 'priority',
+                                       'complete-manual'])
     sp.add_argument('task')
     sp.add_argument('value', nargs='?')
     sp.add_argument('--reason', default='')
@@ -495,6 +508,7 @@ def main(argv=None):
     sp.add_argument('--offline', action='store_true', help='do not check the remote copy (tests only)')
     who(sp)
     a = p.parse_args(argv)
+    a.typed = argv
     instance = Path(a.instance).resolve()
 
     try:
@@ -568,6 +582,10 @@ def main(argv=None):
         if a.cmd == 'task':
             if a.action == 'complete-manual':
                 return send(instance, 'task-complete-manual', a.who, {'task': a.task, 'note': a.note})
+            if a.action == 'deliver':
+                return send(instance, 'task-deliver', a.who, {'task': a.task})
+            if a.action == 'review-again':
+                return send(instance, 'review-again', a.who, {'task': a.task, 'agent': a.value})
             if not a.reason:
                 p.error('--reason is required')
             if a.action == 'priority':

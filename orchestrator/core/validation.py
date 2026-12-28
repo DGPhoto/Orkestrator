@@ -13,6 +13,7 @@ import time
 import urllib.request
 from pathlib import Path, PureWindowsPath
 
+from . import controlauth
 from .procs import CommandNotFound, build_env, kill_tree, resolve_command, run_process, tracked_popen
 from .util import ProcessLock, stamp
 from .testsuite import run_suite, suite_command
@@ -107,7 +108,38 @@ def _tail(text, n=4500):
     return text[-n:] if text else ''
 
 
+PORT_POLL_SECONDS = 0.2
+
+
+def port_lock(port, cancel=None, sleep=time.sleep):
+    """Turn to use a port, shared by all the projects of this person (V14): two projects with the same port in their
+    check wait for each other instead of failing. The system frees it when its holder ends. None if it cannot be
+    used (then the check goes on as before); False if the wait was cancelled."""
+    lock = ProcessLock(controlauth.key_dir() / f'port-{port}.lock')
+    while True:
+        try:
+            if lock.try_acquire():
+                return lock
+        except OSError:
+            return None
+        if cancel is not None and cancel.is_set():
+            return False
+        sleep(PORT_POLL_SECONDS)
+
+
 def http_smoke(step, cwd, log_dir, env, cancel=None):
+    port = int(step.get('port', 0) or 0)
+    lock = port_lock(port, cancel) if port else None
+    if lock is False:
+        return {'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'cancelled'}
+    try:
+        return _http_smoke(step, cwd, log_dir, env, cancel)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _http_smoke(step, cwd, log_dir, env, cancel=None):
     if cancel is not None and cancel.is_set():
         return {'name': step['name'], 'command': ' '.join(step['command']), 'exit': -1, 'log': '', 'tail': 'cancelled'}
     port = int(step.get('port', 0) or 0)

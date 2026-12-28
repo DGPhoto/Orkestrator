@@ -5,30 +5,38 @@
     render_terminal(model, color=None)             # coloured lines (no colours if not a terminal or NO_COLOR)
     render_markdown(model)                         # readable on GitHub
     render_html(model)                             # one self-contained, printable file
+    render_screen(model, color, width, height)     # ``ork progress``: one line for each task (V13)
 
 Read-only: nothing in the instance is created, locked or changed (no ``Store``, no locks). Every
 file is read tolerantly: missing, partial or corrupt state still gives a report, with the missing
-part named in ``model['problems']``. Texts are cleaned of secrets (same patterns as the event log)
+part named in ``model['problems']``. Texts are cleaned of secrets (same filter as the history, V10)
 and of the home folder path (shown as ``~``). Times are shown in the local time zone ``tz``
 (the state files stay in UTC). The model holds only JSON values, so it can be saved or compared.
 """
 import datetime as dt
 import html
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
-from .eventlog import redact
-from .plan import autonomy_role, priority_rank, task_approvals
+from .history import _safe_text as hide_secrets    # the common filter: names, headers, addresses, known tokens
+from .plan import AUTONOMY_LEVELS, autonomy_role, priority_rank, task_approvals
+from .quota_watch import state_lines, waiting_until
+from .state import TASK_STATES
 
 SCHEMA = 1
 HEARTBEAT_FRESH_SECONDS = 180     # a heartbeat older than this means the engine is not running
 TEXT_LIMIT = 600                  # longest text shown for a single item (problem, answer, summary)
 NEXT_UP = 3
 MAX_FILES = 50
+BAR_WIDTH = 40
+DAY = 86400.0
+MAX_ETA_SECONDS = 3650 * DAY      # a longer estimate says nothing
 
 # Plain-English phase of a task (the words of the report)
 WRITING, TESTING, REVIEWING, MERGING = 'writing code', 'running tests', 'being reviewed', 'merging'
@@ -54,12 +62,13 @@ ENGINE_REASON = {
     'DEGRADED': 'some AI services are unavailable', 'SAFE_MODE': 'paused for safety, see the questions',
     'PAUSED': 'work is paused', 'STOPPED': 'stopped'}
 SERVICE_TEXT = {'WAITING_QUOTA': 'subscription limit reached', 'WAITING_RATE_LIMIT': 'too many requests, short pause',
-                'TEMPORARILY_UNAVAILABLE': 'temporarily unavailable', 'REQUIRES_HUMAN': 'needs your attention'}
+                'TEMPORARILY_UNAVAILABLE': 'temporarily unavailable', 'REQUIRES_HUMAN': 'needs your attention',
+                'DISABLED': 'turned off'}
 # Events that close a step of a task (for the time worked)
 STEP_END_EVENTS = {'develop_done', 'develop_timeout', 'no_change', 'validation_ok', 'validation_failed', 'gate',
                    'integrated', 'step_error', 'agent_error', 'protocol_error', 'interrupted', 'blocked',
                    'quarantine', 'service_wait', 'published', 'refresh', 'process_registry_error', 'regate',
-                   'validation_diagnosed'}
+                   'validation_diagnosed', 'second_review_skipped', 'audit_done', 'audit_failed'}
 # Written when a new engine process takes over: steps still open belong to a process that died
 ENGINE_START_EVENTS = {'stale_lock', 'start'}
 
@@ -81,7 +90,7 @@ class _Reader:
             if required:
                 self.problems.append(f'{what} could not be found.')
             return default
-        except (OSError, ValueError, UnicodeError):
+        except (OSError, ValueError, UnicodeError, RecursionError):
             self.problems.append(f'{what} could not be read (the file is damaged or incomplete).')
             return default
         if not isinstance(data, type(default)):
@@ -89,15 +98,54 @@ class _Reader:
             return default
         return data
 
-    def events(self):
-        """Event records of the log (archives first), skipping damaged lines."""
+    def settings(self, data):
+        """The project settings without the parts that cannot be used, each one reported (V4RC17-X20)."""
+        out = dict(data)
+        for key in ('governance', 'project'):
+            if not isinstance(out.get(key) or {}, dict):
+                self.damaged_setting(key)
+                del out[key]
+        roles = (out.get('governance') or {}).get('operator_roles')
+        if roles is not None and not (isinstance(roles, list) and all(isinstance(r, str) for r in roles)):
+            self.damaged_setting('governance.operator_roles')
+        level = out.get('autonomy')
+        if level is not None and level not in AUTONOMY_LEVELS:
+            self.damaged_setting('autonomy')
+            del out['autonomy']
+        return out
+
+    def damaged_setting(self, name):
+        self.problems.append(f'The setting "{name}" in project.json could not be read (unexpected content).')
+
+    def log_files(self):
         d = self.root / 'logs'
         try:
             files = sorted((d / 'archive').glob('events-*.jsonl'))
         except OSError:
             files = []
+        return files + [d / 'events.jsonl']
+
+    def first_event(self):
+        """When the oldest record of the log was written (epoch), or None. Only the first lines are read."""
+        for f in self.log_files():
+            try:
+                with open(f, encoding='utf-8', errors='replace') as fh:
+                    for line in fh:
+                        try:
+                            r = json.loads(line)
+                        except (ValueError, RecursionError):
+                            continue
+                        when = _epoch(r.get('ts')) if isinstance(r, dict) else None
+                        if when is not None:
+                            return when
+            except OSError:
+                continue
+        return None
+
+    def events(self):
+        """Event records of the log (archives first), skipping damaged lines."""
         out, damaged = [], False
-        for f in files + [d / 'events.jsonl']:
+        for f in self.log_files():
             try:
                 with open(f, encoding='utf-8', errors='replace') as fh:
                     for line in fh:
@@ -106,7 +154,7 @@ class _Reader:
                             continue
                         try:
                             r = json.loads(line)
-                        except ValueError:
+                        except (ValueError, RecursionError):
                             damaged = True
                             continue
                         if isinstance(r, dict):
@@ -179,24 +227,48 @@ def duration_text(seconds):
     return f'{hours} h {minutes:02d} min'
 
 
+# What the common filter does not know: private keys, a login without the name of its header, a signed address,
+# an address whose password contains "/", a value between two tags.
+_MORE_SECRETS = (
+    (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', re.DOTALL), '***'),
+    (re.compile(r'(?i)\b(basic\s+)(?=[A-Za-z0-9+/_-]*[0-9=])[A-Za-z0-9+/_-]{8,}={0,2}'), r'\1***'),
+    (re.compile(r'(?i)([?&][\w.-]*(?:sig|signature)=)[^\s&#"\'<>]+'), r'\1***'),
+    (re.compile(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s:/@]*:[^\s@]+@'), r'\1***@'),
+    (re.compile(r'(?i)(<([\w.:-]*(?:token|secret|passw|api_?key|credential)[\w.:-]*)(?:\s[^<>]*)?>)[^<]+(?=</\2>)'),
+     r'\1***'),
+)
+_CONTROL_SEQUENCES = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]')
+
+
 class _Cleaner:
-    """Removes secrets, control characters and the home folder from texts."""
+    """Removes secrets, control characters and the home folder from texts. Every text of the project goes through
+    it before it enters the model, so no rendering can show what it hides (V4RC17-X18, X19)."""
 
     def __init__(self, home):
-        self.homes = []
-        if home:
-            text = str(home).rstrip('/\\')
+        names = {str(home)} if home else set()
+        try:
+            names |= {str(Path(home).resolve())} if home else set()
+        except (OSError, RuntimeError):
+            pass
+        homes = set()
+        for text in (n.rstrip('/\\') for n in names):
             if len(text) > 1:
-                self.homes = sorted({text, text.replace('\\', '/'), text.replace('/', '\\')}, key=len, reverse=True)
+                homes |= {text, text.replace('\\', '/'), text.replace('/', '\\'), text.replace('\\', '\\\\')}
+        self.homes = sorted(homes, key=len, reverse=True)
 
     def __call__(self, value, limit=TEXT_LIMIT, one_line=False):
         if value is None:
             return None
-        text = redact(str(value))
+        # Control characters first: one inside a name would hide a secret from the filter. Those without a width
+        # disappear, the others leave a space.
+        text = _CONTROL_SEQUENCES.sub('', str(value))
+        text = ''.join(c if c.isprintable() or c in '\n\t' else '' if unicodedata.category(c) == 'Cf' else ' '
+                       for c in text)
+        text = hide_secrets(text, None)
+        for pattern, shown in _MORE_SECRETS:
+            text = pattern.sub(shown, text)
         for h in self.homes:
             text = re.sub(re.escape(h) + r'(?![\w-])', '~', text, flags=re.IGNORECASE if os.name == 'nt' else 0)
-        text = re.sub(r'(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]', '', text)
-        text = ''.join(c if c.isprintable() or c in '\n\t' else ' ' for c in text)
         if one_line:
             text = ' '.join(text.split())
         else:
@@ -262,9 +334,9 @@ def _engine(reader, svc, heartbeat, now, engine_state):
 
 
 def _approvals(plan_tasks, states, recorded, project, rev):
-    """Pending approvals, with the same rules as the engine and the menu (V06)."""
+    """(pending approvals, tasks whose approvals cannot be read), with the rules of the engine and the menu (V06)."""
     level, role = project.get('autonomy'), autonomy_role(project)
-    pending = []
+    pending, damaged = [], []
     for task in plan_tasks:
         tid = task.get('id')
         state = states.get(tid) if isinstance(states.get(tid), dict) else {}
@@ -272,7 +344,8 @@ def _approvals(plan_tasks, states, recorded, project, rev):
             continue
         try:
             wanted = task_approvals(task, level, role, state)
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
+            damaged.append(tid)
             continue
         for ap in wanted:
             if not isinstance(ap, dict) or not ap.get('id'):
@@ -283,7 +356,7 @@ def _approvals(plan_tasks, states, recorded, project, rev):
                 continue
             if stage != 'integrate' or state.get('step') == 'integrate':
                 pending.append({'id': str(ap['id']), 'task': tid, 'title': str(task.get('title') or ''), 'stage': stage})
-    return pending
+    return pending, damaged
 
 
 def _work_times(events, now, running, alive, heartbeat):
@@ -369,7 +442,7 @@ def _time_worked(seconds, partial):
 
 
 # First line of a gate report: written by pipeline.py today, and before 4.0 ("# Gate automatico (agent)").
-REVIEW_HEADER = re.compile(r'\s*#+\s*(automatic review|gate)\b', re.IGNORECASE)
+REVIEW_HEADER = re.compile(r'\s*#+\s*(automatic (second )?review|review after the merge|gate)\b', re.IGNORECASE)
 
 
 def _review_summary(text, clean):
@@ -464,17 +537,143 @@ def _phase(state, open_questions, pending_stages, deps_done):
     return STEP_PHASE.get(_word(state.get('step')), NOT_STARTED)
 
 
+def _verdict(value, clean):
+    return VERDICT_TEXT.get(value) or clean(value, 80, one_line=True).replace('_', ' ').lower()
+
+
+def _other_reviews(reader, state, clean, tz):
+    """The second review and those after the merge (V36), in order. ``note``: what one line of the task must tell."""
+    out, rec = [], state.get('second_review')
+    if isinstance(rec, dict) and isinstance(state.get('verdict'), str):
+        who = clean(rec.get('agent') or '-', 80, one_line=True)
+        one = {'title': 'Second review', 'summary': None, 'note': None, 'level': 'INFO'}
+        if rec.get('state') == 'done' and isinstance(rec.get('verdict'), str):
+            out.append({**one, 'text': f"{_verdict(rec['verdict'], clean)} ({who})", 'summary': _review_summary(rec.get('report'), clean)})
+        elif rec.get('state') == 'skipped':
+            out.append({**one, 'text': f"skipped, {clean(rec.get('reason') or 'reason not known', 200, one_line=True)}: the first review "
+                                       'decided alone', 'note': 'second review skipped', 'level': 'WARN'})
+        elif rec.get('state') == 'pending':
+            out.append({**one, 'text': f'still to do ({who})', 'note': 'second review to do'})
+    audits = [x for x in _list(state.get('audits')) if isinstance(x, dict)]
+    for x in audits:
+        who, when = clean(x.get('agent') or '-', 80, one_line=True), local_time(x.get('at'), tz) or '-'
+        one = {'title': 'Later review', 'summary': None, 'note': None, 'level': 'INFO'}
+        if isinstance(x.get('verdict'), str):
+            good, last = x['verdict'] == 'APPROVED', x is audits[-1]
+            out.append({**one, 'text': f"{_verdict(x['verdict'], clean)} ({who}, {when}); the merge was not changed",
+                        'summary': _review_summary(_gate_text(reader, {'gate_file': x.get('file')}), clean),
+                        'note': None if good or not last else 'a later review did not approve it', 'level': 'INFO' if good else 'WARN'})
+        else:
+            out.append({**one, 'text': f"it could not be done ({who}, {when}): {clean(x.get('error') or '-', 300, one_line=True)}",
+                        'level': 'WARN'})
+    req = state.get('audit_request')
+    if isinstance(req, dict):
+        out.append({'title': 'Later review', 'text': f"asked to {clean(req.get('agent') or '-', 80, one_line=True)}, "
+                    + clean(req.get('waiting') or 'still to do', 300, one_line=True), 'summary': None,
+                    'note': 'a later review is to be done', 'level': 'INFO'})
+    return out
+
+
+def _review_lines(task, escape):
+    """'Title: verdict — summary' for each review of a task, the first one first: [(text, level)]."""
+    first = [{'title': 'Review', 'text': task['review'].get('first') or task['review']['verdict'],
+              'summary': task['review']['summary'], 'level': 'INFO'}] if task['review'] else []
+    return [(f"{x['title']}: {escape(x['text'])}" + (f" — {escape(x['summary'])}" if x['summary'] else ''), x['level'])
+            for x in first + task.get('other_reviews', [])]
+
+
 def _priority_key(plan, task):
     """Order in which the engine picks tasks: the priorities declared by the plan, then the task ID.
     Without a usable list, the number in the priority (P1 before P2)."""
     declared = plan.get('priorities')
     if isinstance(declared, list) and any(isinstance(p, str) for p in declared):
         return priority_rank(plan, task), task['id']
-    m = re.search(r'\d+', str(task.get('priority') or ''))
-    return int(m.group()) if m else 99, task['id']
+    m = re.search(r'[0-9]+', str(task.get('priority') or ''))
+    return int(m.group()) if m and len(m.group()) <= PRIORITY_DIGITS else 99, task['id']
 
 
-def collect(instance, clock, tz=None, *, engine_state=None, changed_files=default_changed_files, home=None):
+PRIORITY_DIGITS = 9     # a longer number is damaged, and Python may refuse to convert it (V4RC17-X20)
+
+
+def _damaged_fields(task):
+    """Names of the fields of a planned task that decide its order and cannot be read."""
+    out = []
+    priority = task.get('priority')
+    if not (priority is None or type(priority) in (str, int)) or re.search(
+            r'[0-9]{%d}' % (PRIORITY_DIGITS + 1), str(priority)):
+        out.append('priority')
+    needs = task.get('depends_on')
+    if needs is not None and not (isinstance(needs, list) and all(isinstance(d, str) for d in needs)):
+        out.append('depends_on')
+    return out
+
+
+# --- bar and estimate (V13) ---------------------------------------------------------------------
+
+WEEKDAYS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+NO_ETA = 'ETA: not enough data yet'
+
+
+def percent_done(done, total):
+    """Whole percentage, halves up; 100 only when everything is done."""
+    if not total:
+        return 0
+    return 100 if done >= total else min(99, (200 * done + total) // (2 * total))
+
+
+def progress_bar(done, total, width=BAR_WIDTH):
+    """'[####....]  58%  23/40 tasks'. Only ASCII, for every console. Any finished task is seen, and the bar is
+    full only at the end."""
+    percent = percent_done(done, total)
+    full = width if total and done >= total else min(width - 1, max(-(-width * percent // 100), 1 if done else 0))
+    return f"[{'#' * full}{'.' * (width - full)}]  {percent}%  {done}/{total} tasks"
+
+
+def eta_seconds(done_times, remaining, now, start=None, paused_until=None):
+    """Seconds until the end of the plan, or None if there is nothing to estimate them from.
+
+    The pace is the real one: tasks finished in the last 24 hours, or since ``start`` if the work began later. The
+    pauses for a subscription limit inside that time slow it down, as the next ones will do. ``paused_until``: the
+    work waits for a limit now; it starts again only then."""
+    begin = now - DAY
+    if start is not None:
+        begin = max(begin, start)
+    elif not any(t <= begin for t in done_times):
+        return None                     # the work is recent, and when it began is not known
+    recent = sum(begin <= t <= now for t in done_times)
+    if not recent or now - begin < 60:
+        return None
+    seconds = remaining * (now - begin) / recent + max(0.0, (paused_until or now) - now)
+    return seconds if seconds <= MAX_ETA_SECONDS else None
+
+
+def about(seconds):
+    """'~24 hours': one unit, because an estimate is not more exact than that."""
+    minutes = max(5, 5 * math.floor(seconds / 300 + 0.5))
+    if minutes < 90:
+        return f'~{minutes} minutes'
+    hours = math.floor(seconds / 3600 + 0.5)
+    if hours < 48:
+        return f'~{hours} hours'
+    return f'~{math.floor(seconds / DAY + 0.5)} days'
+
+
+def eta_text(seconds, now, tz=None, date_format='%d/%m/%Y', working=True):
+    """The line under the bar. ``working`` False: nothing goes on now, so no date is promised."""
+    if seconds is None:
+        return NO_ETA
+    if not working:
+        return f'ETA {about(seconds)} once the work continues'
+    end = 300 * math.ceil((now + seconds) / 300)
+    try:
+        t = dt.datetime.fromtimestamp(end, dt.timezone.utc).astimezone(tz)
+    except (OverflowError, OSError, ValueError):
+        return NO_ETA
+    return f'ETA {about(seconds)} remaining ({WEEKDAYS[t.weekday()]} {t.strftime(date_format)} {t:%H:%M})'
+
+
+def collect(instance, clock, tz=None, *, engine_state=None, changed_files=default_changed_files, home=None,
+            summary=False, date_format='%d/%m/%Y', settings=None, times=True):
     """Model of the progress report of one instance.
 
     ``clock``: object with ``now()`` (or a function) giving epoch seconds; ``tz``: zone of the shown times
@@ -482,6 +681,9 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
     (the commands use the process locks); without it a recent heartbeat means running.
     ``changed_files(repo_dir, base, head)`` lists the files changed by a task (None = not known).
     ``home``: folder shown as ``~`` (default: the user's home).
+    ``summary``: add the bar, the estimate of the end (dates written with ``date_format``) and a few lines for the
+    top of the report. ``settings(instance, data)``: the project settings in use now (a session can change them, V10).
+    ``times`` False: leave out the time worked, which needs the whole log (for a view that refreshes itself).
     """
     root = Path(instance)
     now = _now(clock)
@@ -491,10 +693,18 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         except (RuntimeError, KeyError, OSError):
             home = None
     clean = _Cleaner(home)
+
+    def stage_text(stage):
+        return STAGE_TEXT.get(stage) or f'approval for the step "{clean(stage, 60, one_line=True)}"'
     r = _Reader(root)
     if not root.is_dir():
         r.problems.append('The project folder could not be found.')
-    project = r.json('project.json', {}, 'The project settings (project.json)', required=True)
+    project = r.settings(r.json('project.json', {}, 'The project settings (project.json)', required=True))
+    if settings is not None:
+        try:
+            project = settings(root, project)
+        except Exception:   # the options of the session only refine what is shown
+            pass
     svc = r.json('state/service.json', {}, 'The engine status (state/service.json)')
     heartbeat = r.json('state/heartbeat.json', {}, 'The engine heartbeat (state/heartbeat.json)')
     plan = r.json('state/plan/current.json', {}, 'The installed plan (state/plan/current.json)')
@@ -521,25 +731,34 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         path = root / 'state' / 'tasks' / f"{_safe(t['id'])}.json"
         try:
             data = json.loads(path.read_text(encoding='utf-8-sig'))
-            valid = isinstance(data, dict) and isinstance(data.get('status', ''), str)
+            # The engine always writes the status: without a known one the work may well have begun (V4RC17-X21).
+            valid = isinstance(data, dict) and _word(data.get('status')) in TASK_STATES
             states[t['id']] = data if valid else None
             if not valid:
                 damaged.append(t['id'])
-        except FileNotFoundError:
+        except FileNotFoundError:   # never created: the task has not started
             states[t['id']] = {}
-        except (OSError, ValueError, UnicodeError):
+        except (OSError, ValueError, UnicodeError, RecursionError):
             states[t['id']] = None
             damaged.append(t['id'])
     if damaged:
         r.problems.append('The progress of task(s) ' + ', '.join(damaged) + ' could not be read.')
+    broken = {t['id']: _damaged_fields(t) for t in tasks}
+    for name, shown in (('priority', 'The priority'), ('depends_on', 'The list of the earlier tasks needed')):
+        ids = [tid for tid, names in broken.items() if name in names]
+        if ids:
+            r.problems.append(f'{shown} ("{name}") of task(s) ' + ', '.join(ids) + ' could not be read.')
 
     meta = svc.get('plan') if isinstance(svc.get('plan'), dict) else {}
     rev = meta.get('rev')
-    pending = _approvals(tasks, {k: v or {} for k, v in states.items()}, recorded, project, rev)
+    pending, no_approvals = _approvals(tasks, {k: v or {} for k, v in states.items()}, recorded, project, rev)
+    if no_approvals:
+        r.problems.append('The approvals of task(s) ' + ', '.join(no_approvals) + ' could not be read.')
     open_q = [q for q in questions if q.get('status') == 'open']
     running = {tid for tid, s in states.items() if isinstance(s, dict) and isinstance(s.get('job'), dict)}
     engine = _engine(r, svc, heartbeat, now, engine_state)
-    first, worked, partial = _work_times(r.events(), now, running, engine['state'] in ('running', 'paused'), heartbeat)
+    first, worked, partial = _work_times(r.events() if times else [], now, running,
+                                         engine['state'] in ('running', 'paused'), heartbeat)
 
     done_ids = {tid for tid, s in states.items() if isinstance(s, dict) and s.get('status') == 'DONE'}
     out_tasks = []
@@ -552,9 +771,13 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         t_open = [q for q in tq if q.get('status') == 'open']
         stages = [ap['stage'] for ap in pending if ap['task'] == tid]
         deps = [d for d in _list(t.get('depends_on')) if isinstance(d, str)]
-        phase = _phase(s, t_open, stages, all(d in done_ids for d in deps)) if known else UNKNOWN
+        ready = 'depends_on' not in broken[tid] and all(d in done_ids for d in deps)
+        phase = _phase(s, t_open, stages, ready) if known else UNKNOWN
         verdict = s.get('verdict') if isinstance(s.get('verdict'), str) else None
         gate = _gate_text(r, s) if verdict or s.get('gate_file') else None
+        second = s.get('second_review') if isinstance(s.get('second_review'), dict) else {}
+        first_verdict = second['first'].get('verdict') if isinstance(second.get('first'), dict) else None   # V36
+        first_verdict = first_verdict if isinstance(first_verdict, str) else None
         blocked = s.get('blocked') if isinstance(s.get('blocked'), dict) else {}
         counters = s.get('counters') if isinstance(s.get('counters'), dict) else {}
         fix_rounds = counters.get('fix_rounds')
@@ -574,7 +797,10 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         if started is None and s.get('started'):
             hist = [h for h in _list(s.get('history')) if isinstance(h, dict)]
             started = _epoch(hist[0].get('ts')) if hist else None
-        merged = s.get('integrated_sha') if isinstance(s.get('integrated_sha'), str) else None
+        merged = s.get('integrated_sha')
+        if merged and not (isinstance(merged, str) and re.fullmatch(r'[0-9a-fA-F]{7,64}', merged)):
+            r.problems.append(f'The version merged for task {tid} could not be read.')     # never shown (V4RC17-X19)
+            merged = None
         out_tasks.append({
             'id': clean(tid, 80, one_line=True),
             'title': clean(t.get('title') or '', 200, one_line=True),
@@ -583,6 +809,7 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
             'level': PHASE_LEVEL.get(phase, 'INFO'),
             'priority': clean(t.get('priority') or '', 20, one_line=True),
             'criteria': [clean(c, 300, one_line=True) for c in _list(t.get('acceptance_criteria')) if str(c).strip()],
+            'criteria_met': True if phase == DONE and verdict == 'APPROVED' else None,
             'started': local_time(started, tz),
             'finished': local_time(s.get('done_at'), tz) if phase == DONE else None,
             'time_worked': _time_worked(worked.get(tid), tid in partial),
@@ -590,11 +817,13 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
             'fix_rounds': fix_rounds if isinstance(fix_rounds, int) and not isinstance(fix_rounds, bool) else 0,
             'checks': _checks(s, clean),
             'review': None if not verdict else {
-                'verdict': VERDICT_TEXT.get(verdict, verdict.replace('_', ' ').lower()),
-                'summary': _review_summary(gate, clean)},
+                'verdict': _verdict(verdict, clean),
+                'summary': _review_summary(gate, clean),
+                **({'first': _verdict(first_verdict, clean)} if first_verdict else {})},
+            'other_reviews': _other_reviews(r, s, clean, tz),
             'blocked_reason': ('Its progress could not be read.' if phase == UNKNOWN else
                                clean(blocked.get('reason'), one_line=True) if phase in (BLOCKED, WAITING_YOU) else None),
-            'approvals': [STAGE_TEXT.get(st, f'approval for the step {st!r}') for st in stages],
+            'approvals': [stage_text(st) for st in stages],
             'questions': [{'id': clean(q.get('id'), 40, one_line=True),
                            'status': q.get('status') if q.get('status') in ('open', 'answered', 'withdrawn') else 'unknown',
                            'question': clean(q.get('problem'), one_line=True),
@@ -611,7 +840,7 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         counts[t['phase']] = counts.get(t['phase'], 0) + 1
     total = len(out_tasks)
     done = counts.get(DONE, 0)
-    progress = {'total': total, 'done': done, 'percent': int(100 * done / total) if total else 0,
+    progress = {'total': total, 'done': done, 'percent': percent_done(done, total),
                 'in_progress': sum(counts.get(p, 0) for p in ACTIVE),
                 'waiting_for_you': counts.get(WAITING_YOU, 0),
                 'blocked': counts.get(BLOCKED, 0) + counts.get(UNKNOWN, 0),
@@ -624,7 +853,7 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
                   'answer_with': f"ork answer {clean(q.get('id'), 40, one_line=True)} \"your answer\""} for q in open_q]
     waiting_a = [{'id': clean(ap['id'], 40, one_line=True), 'task': clean(ap['task'], 80, one_line=True),
                   'title': clean(titles.get(ap['task'], ''), 200, one_line=True),
-                  'asked_for': STAGE_TEXT.get(ap['stage'], f"approval for the step {ap['stage']!r}")} for ap in pending]
+                  'asked_for': stage_text(ap['stage'])} for ap in pending]
 
     quotas = []
     for sid, sv in sorted(services.items()):
@@ -634,10 +863,14 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         if status is not None and not isinstance(status, str):
             status = 'UNKNOWN'   # damaged: shown as not available
         when = sv.get('next_attempt') if sv.get('next_attempt') is not None else sv.get('until')
-        quotas.append({'service': clean(sid, 60, one_line=True),
+        name = f'online copy of the project "{sid[8:]}"' if sid.startswith('network:') else sid
+        quotas.append({'service': clean(name, 80, one_line=True),
                        'state': 'available' if status in (None, 'AVAILABLE') else SERVICE_TEXT.get(status, 'not available'),
                        'renews': None if status in (None, 'AVAILABLE') else local_time(when, tz),
                        'level': 'OK' if status in (None, 'AVAILABLE') else 'ERROR' if status == 'REQUIRES_HUMAN' else 'WARN'})
+
+    quotas += [{'service': clean(label, 80, one_line=True), 'state': clean(text, 300, one_line=True), 'renews': None,
+                'level': level} for label, text, level in state_lines(svc.get('quota') or {}, now, tz)]      # V15
 
     order = sorted(range(len(tasks)), key=lambda i: _priority_key(plan, tasks[i]))
     next_up = [{'id': out_tasks[i]['id'], 'title': out_tasks[i]['title']} for i in order
@@ -645,11 +878,51 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
 
     meta_project = project.get('project') if isinstance(project.get('project'), dict) else {}
     name = (meta_project.get('name') or meta_project.get('id') or svc.get('project_name') or root.name)
-    return {'schema': SCHEMA, 'project': clean(name, 120, one_line=True), 'folder': clean(str(root), 400, one_line=True),
-            'generated': local_time(now, tz), 'engine': engine,
-            'progress': progress, 'tasks': out_tasks,
-            'waiting': {'questions': waiting_q, 'approvals': waiting_a},
-            'quotas': quotas, 'next_up': next_up, 'problems': [clean(p, one_line=True) for p in r.problems]}
+    model = {'schema': SCHEMA, 'project': clean(name, 120, one_line=True), 'folder': clean(str(root), 400, one_line=True),
+             'generated': local_time(now, tz), 'engine': engine,
+             'progress': progress, 'tasks': out_tasks,
+             'waiting': {'questions': waiting_q, 'approvals': waiting_a},
+             'quotas': quotas, 'next_up': next_up, 'problems': [clean(p, one_line=True) for p in r.problems]}
+    if summary:
+        model['summary'] = _summary(model, states, svc, services, now, r, worked if times else None, partial,
+                                    lambda seconds, working: eta_text(seconds, now, tz, date_format, working))
+    return model
+
+
+def _summary(model, states, svc, services, now, reader, worked, partial, eta):
+    """The top of a report: bar, estimate and a few lines (percentage, times, limits, questions)."""
+    g = model['progress']
+    known = [s for s in states.values() if isinstance(s, dict)]
+    ended = [t for t in (_epoch(s.get('done_at')) for s in known if s.get('status') == 'DONE') if t is not None]
+    if g['total'] and g['done'] == g['total']:
+        estimate = 'All tasks done'
+    else:
+        signs = [reader.first_event(), _epoch((svc.get('plan') if isinstance(svc.get('plan'), dict) else {}).get('installed'))]
+        signs += [_epoch(h.get('ts')) for s in known for h in _list(s.get('history'))[:1] if isinstance(h, dict)]
+        signs = [t for t in signs if t is not None and t <= now]
+        until = None
+        if svc.get('status') == 'WAITING_QUOTA':        # nothing goes on before the first service is back
+            whens = [_epoch(sv.get('next_attempt') if sv.get('next_attempt') is not None else sv.get('until'))
+                     for sv in services.values() if isinstance(sv, dict) and sv.get('status') == 'WAITING_QUOTA']
+            whens += waiting_until(svc.get('quota'), now)
+            until = min((w for w in whens if w is not None), default=None)
+        estimate = eta(eta_seconds(ended, g['total'] - g['done'], now, min([*signs, *ended], default=None) if signs else None,
+                                   until), model['engine']['state'] in ('running', 'starting'))
+    lines = []
+    if worked is not None:
+        # Only the tasks of the plan: the log can also name tasks that were removed from it.
+        mine = {tid: s for tid, s in worked.items() if tid in states}
+        lines.append('Time worked on all the tasks: '
+                     + (_time_worked(sum(mine.values()) if mine else None, bool(partial & states.keys())) or 'not known'))
+    w = model['waiting']
+    lines.append(f"Waiting for you: {len(w['questions'])} question(s), {len(w['approvals'])} approval(s)")
+    limits = [q for q in model['quotas'] if q['level'] != 'OK']
+    lines.append('AI limits: ' + ('; '.join(_quota_text(q) for q in limits) or 'none reached'))
+    return {'bar': progress_bar(g['done'], g['total']), 'eta': estimate, 'lines': lines}
+
+
+def _quota_text(q):
+    return f"{q['service']}: {q['state']}" + (f", available again at {q['renews']}" if q['renews'] else '')
 
 
 def collect_all(instances, clock, tz=None, **options):
@@ -721,6 +994,8 @@ def render_terminal(model, color=None, stream=None, env=None):
         if n:
             out.append('')
         out.append(paint(f"Project: {p['project']}", None) + (f"  (report of {p['generated']})" if p.get('generated') else ''))
+        if p.get('summary'):
+            out += [paint(p['summary']['bar'], 'OK'), p['summary']['eta']]
         e = p['engine']
         out.append(paint(f"Orkestrator: {e['text'].lower()}, {e['reason']}", e.get('level')))
         g = p['progress']
@@ -760,8 +1035,7 @@ def render_terminal(model, color=None, stream=None, env=None):
                 out.append('     ' + ' · '.join(when))
             if t['checks']['result']:
                 out.append(paint(f"     Tests: {t['checks']['text']}", 'OK' if t['checks']['result'] == 'passed' else 'WARN'))
-            if t['review']:
-                out.append(f"     Review: {t['review']['verdict']}" + (f" — {t['review']['summary']}" if t['review']['summary'] else ''))
+            out += ['     ' + (paint(text, level) if level == 'WARN' else text) for text, level in _review_lines(t, str)]
             if t['blocked_reason']:
                 out.append(paint(f"     Why: {t['blocked_reason']}", t['level']))
             if t['merged']:
@@ -780,6 +1054,96 @@ def render_terminal(model, color=None, stream=None, env=None):
     return '\n'.join(out) + '\n'
 
 
+# --- one screen (``ork progress``) --------------------------------------------------------------
+
+# Bright blue comes after plain blue: a console without the bright colours keeps the plain one, and on a black
+# window plain blue alone cannot be read (V28).
+SCREEN_COLORS = {'OK': '32', 'WARN': '33', 'ERROR': '31', 'QUESTION': '34;94', 'ACTIVE': '36', 'LATER': '90'}
+
+
+def _width(char):
+    return 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in 'WF' else 1
+
+
+def _cut(text, width):
+    """``text`` in at most ``width`` columns."""
+    if not width or sum(map(_width, text)) <= width:
+        return text
+    out, used = '', 0
+    for c in text:
+        used += _width(c)
+        if used > width - 3:
+            break
+        out += c
+    return (out.rstrip() + '...')[:width]
+
+
+def _screen_task(t):
+    """(line, colour) of one task."""
+    level = ('ACTIVE' if t['phase'] in ACTIVE else 'LATER' if t['phase'] in (NOT_STARTED, WAITING_TASKS) else t['level'])
+    text = f"  {t['id']}  {t['title']}: {t['phase']}"
+    if t['phase'] == DONE and t['finished']:
+        text += f" ({t['finished']})"
+    elif t['phase'] in (BLOCKED, UNKNOWN) and t['blocked_reason']:
+        text += f" - {t['blocked_reason']}"
+    elif t['fix_rounds'] and t['phase'] in ACTIVE:
+        text += f" (correction round {t['fix_rounds']})"
+    notes = [x['note'] for x in t.get('other_reviews', []) if x['note']]
+    return text + (f" - {', '.join(notes)}" if notes else ''), level
+
+
+def _screen_project(p, group):
+    """Lines (text, colour) of one project. ``group``: phases whose tasks share one line, to save room."""
+    e, w, lines = p['engine'], p['waiting'], [(f"Project: {p['project']}", None)]
+    if p.get('summary'):
+        lines += [(p['summary']['bar'], 'OK'), (p['summary']['eta'], None)]
+    lines.append((f"Orkestrator: {e['text'].lower()}, {e['reason']}", e.get('level')))
+    lines += [(f'Note: {x}', 'WARN') for x in p['problems']]
+    if p['tasks']:
+        lines += [('', None), ('Tasks:', None)]
+        for phases, words, level in ((DONE,), 'done', 'OK'), ((NOT_STARTED, WAITING_TASKS), 'not started', 'LATER'):
+            same = [t['id'] for t in p['tasks'] if t['phase'] in phases]
+            if same and words in group:
+                lines.append((f"  {len(same)} {words}: {', '.join(same)}", level))
+        hidden = {x for words, phases in (('done', (DONE,)), ('not started', (NOT_STARTED, WAITING_TASKS)))
+                  if words in group for x in phases}
+        lines += [_screen_task(t) for t in p['tasks'] if t['phase'] not in hidden]
+    lines.append(('', None))
+    if w['questions'] or w['approvals']:
+        lines.append((f"Waiting for you: {len(w['questions'])} question(s), {len(w['approvals'])} approval(s)", 'QUESTION'))
+        lines += [(f"  {q['id']}  " + (f"Task {q['task']}: " if q.get('task') else '') + f"{q['question']}", 'QUESTION')
+                  for q in w['questions']]
+        lines += [(f"  Task {a['task']} \"{a['title']}\": {a['asked_for']}", 'QUESTION') for a in w['approvals']]
+        lines.append(('  Reply with: ork menu, then choice 4', None))
+    else:
+        lines.append(('Waiting for you: nothing', None))
+    lines += [('AI limits: ' + _quota_text(q), q['level']) for q in p['quotas'] if q['level'] != 'OK'] or [
+        ('AI limits: none reached', None)]
+    if p['next_up']:
+        lines.append(('Next up: ' + ', '.join(f"{t['id']} {t['title']}" for t in p['next_up']), None))
+    return lines
+
+
+def render_screen(model, color=False, width=None, height=None):
+    """``ork progress``: the whole project, one line for each task. ``width`` cuts the lines; with ``height`` the
+    finished tasks, then also those not started, share one line when they do not all fit in the window."""
+    for group in ((), ('done',), ('done', 'not started')):
+        lines = []
+        for n, p in enumerate(_projects(model)):
+            lines += [('', None)] * bool(n) + _screen_project(p, group)
+        if not height or len(lines) <= height:
+            break
+    else:
+        left = len(lines) - max(1, height - 1)
+        lines = lines[:max(1, height - 1)] + [(f'... {left} more lines: make this window taller, or type: ork progress', 'WARN')]
+    out = []
+    for text, level in lines:
+        code = SCREEN_COLORS.get(level) if color else None
+        text = _cut(text, width)
+        out.append(''.join(f'\033[{c}m' for c in code.split(';')) + text + '\033[0m' if code and text else text)
+    return '\n'.join(out) + '\n'
+
+
 # --- markdown -----------------------------------------------------------------------------------
 
 _MD_SPECIAL = re.compile(r'([\\`*_\[\]#|~])')
@@ -793,6 +1157,14 @@ def md(text):
     return ' '.join(text.split())
 
 
+def code(text):
+    """Text inside a pair of backticks: nothing in it can close them or begin a new line."""
+    return '`' + ' '.join(str(text).replace('`', '').split()) + '`'
+
+
+CRITERIA_MET = 'all accepted by the review'
+
+
 def render_markdown(model):
     out = []
     projects = _projects(model)
@@ -802,10 +1174,14 @@ def render_markdown(model):
     for p in projects:
         out += [f"{level} Progress: {md(p['project'])}", '']
         e, g = p['engine'], p['progress']
+        top = p.get('summary')
+        if top:
+            out += ['```text', *(' '.join(str(x).replace('`', '').split('\n')) for x in (top['bar'], top['eta'])), '```', '']
         out += [f"- Report of: {md(p['generated'])}",
                 f"- Orkestrator: **{md(e['text'])}** — {md(e['reason'])}",
                 f"- Plan: **{g['done']} of {g['total']}** tasks done ({g['percent']}%) · {g['in_progress']} in progress · "
-                f"{g['waiting_for_you']} waiting for you · {g['blocked']} blocked · {g['not_started']} not started", '']
+                f"{g['waiting_for_you']} waiting for you · {g['blocked']} blocked · {g['not_started']} not started",
+                *(f'- {md(x)}' for x in (top['lines'] if top else ())), '']
         if p['problems']:
             out += [f'{level}# Notes', '']
             out += [f'- {md(x)}' for x in p['problems']] + ['']
@@ -816,7 +1192,7 @@ def render_markdown(model):
         for q in w['questions']:
             about = f"task {md(q['task'])}" if q.get('task') else 'general'
             out.append(f"- **{md(q['id'])}** ({about}, asked {md(q['asked'] or '-')}): {md(q['question'])}")
-            out.append(f"  - Answer with: `{q['answer_with'].replace('`', '')}`")
+            out.append(f"  - Answer with: {code(q['answer_with'])}")
         for a in w['approvals']:
             out.append(f"- **{md(a['id'])}** (task {md(a['task'])} \"{md(a['title'])}\"): {md(a['asked_for'])}")
             out.append('  - Give it with: `ork menu`, then choice 4')
@@ -842,16 +1218,15 @@ def render_markdown(model):
             checks = ', '.join(f"{md(c['name'])} {'passed' if c['passed'] else 'failed' if c['passed'] is False else 'unknown'}"
                                for c in t['checks']['items'])
             out.append(f"- Tests: {md(t['checks']['text'])}" + (f" ({checks})" if checks else ''))
-            if t['review']:
-                out.append(f"- Review: {md(t['review']['verdict'])}" + (f" — {md(t['review']['summary'])}" if t['review']['summary'] else ''))
+            out += [f'- {text}' for text, _ in _review_lines(t, md)]
             if t['blocked_reason']:
                 out.append(f"- Why: {md(t['blocked_reason'])}")
             for a in t['approvals']:
                 out.append(f"- Waiting for {md(a)}")
             if t['merged']:
-                out.append(f"- Merged into the project: version `{t['merged']}`")
+                out.append(f"- Merged into the project: version {code(t['merged'])}")
             if t['criteria']:
-                out.append('- Acceptance criteria:')
+                out.append('- Acceptance criteria' + (f' ({CRITERIA_MET})' if t.get('criteria_met') else '') + ':')
                 out += [f'  - {md(c)}' for c in t['criteria']]
             if t['questions']:
                 out.append('- Questions:')
@@ -882,7 +1257,8 @@ CSS = ('body{font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;margin
        '.OK{color:#18794e}.WARN{color:#8a5a00}.ERROR{color:#c0262d}.QUESTION{color:#1f5fbf}.INFO{color:#1d1d1f}'
        '.task{border:1px solid #e3e3e3;border-radius:6px;padding:.4rem .9rem;margin:.8rem 0;break-inside:avoid}'
        '.muted{color:#666}.bar{background:#eee;border-radius:4px;height:.7rem;overflow:hidden}'
-       '.bar span{display:block;height:100%;background:#18794e}code{font-family:ui-monospace,Consolas,monospace}'
+       '.top{font:15px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;background:#f4f4f4;padding:.6rem .8rem;'
+       'border-radius:6px}.bar span{display:block;height:100%;background:#18794e}code{font-family:ui-monospace,Consolas,monospace}'
        '@media print{body{margin:0;max-width:none;font-size:11pt}.task{page-break-inside:avoid}a{color:inherit}}')
 
 
@@ -901,11 +1277,16 @@ def render_html(model):
     for p in projects:
         en, g = p['engine'], p['progress']
         out.append(f"<section><{h}>Progress: {e(p['project'])}</{h}>")
+        top = p.get('summary')
+        if top:     # text, so that it is also on a printed page, where browsers leave out the backgrounds
+            out.append(f"<pre class=\"top\">{e(top['bar'])}\n{e(top['eta'])}</pre>")
         out.append(f"<p class=\"muted\">Report of {e(p['generated'])}</p>")
         out.append(f"<p class=\"{e(en.get('level'))}\">Orkestrator: <b>{e(en['text'])}</b> — {e(en['reason'])}</p>")
         out.append(f"<p>Plan: <b>{g['done']} of {g['total']}</b> tasks done ({g['percent']}%) · {g['in_progress']} in progress · "
                    f"{g['waiting_for_you']} waiting for you · {g['blocked']} blocked · {g['not_started']} not started</p>"
-                   f"<div class=\"bar\" role=\"img\" aria-label=\"{g['percent']}% done\"><span style=\"width:{g['percent']}%\"></span></div>")
+                   + ('<ul>' + ''.join(f'<li>{e(x)}</li>' for x in top['lines']) + '</ul>' if top else
+                      f"<div class=\"bar\" role=\"img\" aria-label=\"{g['percent']}% done\">"
+                      f"<span style=\"width:{g['percent']}%\"></span></div>"))
         if p['problems']:
             out.append(f'<{sub}>Notes</{sub}><ul>' + ''.join(f'<li class="WARN">{e(x)}</li>' for x in p['problems']) + '</ul>')
         w = p['waiting']
@@ -943,8 +1324,7 @@ def render_html(model):
             checks = ', '.join(f"{e(c['name'])} {'passed' if c['passed'] else 'failed' if c['passed'] is False else 'unknown'}"
                                for c in t['checks']['items'])
             out.append(f"<li>Tests: {e(t['checks']['text'])}" + (f" ({checks})" if checks else '') + '</li>')
-            if t['review']:
-                out.append(f"<li>Review: {e(t['review']['verdict'])}" + (f" — {e(t['review']['summary'])}" if t['review']['summary'] else '') + '</li>')
+            out += [f'<li class="WARN">{text}</li>' if level == 'WARN' else f'<li>{text}</li>' for text, level in _review_lines(t, e)]
             if t['blocked_reason']:
                 out.append(f"<li class=\"{e(t['level'])}\">Why: {e(t['blocked_reason'])}</li>")
             for a in t['approvals']:
@@ -952,7 +1332,7 @@ def render_html(model):
             if t['merged']:
                 out.append(f"<li class=\"OK\">Merged into the project: version <code>{e(t['merged'])}</code></li>")
             if t['criteria']:
-                out.append('<li>Acceptance criteria:<ul>' + ''.join(f'<li>{e(c)}</li>' for c in t['criteria']) + '</ul></li>')
+                out.append('<li>Acceptance criteria' + (f' ({CRITERIA_MET})' if t.get('criteria_met') else '') + ':<ul>' + ''.join(f'<li>{e(c)}</li>' for c in t['criteria']) + '</ul></li>')
             if t['questions']:
                 out.append('<li>Questions:<ul>' + ''.join(
                     f"<li>{e(q['id'])} ({e(q['status'])}): {e(q['question'])}" + (f" — answer: {e(q['answer'])}" if q['answer'] else '') + '</li>'

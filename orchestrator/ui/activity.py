@@ -11,10 +11,14 @@ SEE_QUESTIONS = 'See the questions with: ork questions, or the menu, option 4.'
 
 # None preserves the severity of events emitted at different levels.
 CATALOG = {
+    'agent_chosen': ('INFO', 'An AI assistant was chosen for this work.'),
     'agent_error': ('WARN', 'The AI could not finish this step. It will try again.'),
     'answer': ('OK', 'Your answer was saved.'),
     'answer_reconcile': ('WARN', 'The answer records were reconciled.'),
     'approval': ('OK', 'Approval was recorded.'),
+    'audit_done': ('WARN', 'The review after the merge found something to look at. The merge was not changed.'),
+    'audit_failed': ('WARN', 'The review after the merge could not be done.'),
+    'audit_start': ('INFO', 'Review of work already merged started.'),
     'blocked': ('QUESTION', 'Work is on hold. Your answer is needed.'),
     'branch_not_accepted': ('WARN', 'The branch could not be accepted. Nothing was changed.'),
     'budget_reached': ('WARN', 'The budget limit was reached.'),
@@ -31,6 +35,8 @@ CATALOG = {
     'develop_start': ('INFO', 'Work started.'),
     'develop_timeout': ('WARN', 'Time ran out. Saved work will resume later.'),
     'discarded': ('WARN', 'Changes outside the allowed files were discarded.'),
+    'email_failed': ('WARN', 'The notification emails cannot be sent. The work goes on. Check with: ork email test'),
+    'email_restored': ('OK', 'The notification emails are sent again.'),
     'gate': ('WARN', 'The reviewer requested changes.'),
     'gate_publish_failed': ('WARN', 'The review result could not be shared.'),
     'integrated': ('OK', 'Finished and merged.'),
@@ -38,6 +44,7 @@ CATALOG = {
     'interrupted': ('INFO', 'Work was interrupted.'),
     'keyboard_interrupt': ('WARN', 'A keyboard interrupt requested a stop.'),
     'managed_drain': ('INFO', 'Waiting for current work to finish before stopping.'),
+    'mode_note': (None, 'Please check the mode of this project.'),
     'migrated': ('OK', 'Existing data was transferred.'),
     'migration_done': ('OK', 'The transfer is complete.'),
     'network_retry': ('WARN', 'Network problem. Will try again.'),
@@ -59,6 +66,11 @@ CATALOG = {
     'published': ('OK', 'Changes were submitted for review.'),
     'quarantine': ('ERROR', 'Work was isolated for safety. Please check the open questions.'),
     'question_open': ('QUESTION', 'Orkestrator needs your answer.'),
+    'quota_record': ('WARN', 'The record of the AI usage limits is not available.'),
+    'quota_resumed': ('OK', 'The AI assistant can be used again.'),
+    'quota_switch': ('WARN', 'Another AI assistant took over, because of a usage limit.'),
+    'quota_wait': ('WARN', 'An AI assistant is at its usage limit. Work continues when its quota resets.'),
+    'quota_warning': ('WARN', 'An AI assistant has used a large part of its quota.'),
     'recovered': ('WARN', 'Interrupted work was recovered.'),
     'redevelop_applied': ('INFO', 'Another round of changes was scheduled.'),
     'redevelop_skipped': ('WARN', 'The requested changes are still pending.'),
@@ -75,6 +87,7 @@ CATALOG = {
     'safe_mode_cleared': ('OK', 'The safety pause ended.'),
     'scheduler': ('INFO', 'Could not check the starting version.'),
     'selected': ('INFO', 'Selected for work.'),
+    'second_review_skipped': ('WARN', 'The second review was skipped: the first one decides alone.'),
     'service_available': ('OK', 'The AI service is available again.'),
     'service_requires_human': ('ERROR', 'The AI service needs attention. Check the open questions.'),
     'service_reset_rejected': ('WARN', 'The AI service gave an unreliable reset time.'),
@@ -131,6 +144,7 @@ REQUESTS = {
     'pause': 'Work was paused, as you asked.', 'resume': 'Work continues, as you asked.',
     'stop': 'Your request to stop was received.', 'answer': 'Your answer was received.',
     'approve': 'Your approval was received.', 'plan-apply': 'Your change to the plan was received.',
+    'review-again': 'Your request for another review was received.',
     'scope-add': 'Your change to the plan was received.', 'priority-set': 'The new priority was received.',
 }
 # Why an AI step failed: the engine writes the kind of failure between brackets in its message.
@@ -217,7 +231,8 @@ def local_time(value, tz=None):
     return local.strftime('%Y-%m-%d %H:%M:%S ') + local.isoformat()[-6:]
 
 
-def describe(record, tz=None):
+def describe(record, tz=None, word='task'):
+    """``word``: how the mode of the project calls a task (V51)."""
     event = record.get('event') or 'unknown'
     data = record.get('data') or {}
     level, phrase = CATALOG.get(event, (None, f'Activity recorded ({event.replace("_", " ")}).'))
@@ -228,10 +243,17 @@ def describe(record, tz=None):
     if event in ('blocked', 'question_open'):
         phrase = question_text(data, phrase)
     if event == 'gate':
+        who = 'The second reviewer' if data.get('second') else 'The reviewer'
         if data.get('verdict') == 'APPROVED':
-            level, phrase = 'OK', 'The reviewer approved the changes.'
+            level, phrase = 'OK', f'{who} approved the changes.'
         elif data.get('verdict') == 'STOP':
-            phrase = 'The reviewer asked to stop work.'
+            phrase = f'{who} asked to stop work.'
+        else:
+            phrase = f'{who} requested changes.'
+    elif event == 'review_start' and data.get('second'):
+        phrase = 'Second review started.'
+    elif event == 'audit_done' and data.get('verdict') == 'APPROVED':
+        level, phrase = 'OK', 'The review after the merge found no problem.'
     elif event in ('service_wait', 'service_wait_repaired'):
         if str(record.get('agent') or '').startswith('network:'):
             phrase = 'The online copy of the project cannot be reached. Check the internet connection.'
@@ -277,7 +299,8 @@ def describe(record, tz=None):
             n = int(count.group(1))
             phrase = (f'The files in the project folder ({n}) were saved as the first version.' if n
                       else 'The project folder is empty: the project starts from zero.')
-    elif event == 'config_reload_rejected':
+    elif event in ('config_reload_rejected', 'mode_note', 'email_failed', 'agent_chosen', 'second_review_skipped',
+                   'audit_failed') or event.startswith('quota_'):
         phrase = str(data.get('summary') or phrase)
     elif event == 'step_start':
         phrase = {
@@ -285,6 +308,7 @@ def describe(record, tz=None):
             'publish': 'Preparing changes for review.',
             'review': 'Preparing for review.',
             'integrate': 'Merging changes into the project.',
+            'audit': 'Preparing a review of work already merged.',
         }.get(data.get('step'), phrase)
     if level == 'QUESTION':
         question = data.get('question')
@@ -297,13 +321,13 @@ def describe(record, tz=None):
         else:
             phrase += ' ' + SEE_QUESTIONS
     if record.get('task'):
-        subject = f'Task {record["task"]}'
+        subject = f'{word[:1].upper()}{word[1:]} {record["task"]}'
         if data.get('title'):
             subject += f' "{data["title"]}"'
         others = [str(x) for x in data.get('others') or []] if event == 'conflict_resolving' else []
         if others:
             names = ', '.join(others[:-1]) + ' and ' + others[-1] if len(others) > 1 else others[0]
-            phrase = (f'{subject} changed the same lines as task{"s" if len(others) > 1 else ""} {names}; '
+            phrase = (f'{subject} changed the same lines as {word}{"s" if len(others) > 1 else ""} {names}; '
                       f'the AI is merging the {"two " if len(others) == 1 else ""}changes')
         else:
             phrase = subject + (' finished and merged.' if event == 'integrated' else ' — ' + phrase)
@@ -311,6 +335,6 @@ def describe(record, tz=None):
     return level, ' '.join(''.join(c if c.isprintable() else ' ' for c in phrase).split())
 
 
-def format_activity(record, tz=None):
-    level, phrase = describe(record, tz)
+def format_activity(record, tz=None, word='task'):
+    level, phrase = describe(record, tz, word)
     return f"{local_time(record['ts'], tz)}  {level:<10}{phrase}"

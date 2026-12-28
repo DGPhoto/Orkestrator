@@ -9,6 +9,8 @@ import fnmatch
 import json
 import re
 
+from . import external, modes
+from .roles import AUTHOR, EARLIER_AUTHOR, canonical_role
 from .util import OrchestratorError, canonical_json, sha256_bytes
 
 
@@ -74,7 +76,18 @@ def plan_text(plan):
     return json.dumps(plan, indent=2, ensure_ascii=False) + '\n'
 
 
+def same_role_names(task):
+    """The task with one name for the role of the author in ``required_roles``: the earlier one, so that the
+    fingerprints already saved stay valid and the new name alone is not a change of the task (V50)."""
+    roles = task.get('required_roles') if isinstance(task, dict) else None
+    if not isinstance(roles, list) or AUTHOR not in roles:
+        return task
+    return {**task, 'required_roles': [EARLIER_AUTHOR if r == AUTHOR else r for r in roles]}
+
+
 def plan_hash(plan):
+    if isinstance(plan, dict) and isinstance(plan.get('tasks'), list):
+        plan = {**plan, 'tasks': [same_role_names(t) for t in plan['tasks']]}
     return sha256_bytes(canonical_json(plan).encode('utf-8'))
 
 
@@ -198,16 +211,22 @@ def concurrent_conflicts(plan):
     return out
 
 
-def validate_plan(plan, config=None, workers=1, previous=None):
+def validate_plan(plan, config=None, workers=1, previous=None, done=()):
     """Restituisce (errori, avvisi). Nessuna eccezione: chi chiama decide.
 
     `previous` è la revisione installata: gli avvisi sulle coppie in conflitto compaiono solo per
-    quelle che non lo erano già (senza `previous`, tutte)."""
+    quelle che non lo erano già (senza `previous`, tutte). `done`: completed tasks, which need no author even
+    with 0 workers (V52)."""
     errors, warnings = [], []
     if not isinstance(plan, dict):
         return ['the plan must be a JSON object'], []
     if plan.get('schema_version') != 1:
         errors.append('schema_version must be 1')
+    if 'mode' in plan:    # V51: the mode of the plan goes before the one of project.json
+        try:
+            modes.selection(plan['mode']) if config is None else config.mode_for(plan)
+        except OrchestratorError as ex:
+            errors.append(f'mode: {ex}')
     tasks = plan.get('tasks')
     if not isinstance(tasks, list) or not tasks:
         return errors + ['tasks: a list with at least one task'], warnings
@@ -220,6 +239,10 @@ def validate_plan(plan, config=None, workers=1, previous=None):
     idset = set(ids)
     prios = plan.get('priorities') or []
     branches = set()
+    if workers == 0:
+        for tid in external.tasks_for_authors(tasks, done):
+            errors.append(f'{tid}: an AI author is needed, but workers.development is 0: add "source" to the task or '
+                          'set workers.development to 1')
     for t in tasks:
         tid = t.get('id')
         for f in REQUIRED:
@@ -246,6 +269,10 @@ def validate_plan(plan, config=None, workers=1, previous=None):
         for p in paths:
             if not isinstance(p, str) or not p or p.startswith(('/', '.')) or '..' in p.split('/') or '\\' in p or ':' in p:
                 errors.append(f'{tid}: path not valid {p!r}')
+        if 'source' in t:
+            problem = external.source_problem(t)
+            if problem:
+                errors.append(f'{tid}: {problem}')
         if not isinstance(t.get('acceptance_criteria', []), list):
             errors.append(f'{tid}: acceptance_criteria must be a list')
         for ap in t.get('approval_required', []):
@@ -272,8 +299,18 @@ def validate_plan(plan, config=None, workers=1, previous=None):
                 if not known or (names not in (None, 'default') and (not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in known for n in names) or len(set(names)) != len(names))):
                     errors.append(f'{tid}: the selection of checks is empty or not valid')
             for svc in t.get('required_roles', []):
-                if svc not in config.data.get('roles', {}):
+                if canonical_role(svc) not in config.data.get('roles', {}):
                     errors.append(f'{tid}: role not configured {svc}')
+    if config is not None:
+        # V52: the engine writes on these branches, so none of them can be the source of outside work.
+        for t in filter(external.is_external, tasks):
+            repo = config.data['repositories'].get(t.get('repository')) or {}
+            merged = repo.get('integration_branches') or {}
+            written = ({b for rid, b in branches if rid == t.get('repository')} | {b.casefold() for b in merged}
+                       | {str(b['reports_branch']).casefold() for b in merged.values() if b.get('reports_branch')})
+            branch = external.source_branch(t)
+            if isinstance(branch, str) and branch.casefold() in written:
+                errors.append(f"{t.get('id')}: source.branch {branch} is a branch that Orkestrator writes on: use another one")
     # cicli
     graph = {t.get('id'): [d for d in t.get('depends_on', []) if d in idset] for t in tasks}
     color = {}
@@ -300,10 +337,14 @@ def validate_plan(plan, config=None, workers=1, previous=None):
     return errors, warnings
 
 
+def _comparable(plan):
+    return {tid: same_role_names(t) for tid, t in tasks_by_id(plan).items()}
+
+
 def compare_revisions(old, new, done_ids):
     """Errori se la nuova revisione altera il significato di task completati o li rimuove."""
     errors = []
-    old_t, new_t = tasks_by_id(old), tasks_by_id(new)
+    old_t, new_t = _comparable(old), _comparable(new)
     for tid in done_ids:
         if tid not in old_t:
             continue
@@ -317,7 +358,7 @@ def compare_revisions(old, new, done_ids):
 
 
 def delta(old, new):
-    old_t, new_t = tasks_by_id(old or {'tasks': []}), tasks_by_id(new)
+    old_t, new_t = _comparable(old or {'tasks': []}), _comparable(new)
     added = sorted(set(new_t) - set(old_t))
     removed = sorted(set(old_t) - set(new_t))
     changed = {}

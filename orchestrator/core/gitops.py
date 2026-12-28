@@ -88,13 +88,14 @@ def inside_root(cwd, name):
     return parent == root or root in parent.parents
 
 
-def git_config_fingerprint(repo):
-    """Impronta della configurazione locale del clone: deve restare quella creata dall'orchestratore."""
+def git_config_fingerprint(repo, config=None):
+    """Impronta della configurazione locale del clone: deve restare quella creata dall'orchestratore.
+    ``config``: contenuto (byte) da considerare al posto di `.git/config` (spostamento di un'istanza, V14)."""
     h = hashlib.sha256()
     for rel in ('config', 'info/attributes'):
         p = Path(repo) / '.git' / rel
         h.update(rel.encode())
-        h.update(p.read_bytes() if p.is_file() else b'-')
+        h.update(config if config is not None and rel == 'config' else p.read_bytes() if p.is_file() else b'-')
     return h.hexdigest()
 
 
@@ -274,6 +275,29 @@ class Git:
 
     def diff_paths(self, cwd, base, head):
         return [x for x in self.run(cwd, 'diff', '--name-only', '-z', '--no-renames', base, head, '--').split('\0') if x]
+
+    def linked_paths(self, cwd, base, head):
+        """Changed files that are symbolic links or links to another repository, also where the system writes
+        them as normal files (Windows)."""
+        fields = self.run(cwd, 'diff', '--raw', '-z', '--no-renames', base, head, '--').split('\0')
+        return [name for meta, name in zip(fields[::2], fields[1::2]) if meta.split()[1] in ('120000', '160000')]
+
+    def common_base(self, cwd, a, b):
+        """The commit from which the two histories part, or None if they have nothing in common."""
+        found = self._run_result(cwd, 'merge-base', a, b, check=False)
+        if found.returncode not in (0, 1) or found.timed_out:
+            raise GitError(f'git merge-base: exit {found.returncode}; {self._evidence(found)}')
+        return found.stdout.strip() or None
+
+    def take_branch(self, cwd, branch, keep_as):
+        """Commit of a branch of the online copy, read once and kept under ``keep_as``; None if the branch does not
+        exist. Only reads from the online copy. What the branch becomes afterwards does not matter."""
+        name = f'refs/heads/{branch}'
+        listed = self.run(cwd, 'ls-remote', 'origin', name).splitlines()
+        if not any(line.split('\t')[-1] == name for line in listed):
+            return None
+        self.run(cwd, 'fetch', '--no-tags', 'origin', f'+{name}:{keep_as}')
+        return self.sha(cwd, keep_as + '^{commit}')
 
     def incomplete_operation(self, cwd):
         for marker in INCOMPLETE_MARKERS:

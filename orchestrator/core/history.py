@@ -15,6 +15,7 @@ in the user's home folder are written with ``~``.
 This module has no user interface and does not change the engine: the CLI, the menu and ``--resume``
 use it (V10). Times in the files are UTC; ``tz`` only affects readable text.
 """
+import errno
 import json
 import os
 import re
@@ -35,6 +36,10 @@ JSONL_NAME = 'history.jsonl'
 LOG_NAME = 'history.log'
 LOCK_NAME = '.history.lock'
 ARCHIVE_PREFIX = 'history-'
+ARCHIVE_TAG = re.compile(r'\d{8}T\d+Z(?:-\d+)?')
+# What a file system that cannot flush a file answers (some network drives). Any other error is real.
+FSYNC_NOT_SUPPORTED = {getattr(errno, name) for name in ('EINVAL', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'ENOTTY')
+                       if hasattr(errno, name)}
 MAX_BYTES = 10 * 1024 * 1024        # same defaults as the engine logs (``logging`` in project.json)
 KEEP_ARCHIVES = None
 MAX_TEXT = 2000                     # longest text kept for one value
@@ -61,11 +66,20 @@ TOKEN_AMOUNT = re.compile(r'(?i)^(?=.*tokens?)(?=.*(?:^|[_.-])(?:max|min|limit|c
                           r'output|num|per)(?:[_.-]|$))')
 AMOUNT = re.compile(r'^\d[\d_.,]*$')
 ENVIRONMENT_KEYS = {'env', 'environ', 'environment', 'variables', 'env_vars'}
-# "name=value", "name: value", '"name": "value"' and "--name value" inside a text.
-_NAMED = re.compile(r'(?<![\w.\-])([\w.\-]+)(?:(\\?["\']?)[ \t]*([=:])[ \t]*|[ \t]+)')
+# "name=value", "name: value", '"name": "value"' and "--name value" inside a text. The value can be on the next
+# line, also after the character that continues a command there (\ in sh, ^ in cmd, ` in PowerShell).
+_GAP = r'(?:\s|[\\^`]\r?\n)'
+_NAMED = re.compile(r'(?<![\w.\-])([\w.\-]+)(?:(\\?["\']?)' + _GAP + r'*([=:])' + _GAP + r'*|' + _GAP + r'+)')
 _QUOTED = r'"(?:\\.|[^"\\])*(?:"|$)|' r"'(?:\\.|[^'\\])*(?:'|$)"
-_NAMED_VALUE = re.compile(_QUOTED + r'|\S+', re.DOTALL)
-_HEADER_VALUE = re.compile(_QUOTED + r'|[^\r\n]+', re.DOTALL)       # "Authorization: Basic abc", "Cookie: a=b; c=d"
+_CLOSED_QUOTES = r'"(?:\\.|[^"\\])*"|' r"'(?:\\.|[^'\\])*'"
+# A value as a shell reads it: quoted parts, protected characters (abc\ def) and plain ones, one after the other.
+_NAMED_VALUE = re.compile(
+    r'\\"(?:(?!\\").)*(?:\\"|$)'                                            # quotes escaped inside a JSON text
+    r'|(?:' + _QUOTED + r')(?:\\.|' + _CLOSED_QUOTES + r'|[^\s,;(){}\[\]"' r"'\\])*"
+    r'|(?:\\.|' + _CLOSED_QUOTES + r'|\S)+', re.DOTALL)
+# "Authorization: Basic abc", 'Cookie: "a"; b=c': the whole header, with its continuation lines.
+_HEADER_VALUE = re.compile(r'(?:"(?:\\.|[^"\\])*")?[^\r\n]*(?:\r?\n[ \t]+[^\r\n]+)*', re.DOTALL)
+_VALUE_END = re.compile(r'[ \t]*(?:[,}\])\r\n]|$)')
 _OPTION = re.compile(r'-[\w.\-]+')
 _WHOLE_ARG =re.compile(r'^([\w.\-]+)=(.+)$', re.DOTALL)
 _URL_LOGIN = re.compile(r'(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]*://)([^\s/?#]*)@')
@@ -170,8 +184,10 @@ def _mask_named(text):
             continue                            # plain words
         if sign == ':' and not quote and name.lower() in ('key', 'keys'):
             continue                            # "The key: ..." in a sentence
-        header = sign and name.lower().endswith(('authorization', 'cookie'))
-        value = (_HEADER_VALUE if header else _NAMED_VALUE).match(text, pos)
+        value = _NAMED_VALUE.match(text, pos)
+        if (sign and name.lower().endswith(('authorization', 'cookie'))
+                and not (quote and value and _VALUE_END.match(text, value.end()))):
+            value = _HEADER_VALUE.match(text, pos)      # not '"Cookie": "a=b", ...', where the value has an end
         if value and _is_secret(name, value.group(0), option):
             out.append(text[done:pos] + '***')
             done = pos = value.end()
@@ -271,7 +287,7 @@ def _limits(instance, max_bytes, keep_archives):
     try:
         with open(Path(instance) / 'project.json', encoding='utf-8') as f:
             logging_cfg = (json.load(f).get('logging') or {})
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         pass
     if not isinstance(logging_cfg, dict):
         logging_cfg = {}
@@ -291,6 +307,15 @@ def _size(path):
         return 0
 
 
+def _next_tag(instance, now):
+    """Name of the next archive: always after every archive there is, also when the clock went back or did
+    not move, so that the oldest one is the one removed (V10, X04). Call it holding the history lock."""
+    last = max((_archive_order(p)[:2] for suffix in ('.jsonl', '.log') for p in _archives(instance, suffix)
+                if ARCHIVE_TAG.fullmatch(p.stem[len(ARCHIVE_PREFIX):])), default=None)
+    tag = stamp(now)
+    return tag if last is None or tag > last[0] else f'{last[0]}-{last[1] + 1}'
+
+
 def _rotate_if_needed(instance, now, max_bytes, keep_archives):
     """Move full files to the archive folder; a file that cannot be moved now is left for a later write.
 
@@ -303,11 +328,7 @@ def _rotate_if_needed(instance, now, max_bytes, keep_archives):
     if not (jsonl_full or log_full):
         return
     archive.mkdir(parents=True, exist_ok=True)
-    tag = stamp(now)
-    n = 0
-    while any((archive / f'{ARCHIVE_PREFIX}{tag}{suffix}').exists() for suffix in ('.jsonl', '.log')):
-        n += 1
-        tag = f'{stamp(now)}-{n}'
+    tag = _next_tag(instance, now)
 
     def move(path, suffix):
         try:
@@ -347,8 +368,9 @@ def _append(path, data):
             data = data[count:]
         try:
             os.fsync(fd)
-        except OSError:
-            pass                # some file systems (network drives) do not support it
+        except OSError as ex:
+            if ex.errno not in FSYNC_NOT_SUPPORTED:
+                raise           # disk full, input/output error: the line may not survive (V10, X05)
     finally:
         os.close(fd)
 
@@ -406,7 +428,7 @@ def open_session(instance, options=None, clock=None, *, tz=None, home=None, comm
                  boot=None, max_bytes=None, keep_archives=None):
     """Start a session and return its id (``S-YYYYMMDD-HHMMSS-xxxx``, UTC).
 
-    ``options`` are the session options to apply again with ``--resume`` (autonomy, number of coders,
+    ``options`` are the session options to apply again with ``--resume`` (autonomy, number of authors,
     log window, ...). ``command`` is the command line that started the session (without ``ork``).
     The id is returned even if the history cannot be written (a warning is shown)."""
     now = _now(clock)
@@ -423,7 +445,7 @@ def open_session(instance, options=None, clock=None, *, tz=None, home=None, comm
     holder = {}
 
     def write():
-        known = {e.get('session') for e in _read_all(instance)[0]}
+        known = {e['session'] for e in _read_all(instance)[0] if isinstance(e.get('session'), str)}
         holder['id'] = _new_session_id(now, known)
         _write_entries(instance, [_entry(now, holder['id'], 'session_open', data)], now, tz,
                        max_bytes, keep_archives)
@@ -560,6 +582,11 @@ def _archives(instance, suffix='.jsonl'):
         return []
 
 
+def _valid_session(sid):
+    """None (outside a session) or a printable text. Anything else is damage or a manual edit (V10, X02, X06)."""
+    return sid is None or (isinstance(sid, str) and sid.isprintable())
+
+
 def _read_file(path, warnings):
     try:
         with open(path, 'rb') as f:
@@ -583,7 +610,9 @@ def _read_file(path, warnings):
             entry = json.loads(line.decode('utf-8'))
             if not isinstance(entry, dict) or not isinstance(entry.get('kind'), str):
                 raise ValueError('not a history entry')
-        except ValueError:
+            if not _valid_session(entry.get('session')):
+                raise ValueError('not a session')
+        except (ValueError, RecursionError):
             # Last line without its newline: a write cut short (crash, computer turned off).
             tail = is_tail or all(not x.strip() for x in lines[number:])
             warnings.append({'file': path.name, 'line': number, 'tail': tail,
@@ -628,13 +657,15 @@ def _sessions(entries):
         if s is None:
             s = sessions[sid] = {'id': sid, 'started': None, 'ended': None, 'open': True, 'outcome': None,
                                  'detected': False, 'options': {}, 'summary': {}, 'instance': None,
-                                 'argv': None, 'boot': None, 'last_seen': e.get('ts'), 'events': []}
+                                 'argv': None, 'boot': None, 'last_seen': e.get('ts'), 'incomplete': True,
+                                 'events': []}
         s['events'].append(e)
         kind = e['kind']
         if kind == 'session_open':
             if s['started'] is None:
                 s['started'] = e.get('ts')
             s['options'] = data.get('options') if isinstance(data.get('options'), dict) else {}
+            s['incomplete'] = not isinstance(data.get('options'), dict)
             s['instance'] = data.get('instance')
             s['argv'] = data.get('argv')
             s['boot'] = data.get('boot')
@@ -655,11 +686,42 @@ def _sessions(entries):
 def last_session(instance):
     """The most recent session, or None: ``{'id', 'started', 'ended', 'open', 'outcome', 'detected',
     'options', 'summary', 'instance', 'argv', 'last_seen', 'events'}``. ``options`` are the ones to apply
-    again for ``--resume``; paths in them use ``~`` for the home folder (``Path.expanduser``)."""
-    sessions = _sessions(_read_all(instance)[0])
-    real = [s for s in sessions.values() if any(e['kind'] == 'session_open' for e in s['events'])]
-    pool = real or list(sessions.values())
-    return pool[-1] if pool else None
+    again for ``--resume``; paths in them use ``~`` for the home folder (``Path.expanduser``).
+
+    ``incomplete`` is True when the line that opened it is lost or damaged: its options are not known
+    (``options`` is empty) and those of an earlier session must not be used in their place (V10, X03)."""
+    entries, warnings = _read_all(instance)
+    sessions = _sessions(entries)
+    lost = _lost_session(instance, warnings, sessions)
+    if lost:
+        return {'id': lost, 'started': None, 'ended': None, 'open': False, 'outcome': 'unexpected',
+                'detected': False, 'options': {}, 'summary': {}, 'instance': None, 'argv': None, 'boot': None,
+                'last_seen': None, 'incomplete': True, 'events': []}
+    return list(sessions.values())[-1] if sessions else None
+
+
+_OPENING_ID = re.compile(rb'"session"\s*:\s*"(S-[0-9A-Za-z-]{1,64})"\s*,\s*"kind"\s*:\s*"session_open')
+
+
+def _lost_session(instance, warnings, sessions):
+    """The id of a session known only by its damaged opening line, if no readable session began after it."""
+    found = None
+    for w in warnings:
+        if not w.get('line'):
+            continue
+        jsonl, _, _, archive = _paths(instance)
+        path = jsonl if w['file'] == jsonl.name else archive / w['file']
+        try:
+            with open(path, 'rb') as f:
+                match = _OPENING_ID.search(f.read().split(b'\n')[w['line'] - 1])
+        except (OSError, IndexError):
+            continue
+        if match:
+            found = match.group(1).decode('ascii')
+    if found is None or found in sessions:
+        return None
+    # The id begins with the time of the opening: S-YYYYMMDD-HHMMSS.
+    return found if all(sid[:17] <= found[:17] for sid in sessions) else None
 
 
 @dataclass
@@ -899,7 +961,9 @@ def format_session_header(group, tz=None):
     """``(level, line)`` heading a session in ``ork history``."""
     if group['id'] is None:
         return 'INFO', 'Actions outside a session'
-    text = f'Session {group["id"]} — started {_when(group["started"], tz)}'
+    text = f'Session {_short(group["id"])} — started {_when(group["started"], tz)}'
+    if group.get('incomplete'):
+        text += ' (its options are lost: the line that opened it is damaged)'
     if group['open']:
         return 'INFO', text + ', still open'
     level, how = OUTCOMES[_outcome(group['outcome'])]

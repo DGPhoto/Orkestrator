@@ -8,6 +8,7 @@ English: what happened, why a decision is needed, numbered choices and a suggest
 text (any language) is kept under "Details" in ``context`` and, complete, in ``technical``.
 """
 import hashlib
+import os
 import re
 from pathlib import PureWindowsPath
 from typing import NamedTuple
@@ -15,6 +16,11 @@ from typing import NamedTuple
 from .util import iso, read_json, write_json, write_text_atomic
 
 OPEN, ANSWERED, WITHDRAWN = 'open', 'answered', 'withdrawn'
+BACKUP = 'questions-earlier-version'  # copy of questions.json made before its questions are rewritten (V54)
+# V54: a question of an earlier version keeps its own fields in the file, so that version still shows it as before.
+# The words of this version are saved next to them, under this name.
+ENGLISH = 'english'
+WORDS = ('topic', 'summary', 'problem', 'context', 'alternatives', 'actions', 'recommendation', 'consequences', 'technical')
 
 # What the engine does with a choice. An answer in the person's own words works like RETRY.
 RETRY = 'retry'      # try the same step again; the answer is given to the AI
@@ -24,6 +30,7 @@ LIFT = 'lift'        # quarantined branch: check it again
 ACCEPT = 'accept'    # quarantined branch: its present content is right
 CHECK = 'check'      # earlier process: look again now
 HOLD = 'hold'        # only this task stops, until its new question is answered (V23)
+QUOTA_SWITCH, QUOTA_WAIT, QUOTA_RAISE = 'quota_switch', 'quota_wait', 'quota_raise'  # usage limit of an AI (V15)
 RESTART = 'restart'  # start the task again from the present project; the old work stays as a reference (V23)
 
 PAUSE_ALL = ('Pause all work. This is tried again when you continue with: ork resume', PAUSE)
@@ -141,6 +148,11 @@ TOPICS = {
         'The AI cannot start without it. ' + ON_HOLD,
         (('I have put the file back: try again.', RETRY), PAUSE_ALL),
         'Put the file back, or remove it from "instructions" in project.json, then choose 1.'),
+    'text_unusable': Topic(
+        'A text file for the AI cannot be used: {path}. The reason: {why}.',
+        'The AI cannot start without it. ' + ON_HOLD,
+        (('I have corrected the file: try again.', RETRY), PAUSE_ALL),
+        'Correct the file, then choose 1.'),
     'check_setup_failed': Topic(
         'A command that prepares the automatic checks failed: {command}',
         'The work cannot be checked without it. ' + ON_HOLD,
@@ -240,6 +252,13 @@ TOPICS = {
         'Tasks that need it are on hold, and nothing is lost.',
         (('I have solved the problem: go on.', RETRY), PAUSE_ALL),
         'Look at the Details, solve the problem, then choose 1.'),
+    # Its choices depend on the project: the code that asks gives them (``choices``).
+    'quota_limit': Topic(
+        '{usage}. This is the limit set for this project.',
+        'No new work starts with {agent}, so that your subscription does not run out. The work done so far is kept. '
+        'Without an answer, work continues by itself when the quota resets: {when}.',
+        (('Wait until the quota resets.', QUOTA_WAIT), ('Raise the limit for this period.', QUOTA_RAISE)),
+        'If the work is not urgent, wait: nothing is lost.'),
     'quarantine': Topic(
         'The version of the project on the branch {branch} is not the one Orkestrator knows.',
         'Someone may have changed it outside Orkestrator. To protect that work nothing is merged into this branch '
@@ -258,10 +277,11 @@ TOPICS = {
 # Written in English, with their own choices, by the code that asks them (storage.py).
 OWN_TEXT = ('storage_changes',)
 # Only a listed choice makes sense: other words would close the question and change nothing.
-ONLY_CHOICES = ('quarantine', 'process_recovery')
+ONLY_CHOICES = ('quarantine', 'process_recovery', 'quota_limit')
 
 DEFAULTS = {'who': 'The AI assistant', 'n': 'several', 'branch': 'of this task', 'program': 'unknown', 'path': 'unknown',
-            'command': 'unknown', 'step': 'while it was running', 'signin': 'Sign in again in its program.'}
+            'why': 'see the details', 'command': 'unknown', 'step': 'while it was running', 'signin': 'Sign in again in its program.',
+            'usage': 'An AI assistant has reached its usage limit', 'agent': 'this assistant', 'when': 'see ork agents'}
 STEP_WORDS = {'develop': 'while the AI was working on it', 'publish': 'during the automatic checks',
               'review': 'during the review', 'integrate': 'during the merge into the project'}
 
@@ -329,8 +349,10 @@ def earlier_topic(kind, problem):
     return (kind if kind in TOPICS else 'technical_block'), {}
 
 
-def compose(kind, problem, context='', alternatives=None, recommendation='', consequences='', topic=None, values=None):
-    """The fields of a question as the person reads them, with the engine's text kept in ``technical``."""
+def compose(kind, problem, context='', alternatives=None, recommendation='', consequences='', topic=None, values=None,
+            choices=None):
+    """The fields of a question as the person reads them, with the engine's text kept in ``technical``.
+    ``choices``: ((label, action), ...) instead of the ones of the topic."""
     technical = {'problem': problem[:6000], 'context': context[:4000], 'recommendation': recommendation[:2000],
                  'consequences': consequences[:2000]}
     if topic not in TOPICS:
@@ -339,8 +361,8 @@ def compose(kind, problem, context='', alternatives=None, recommendation='', con
     t = TOPICS[topic]
     words = {**DEFAULTS, **{k: ' '.join(str(v).split())[:300] for k, v in (values or {}).items() if v not in (None, '')}}
     what = t.what.format_map(words)
-    lines, details = [what, t.why], [problem, context]
-    choices, suggestion = list(t.choices), t.suggestion
+    lines, details = [what, t.why.format_map(words)], [problem, context]
+    choices, suggestion = list(choices or t.choices), t.suggestion
     if topic == 'agent_stop':
         # The question of the AI is what the person decides about: quoted after the explanation, as it was written.
         lines.append('It asks: ' + without_traceback(problem))
@@ -375,6 +397,8 @@ def asked(q):
 
 def upgrade(q):
     """A question saved by an earlier version, in plain English. Others are returned as they are."""
+    if isinstance(q.get(ENGLISH), dict):  # already done: saved next to the original
+        return {**{k: v for k, v in q.items() if k != ENGLISH}, **q[ENGLISH]}
     if (q.get('status') != OPEN or not q.get('kind') or q['kind'] in OWN_TEXT or q.get('technical')
             or q.get('storage')):
         return q
@@ -417,12 +441,54 @@ class Questions:
         self.clock = clock
         self.project = project_id
         self.data = read_json(self.path, {'next': 1, 'items': []})
-        items = [upgrade(q) for q in self.data['items']]
-        self.upgraded = items != self.data['items']  # saved by the service, when it holds the lock
+        items, self.originals, self.upgraded = [], {}, False
+        for old in self.data['items']:
+            q = upgrade(old)
+            if q is not old:
+                self.originals[q['id']] = {k: old[k] for k in WORDS if k in old}
+                self.upgraded = self.upgraded or ENGLISH not in old  # saved by the service, when it holds the lock
+            items.append(q)
         self.data['items'] = items
 
+    def for_file(self, q):
+        """V54: the question as saved: an earlier one has its own fields, and the English words in ``english``."""
+        original = self.originals.get(q['id'])
+        if original is None:
+            return q
+        return {**{k: v for k, v in q.items() if k not in WORDS}, **original, ENGLISH: {k: q[k] for k in WORDS if k in q}}
+
+    def keep_original(self):
+        """V54: the file of the earlier version, byte for byte, before the first rewrite. A copy is never replaced:
+        after a return to that version and a new update, the next one gets a number. If the copy cannot be
+        written the error goes up, and the original is not touched."""
+        try:
+            original = self.path.read_bytes()
+        except FileNotFoundError:
+            return
+        n, copy = 1, self.dir / f'{BACKUP}.json'
+        while copy.exists():
+            if copy.read_bytes() == original:
+                return  # interrupted between the copy and the rewrite
+            n += 1
+            copy = self.dir / f'{BACKUP}-{n}.json'
+        tmp = copy.with_name(copy.name + f'.{os.getpid()}.tmp')
+        try:
+            with open(tmp, 'wb') as f:
+                f.write(original)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, copy)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
     def save(self):
-        write_json(self.path, self.data)
+        if self.upgraded:
+            self.keep_original()
+        write_json(self.path, {**self.data, 'items': [self.for_file(q) for q in self.data['items']]})
         self.upgraded = False
         self.render()
 
@@ -437,7 +503,7 @@ class Questions:
 
     def ask(self, *, task, recipient, problem, context='', alternatives=None, recommendation='',
             consequences='', blocked=None, kind='decision', phase=None, branch=None, sha=None, category='technical',
-            topic=None, values=None):
+            topic=None, values=None, choices=None):
         """Restituisce (domanda, nuova). Nessun duplicato per problemi invariati.
 
         ``problem`` è il testo tecnico del motore; ``topic`` e ``values`` scelgono il testo per l'utente (TOPICS)."""
@@ -452,7 +518,8 @@ class Questions:
              'phase': phase, 'branch': branch, 'sha': sha, 'status': OPEN, 'answer': None, 'answered_by': None,
              'answered_at': None, 'decision': None, 'fingerprint': fp}
         if kind not in OWN_TEXT:
-            q.update(compose(kind, problem, context, alternatives, recommendation, consequences, topic, values))
+            q.update(compose(kind, problem, context, alternatives, recommendation, consequences, topic, values,
+                             choices))
         self.data['next'] += 1
         self.data['items'].append(q)
         self.save()

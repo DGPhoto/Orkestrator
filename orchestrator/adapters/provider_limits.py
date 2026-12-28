@@ -1,4 +1,5 @@
 """Read-only provider quota snapshots. Never persist raw session or CLI output."""
+import hashlib
 import json
 import os
 import re
@@ -93,16 +94,38 @@ def _claude(command, env, now, timeout):
     return windows
 
 
+CLAUDE_USAGE = ['claude', '-p', '/usage', '--output-format', 'json']
+CODEX_SESSIONS = '~/.codex/sessions'
+
+
+def quota_pool(agent_id, cfg, env_cfg=None):
+    """Key of the subscription an agent uses (V15). Agents with the same key share one quota: same service, read in
+    the same way, with the same private variables. An agent of an unknown program has a quota of its own."""
+    adapter, quota = cfg.get('adapter') or 'command', cfg.get('quota') or {}
+    if adapter == 'codex':
+        place = quota.get('sessions_dir', CODEX_SESSIONS)
+        own = None if place == CODEX_SESSIONS else place
+    elif adapter == 'claude-code':
+        command = quota.get('usage_command', CLAUDE_USAGE)
+        own = None if command == CLAUDE_USAGE else command
+    else:
+        return f'{adapter}:{agent_id}'
+    private = sorted(((env_cfg or {}).get('agent_private') or {}).get(agent_id) or [])
+    if own is None and not private:
+        return adapter
+    return f'{adapter}:' + hashlib.sha256(json.dumps([own, private]).encode('utf-8')).hexdigest()[:8]
+
+
 def read_limits(adapter, cfg, env_cfg, agent_id, now):
     quota = cfg.get('quota') or {}
     try:
         if adapter == 'codex':
-            directory = quota.get('sessions_dir', '~/.codex/sessions')
+            directory = quota.get('sessions_dir', CODEX_SESSIONS)
             if not directory:
                 return {}
             raw = _codex(Path(directory).expanduser())
         elif adapter == 'claude-code':
-            command = quota.get('usage_command', ['claude', '-p', '/usage', '--output-format', 'json'])
+            command = quota.get('usage_command', CLAUDE_USAGE)
             raw = _claude(command, build_env(env_cfg, agent_id), now, quota.get('usage_timeout_seconds', 15))
         else:
             return {}

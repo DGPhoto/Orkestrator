@@ -10,9 +10,9 @@ The wizard asks, in this order, with a default and a one-line explanation for ea
      cannot be used it goes on with a folder on this computer or stops with clear steps (V28). An
      empty repository gets a first version (the files of a folder, or a short README) so the engine
      can start;
-  3. the AI assistants: which one writes the code and which one checks it. Coder and reviewer are
+  3. the AI assistants: which one writes the code and which one checks it. Author and reviewer are
      always two separate assistants, even when they use the same program;
-  4. how many coders work at the same time (1-3);
+  4. how many authors work at the same time (1-3);
   5. the autonomy level (``autonomy`` in project.json);
   6. the automatic check run on every change. It is tried once on a copy of the files (V48).
 Nothing is written, created online or published before the final confirmation. Files of the person
@@ -21,7 +21,8 @@ in view. Every check is repeated just before the action it protects, because the
 while the person answers (V32; the rules on files are in ``project_files.py``). Then the wizard
 writes the instance folder (project.json, an empty plan.json, English instruction templates),
 checks the settings with the engine's own validation and makes the new project the default one. At the
-end it offers to stop the previous project, if it is still working, and to describe the first task.
+end it offers to stop the previous project, if it is still working, to describe the first task and to set the
+notification emails (V53, see ``emails.py``).
 
 With ``--name`` the wizard asks nothing (scripts and tests): every choice comes from the options
 and every confirmation needs ``--yes`` (``--publish-files`` to put files online,
@@ -38,12 +39,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ..core import modes
 from ..core.config import ConfigError, ProjectConfig
 from ..core.plan import AUTONOMY_LEVELS, DEFAULT_AUTONOMY
 from ..core.procs import cmd_command
+from ..core.roles import canonical_role
 from ..core.storage import ENGINE_IDENTITY, folder_name, scan
 from ..core.util import OrchestratorError
-from . import commands, gitobjects, home, project_files, updates
+from . import commands, emails, gitobjects, home, project_files, projects, updates
 from .activity import check_reason, useful_lines
 from .commands import GIT_FIX, GIT_FIX_DEFAULT, Stop, engine_state, one_line, others_running, project_name
 from .project_files import LinkFound, inside, plain_error, shown_names, typed_path
@@ -60,11 +63,11 @@ MAX_ADDRESS_TRIES = 3
 PUBLIC_WARNING = 'Everyone on the internet will be able to see this project.'
 GITHUB_LATER = ('To move to GitHub later: run ork new-project again, choose GitHub, and give this project folder when '
                 'you are asked for the files you already have.')
-MAX_CODERS = 3
+MAX_AUTHORS = 3
 DEFAULT_BRANCH = 'main'
 CHECK_NAME = 'checks'
 TRY_CHECK_SECONDS = 120         # the check is tried once in the wizard, no longer than this
-TEMPLATES = {'coder': 'templates/coder.md', 'reviewer': 'templates/reviewer.md'}
+TEMPLATES = {'author': 'templates/author.md', 'reviewer': 'templates/reviewer.md'}
 STORAGE_TEXT = {
     'github': 'GitHub (recommended): a private online copy of your project, with its whole history.',
     'gdrive': 'Google Drive: your project folder inside Google Drive, history kept on this computer.',
@@ -81,7 +84,7 @@ AGENTS = {
                'login': 'claude, then type /login'},
 }
 AGENT_ORDER = ('codex', 'claude')
-PREFERRED = {'coder': 'codex', 'reviewer': 'claude'}
+PREFERRED = {'author': 'codex', 'reviewer': 'claude'}
 README = '# {name}\n\nThis project is developed with Orkestrator.\n'
 # Syntax check without writing any file (compileall would leave __pycache__ folders in the project).
 SYNTAX_CHECK = ('import ast, pathlib, sys\n'
@@ -96,60 +99,27 @@ SYNTAX_CHECK = ('import ast, pathlib, sys\n'
                 '        bad = 1\n'
                 'sys.exit(bad)\n')
 
-CODER_TEMPLATE = """You are the developer of the project {{project}}.
-Task {{task_id}}: {{title}}
 
-What to do:
-{{description}}
-
-Goal: {{objective}}
-
-Done when:
-{{acceptance_criteria}}
-
-References: {{references}}
-
-You may change only these files and folders: {{allowed_paths}}. Changes anywhere else are undone.
-Do not use git to commit or push, do not deploy anything, do not read passwords, keys or other secrets.
-Never change a test just to make it pass.
-{{dependency_note}}
-Before asking for a decision, check whether the references and the project documents already answer it.
-
-Decisions already taken:
-{{decisions}}
-
-Previous review:
-{{gate_report}}
-
-Last automatic checks:
-{{last_validation}}
-{{notices}}
-{{status_protocol}}
-"""
-
-REVIEWER_TEMPLATE = """You are the independent reviewer of the project {{project}}.
-Task {{task_id}}: {{title}}. Review the changes git diff {{base}}...{{candidate}} (exact version: {{candidate}}).
-
-What had to be done:
-{{description}}
-
-Done when:
-{{acceptance_criteria}}
-
-Files and folders the developer could change: {{allowed_paths}}.
-Do not change any file, do not commit or push, do not access passwords or keys.
-The developer says the work is: {{agent_status}}. The evidence below was collected by Orkestrator.
-Answer with a JSON object {"sha": "...", "verdict": "...", "report": "..."}; verdict is one of: {{verdicts}}.
-
-Previous review:
-{{gate_report}}
-
-Evidence:
-{{last_validation}}
-"""
+def __getattr__(name):
+    """The instructions written in templates/ are the ones of the mode Coding (V51). They are read only when asked for:
+    every command loads this module, and must work also if a file of a mode is damaged."""
+    role = canonical_role(name.removesuffix('_TEMPLATE').lower())
+    if name.isupper() and name.endswith('_TEMPLATE') and role in TEMPLATES:
+        return modes.coding().texts[role]
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 # --- options (non-interactive mode) ---------------------------------------------------------------
+
+class SameOption(argparse.Action):
+    """An option with an earlier name (V50): giving it twice with different values is an error."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) not in (None, values):
+            raise argparse.ArgumentError(self, 'two names of the same option, given with different values: '
+                                               f'keep only {self.option_strings[0]}')
+        setattr(namespace, self.dest, values)
+
 
 def add_options(sp):
     sp.add_argument('--name', help='project name; with it the wizard asks nothing')
@@ -160,10 +130,23 @@ def add_options(sp):
     sp.add_argument('--github-url', metavar='URL', help='address of the GitHub repository')
     sp.add_argument('--create-github-repo', action='store_true', help='create the repository with gh')
     sp.add_argument('--public', action='store_true', help='with --create-github-repo: public instead of private')
-    sp.add_argument('--coder', choices=AGENT_ORDER, help='AI assistant that writes the code')
+    sp.add_argument('--author', '--coder', action=SameOption, choices=AGENT_ORDER,
+                    help='AI assistant that writes the code (--coder is the earlier name)')
     sp.add_argument('--reviewer', choices=AGENT_ORDER, help='AI assistant that checks the code')
-    sp.add_argument('--coders', type=int, metavar='N', help='how many tasks can be written at the same time')
+    sp.add_argument('--authors', '--coders', action=SameOption, type=int, metavar='N',
+                    help='how many tasks can be written at the same time (--coders is the earlier name)')
+    sp.add_argument('--author-fallback', choices=AGENT_ORDER,
+                    help='AI assistant that takes over for the author at the usage limit')
+    sp.add_argument('--reviewer-fallback', choices=AGENT_ORDER,
+                    help='AI assistant that takes over for the reviewer at the usage limit')
+    from .settings import add_limit_options, add_second_options, add_sharing_options
+    add_limit_options(sp)       # without them: warnings at 50 and 75, limit at 90
+    add_sharing_options(sp)
+    add_second_options(sp, AGENT_ORDER)
     sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS, help='how often your permission is asked')
+    sp.add_argument('--mode', metavar='NAME[:VERSION]',
+                    help='kind of work: coding (default), writing, or a mode of your own. The newest version is used, '
+                         'or the one written after :, for example coding:1.0')
     sp.add_argument('--validation', metavar='COMMAND', help='command run on every change')
     sp.add_argument('--auto-update', choices=('on', 'off'), help='let Orkestrator install its new versions by itself')
     sp.add_argument('--update-channel', choices=updates.CHANNELS, help='versions to install by itself')
@@ -565,7 +548,7 @@ def try_check(ctx, command, files):
 
 
 READ_STDIN = 'Read the instructions on standard input.'
-# {program: (command of the coder, command of the reviewer)}. The coder changes files only in the folder
+# {program: (command of the author, command of the reviewer)}. The author changes files only in the folder
 # it works in; the reviewer changes nothing (V28, V4UX-18).
 #   codex   the sandbox of the program: workspace-write / read-only (as in the examples of the engine);
 #   claude  acceptEdits: file changes are accepted in the working folder, anything else that needs a
@@ -583,43 +566,73 @@ AGENT_COMMANDS = {
 ADAPTERS = {'codex': 'codex', 'claude': 'claude-code'}
 
 
-def agent_config(cli, role, sessions):
+def agent_config(cli, role, sessions, templates=True):
     """Settings of one AI assistant. A review is always read-only; the assistant that only reviews has no
-    command that can change files."""
+    command that can change files. ``templates``: with instructions in files of the project."""
     write, read = AGENT_COMMANDS[cli]
-    agent = {'adapter': ADAPTERS[cli], 'command': list(write if role == 'coder' else read),
+    agent = {'adapter': ADAPTERS[cli], 'command': list(write if role == 'author' else read),
              'commands': {'review': list(read)}}
     agent['capabilities'] = ['code', 'review']
     agent['max_sessions'] = sessions
-    agent['instructions'] = {'code': TEMPLATES['coder']} if role == 'coder' else {'review': TEMPLATES['reviewer']}
+    if templates:
+        agent['instructions'] = ({'code': TEMPLATES['author']} if role == 'author'
+                                 else {'review': TEMPLATES['reviewer']})
     return agent
 
 
-def agent_ids(coder, reviewer):
+# Usage limits of a new project (V15).
+LIMITS = {'warn_at_percent': [50, 75], 'stop_at_percent': 90}
+
+
+def agent_ids(author, reviewer):
     """Two different assistants, also when both use the same program."""
-    if coder != reviewer:
-        return coder, reviewer
-    return f'{coder}-coder', f'{reviewer}-reviewer'
+    if author != reviewer:
+        return author, reviewer
+    return f'{author}-author', f'{reviewer}-reviewer'
 
 
 def build_project(answers):
-    """project.json for the answers. Raises ValueError if coder and reviewer would be the same assistant."""
-    coder_id, reviewer_id = agent_ids(answers['coder'], answers['reviewer'])
-    if coder_id == reviewer_id:
-        raise ValueError('coder and reviewer must be two different assistants')
-    coders = answers['coders']
+    """project.json for the answers. Raises ValueError if author and reviewer would be the same assistant."""
+    author_id, reviewer_id = agent_ids(answers['author'], answers['reviewer'])
+    if author_id == reviewer_id:
+        raise ValueError('author and reviewer must be two different assistants')
+    authors = answers['authors']
+    mode = answers.get('mode') or modes.coding()
+    templates = mode.name == modes.DEFAULT      # another mode is followed directly (V51)
     data = {
         'schema_version': 1,
         'project': {'id': answers['id'], 'name': answers['name']},
+        'mode': {'name': mode.name, 'version': mode.version},
         'autonomy': answers['autonomy'],
-        'workers': {'development': coders},
-        'agents': {coder_id: agent_config(answers['coder'], 'coder', coders),
-                   reviewer_id: agent_config(answers['reviewer'], 'reviewer', 1)},
-        'roles': {'coder': coder_id, 'reviewer': reviewer_id},
+        'workers': {'development': authors},
+        'agents': {author_id: agent_config(answers['author'], 'author', authors, templates),
+                   reviewer_id: agent_config(answers['reviewer'], 'reviewer', 1, templates)},
+        'roles': {'author': author_id, 'reviewer': reviewer_id},
         'validation': {'steps': [{'name': answers['check_name'], 'command': answers['check']}]},
         'governance': {'humans': {'human': {'roles': ['operator']}}, 'plan_approvers': ['operator'],
                        'question_routing': {'default': 'operator'}},
     }
+    limits = answers.get('limits', LIMITS)
+    if limits:
+        data['quota'] = dict(limits)
+    for role, cli in (answers.get('fallbacks') or {}).items():
+        # An assistant of its own (V15): it follows the instructions of the one it takes the place of.
+        data['agents'][f'{cli}-{role}'] = agent_config(cli, role, authors if role == 'author' else 1, False)
+        data['roles'][f'{role}_fallback'] = f'{cli}-{role}'
+    for role, clis in (answers.get('pools') or {}).items():
+        # V35: assistants of their own too; the first one of the role is already there.
+        data['agents'].update({f'{cli}-{role}': agent_config(cli, role, authors if role == 'author' else 1, False)
+                               for cli in clis})
+        data['roles'][role] = [data['roles'][role], *(f'{cli}-{role}' for cli in clis)]
+    if answers.get('balancing') == 'on':
+        data['quota'] = {**data.get('quota', {}), 'balancing': 'on'}
+    if answers.get('second'):
+        second = dict(answers['second'])        # V36: an assistant of its own too
+        cli, aid = second.pop('second_reviewer', None), None
+        if cli:
+            aid = f'{cli}-second-reviewer'
+            data['agents'][aid] = agent_config(cli, 'reviewer', 1, False)
+        data['review'] = {**second, **({'second_reviewer': aid} if aid else {})}
     if answers['storage'] == 'github':
         branch = answers['branch']
         data['repositories'] = {'app': {'url': answers['url'], 'base_branch': branch, 'push': True,
@@ -667,6 +680,15 @@ def split_windows(text):
         args.append(''.join(word))
 
 
+def split_command(text, platform):
+    """The words of a command typed by a person; [] if there is none or a quote is not closed."""
+    try:
+        command = split_windows(text or '') if platform == 'win32' else shlex.split(text or '')
+    except ValueError:
+        return []
+    return command if command and command[0].strip() else []
+
+
 # --- the wizard ----------------------------------------------------------------------------------
 
 class Wizard:
@@ -709,7 +731,8 @@ class Wizard:
         text = self.io.read(f'{prompt}{shown}: ')
         return text or (default or '')
 
-    def yes_no(self, prompt, default=False):
+    def yes_no(self, prompt, default=False, other=None):
+        """True or False; ``other`` if the person types that word."""
         while True:
             hint = 'Y/n' if default else 'y/N'
             text = self.io.read(f'{prompt} Type y for yes, n for no [{hint}]: ').lower()
@@ -719,6 +742,8 @@ class Wizard:
                 return True
             if text in ('n', 'no'):
                 return False
+            if other and text == other:
+                return other
             self.say('Type y for yes or n for no.', 'ERROR')
 
     def confirmed(self, prompt, scripted_hint):
@@ -747,10 +772,11 @@ class Wizard:
         if not self.scripted:
             self.say('A new project in 6 short steps. Press Enter to keep the suggestion in [brackets]. '
                      'Press Ctrl+C at any time to stop: nothing is created until you confirm at the end.')
+        self.step_mode()
         self.step_name()
         self.step_storage()
         self.step_agents(agents)
-        self.step_coders()
+        self.step_authors()
         self.step_autonomy()
         self.step_check()
         self.step_updates()
@@ -758,6 +784,50 @@ class Wizard:
             self.say('Nothing was created.')
             return 0
         return self.create()
+
+    # kind of work (V51): Coding, unless --mode or the last question says otherwise
+    def step_mode(self):
+        """``--mode`` is checked before anything else. The others can be chosen at the end (``summary``)."""
+        self.modes, problems = modes.versions()     # the newest version of each mode comes first
+        for problem in problems:
+            self.say(problem, 'WARN')
+        wanted = self.opt('mode') or modes.DEFAULT
+        name, colon, version = wanted.partition(':')
+        same = [m for m in self.modes if m.name == name]
+        chosen = next((m for m in same if not colon or m.version == version), None)
+        if chosen is None:
+            names = [f'{m.name}:{m.version}' for m in same] or dict.fromkeys(m.name for m in self.modes)
+            raise Stop(f'There is no mode "{one_line(wanted, 60)}" that can be used. Choose one of: '
+                       + ', '.join(names) + '. Nothing was created.', 2)
+        self.answers['mode'] = chosen
+
+    def show_mode(self):
+        self.say(f"  Kind of work: {self.answers['mode'].shown}")
+
+    @property
+    def coding(self):
+        return self.answers['mode'].name == modes.DEFAULT
+
+    def show_agents(self):
+        author, reviewer = (AGENTS[self.answers[role]]['label'] for role in ('author', 'reviewer'))
+        self.say(f'  Writes the code: {author}   Checks the code: {reviewer}' if self.coding else
+                 f'  Does the work: {author}   Checks the work: {reviewer}')
+
+    def choose_mode(self):
+        now, groups = self.answers['mode'], {}
+        for m in self.modes:
+            groups.setdefault(m.name, {})[m.version] = m
+        newest = [next(iter(group.values())) for group in groups.values()]
+        name = self.choose('What kind of work is this project?',
+                           [(m.name, f"{m.title}: {m.data['description']}") for m in newest], now.name)
+        group = groups[name]
+        version = now.version if name == now.name else next(iter(group))
+        if len(group) > 1:
+            version = self.choose('Which version?', [(v, f"{m.label}: {m.data['description']}") for v, m in group.items()],
+                                  version)
+        self.answers['mode'] = group[version]
+        self.show_mode()
+        self.show_agents()
 
     # 1) name and instance folder
     def step_name(self):
@@ -774,7 +844,7 @@ class Wizard:
                 continue
             pid = project_id(name)
             instance = typed_path(self.opt('instance_dir'), self.ctx) if self.opt('instance_dir') \
-                else self.ctx.engine / 'instances' / pid
+                else projects.new_instance_dir(self.ctx, pid)
             instance = self.check_instance(instance)
             if instance is not None:
                 self.answers.update(name=name, id=pid, instance=instance)
@@ -1224,8 +1294,9 @@ class Wizard:
     # 3) AI assistants
     def step_agents(self, agents):
         found = [cli for cli in AGENT_ORDER if cli in agents]
+        writes, what = ('writes', 'the code') if self.coding else ('does', 'the work')
         if not self.scripted:
-            self.explain(3, 'AI assistants', 'One assistant writes the code (coder), another one checks it '
+            self.explain(3, 'AI assistants', f'One assistant {writes} {what} (author), another one checks it '
                                              '(reviewer).')
         for cli in found:
             info = agents[cli]
@@ -1235,43 +1306,165 @@ class Wizard:
             elif info['signed_in'] is None and info['works']:
                 note += f" (make sure you signed in once: {AGENTS[cli]['login']})"
             self.say(f"Found: {AGENTS[cli]['label']}{note}", 'OK' if info['works'] else 'WARN')
-        coder_default = PREFERRED['coder'] if PREFERRED['coder'] in found else found[0]
-        others = [c for c in found if c != coder_default]
+        from .settings import pools_typed
+        self.pools = pools_typed(self.a)
+        for cli in dict.fromkeys(cli for clis in self.pools.values() for cli in clis):
+            if cli not in AGENTS:
+                raise Stop(f'There is no AI assistant "{cli}". Use: {", ".join(AGENT_ORDER)}.')
+            if cli not in found:
+                raise Stop(f'{AGENTS[cli]["label"]} was not found on this computer.', 1)
+        author_default = PREFERRED['author'] if PREFERRED['author'] in found else found[0]
+        if self.pools.get('author'):
+            author_default = self.pools['author'][0]
+        others = [c for c in found if c != author_default]
         reviewer_default = PREFERRED['reviewer'] if PREFERRED['reviewer'] in others else (others or found)[0]
+        if self.pools.get('reviewer'):
+            reviewer_default = self.pools['reviewer'][0]
         labels = [(cli, AGENTS[cli]['label']) for cli in found]
         if self.scripted:
-            coder = self.opt('coder') or coder_default
-            reviewer = self.opt('reviewer') or (reviewer_default if coder == coder_default
-                                               else next((c for c in found if c != coder), coder))
-            for cli in (coder, reviewer):
+            author = self.opt('author') or author_default
+            reviewer = self.opt('reviewer') or (reviewer_default if author == author_default
+                                               else next((c for c in found if c != author), author))
+            for cli in (author, reviewer):
                 if cli not in found:
                     raise Stop(f'{AGENTS[cli]["label"]} was not found on this computer.', 1)
         else:
             if len(found) == 1:
                 self.say(f"Only {AGENTS[found[0]]['label']} was found: it works as two separate assistants, one "
-                         'writes the code and the other one checks it.')
-            coder = self.choose('Which assistant writes the code?', labels, coder_default)
-            reviewer = self.choose('Which assistant checks the code?', labels,
-                                   reviewer_default if coder == coder_default
-                                   else next((c for c in found if c != coder), coder))
-            if coder == reviewer and len(found) > 1:
+                         f'{writes} {what} and the other one checks it.')
+            author = self.choose(f'Which assistant {writes} {what}?', labels, author_default)
+            reviewer = self.choose(f'Which assistant checks {what}?', labels,
+                                   reviewer_default if author == author_default
+                                   else next((c for c in found if c != author), author))
+            if author == reviewer and len(found) > 1:
                 self.say('The same program does both jobs, as two separate assistants. A different program '
                          'usually checks the work more independently.', 'WARN')
-        self.answers.update(coder=coder, reviewer=reviewer)
+        self.answers.update(author=author, reviewer=reviewer)
+        self.reserves(found)
+        self.sharing()
+        self.second_review(found)
 
-    # 4) coders at the same time
-    def step_coders(self):
+    def reserves(self, found):
+        """Who takes over at a usage limit, and the limits (V15): only from the options, the rest is told."""
+        from .settings import OFF, limits_typed
+        fallbacks = {}
+        for role in ('author', 'reviewer'):
+            cli = self.opt(f'{role}_fallback')
+            if cli is None:
+                continue
+            if cli not in found:
+                raise Stop(f'{AGENTS[cli]["label"]} was not found on this computer.', 1)
+            if cli == self.answers[role]:
+                raise Stop(f'--{role}-fallback: choose a different program from the one of the {role}: when one reaches '
+                           'its usage limit, the other one must still be free.')
+            fallbacks[role] = cli
+        typed = limits_typed(self.opt('warn_at'), self.opt('stop_at'))
+        limits = {'warn_at_percent': typed.get('warn_at', LIMITS['warn_at_percent']),
+                  'stop_at_percent': typed.get('stop_at', LIMITS['stop_at_percent'])}
+        if limits['stop_at_percent'] == OFF:
+            limits.pop('stop_at_percent')
+        self.answers.update(fallbacks=fallbacks, limits=limits if limits['warn_at_percent'] or len(limits) > 1 else {})
+
+    def sharing(self):
+        """V35: several assistants for one role, from the options. Whether they share the work according to their quota
+        is asked only when a role has at least two; Enter means no."""
+        others = {role: [cli for cli in clis if cli != self.answers[role]] for role, clis in self.pools.items()}
+        others = {role: clis for role, clis in others.items() if clis}
+        for role, clis in others.items():
+            if self.answers['fallbacks'].get(role) in clis:
+                raise Stop(f'--{role}-fallback: {AGENTS[self.answers["fallbacks"][role]]["label"]} already shares the work '
+                           f'of the {role}. Choose only one of the two options.')
+        balancing = self.opt('balancing')
+        if balancing == 'on' and not others:
+            raise Stop('--balancing on needs at least two assistants for one job, for example: '
+                       '--authors-pool codex,claude')
+        if balancing is None and others and not self.scripted:
+            balancing = 'on' if self.yes_no('Should each new step go to the assistant with the most weekly quota to '
+                                            'spare? (No: only the first one works.)') else 'off'
+        self.answers.update(pools=others, balancing=balancing or 'off')
+
+    def second_review(self, found):
+        """V36: from the options. The question comes after the creation: see ``offer_second_review``."""
+        from .settings import SECOND_FIELDS, second_typed
+        typed = {SECOND_FIELDS[k]: v for k, v in second_typed(self.a).items()}
+        mode = typed.get('second_mode', 'off')
+        if typed and mode == 'off':
+            if len(typed) > ('second_mode' in typed):
+                raise Stop('--second-reviewer, --second-percent and --second-on-quota go with --second-review, for example: '
+                           '--second-review always')
+            typed = {}
+        if typed:
+            writers = {self.answers['author'], self.answers['fallbacks'].get('author'), *self.answers['pools'].get('author', ())}
+            cli = typed.get('second_reviewer') or next((c for c in found if c not in writers), None)
+            if cli in writers:
+                raise Stop('--second-reviewer: choose a different program from those that write the work.')
+            if cli is None and mode != 'on_demand':
+                raise Stop('--second-review needs an AI assistant with a different program from those that write the work, and '
+                           'none was found on this computer.', 1)
+            if cli and cli not in found:
+                raise Stop(f'{AGENTS[cli]["label"]} was not found on this computer.', 1)
+            typed.update({'second_reviewer': cli} if cli else {})
+        self.found = found
+        self.answers['second'] = typed
+
+    def offer_second_review(self):
+        """When one program writes and checks, and another one is here. The project exists: nothing here can undo it."""
+        from .settings import change_project, tell
+        ans = self.answers
+        other = next((c for c in self.found if c != ans['author']), None)
+        if self.scripted or self.opt('second_review') is not None or ans['author'] != ans['reviewer'] or other is None \
+                or ans['fallbacks'].get('author') == other or other in ans['pools'].get('author', ()):
+            return
+        try:
+            self.say('')
+            if self.yes_no(f"{AGENTS[ans['author']]['label']} writes and checks the work. Should {AGENTS[other]['label']} check it "
+                           'too, before it is merged? You can change it later with: ork settings --second-review'):
+                tell(self.ctx, ans['instance'], change_project(self.ctx, ans['instance'], {
+                    'second_review': 'when_same_llm', 'second_reviewer': other}))
+        except (EOFError, KeyboardInterrupt):
+            self.say('')
+        except (Stop, OSError) as ex:
+            self.say(f'The second review was not set: {plain_error(ex) if isinstance(ex, OSError) else ex}', 'WARN')
+
+    def limits_given(self):
+        return any(self.opt(k) is not None for k in ('warn_at', 'stop_at', 'author_fallback', 'reviewer_fallback',
+                                                     'authors_pool', 'reviewers_pool', 'balancing', 'second_review'))
+
+    def tell_limits(self):
+        """At the end, when nobody chose them: the summary did not show them."""
+        if not self.scripted and not self.limits_given():
+            self.show_limits()
+
+    def show_limits(self):
+        from .settings import limits_text
+        limits = self.answers.get('limits', LIMITS)
+        text = limits_text(limits.get('warn_at_percent', []), limits.get('stop_at_percent'))
+        self.say(f'  Weekly quota of the AI assistants: {text} (change it with: ork settings)')
+        for role, cli in self.answers.get('fallbacks', {}).items():
+            self.say(f"  Takes over for the {role} at the usage limit: {AGENTS[cli]['label']}")
+        for role, clis in self.answers.get('pools', {}).items():
+            names = ', '.join(AGENTS[cli]['label'] for cli in (self.answers[role], *clis))
+            self.say(f'  Assistants for the {role}: {names}. Balancing by quota: {self.answers["balancing"]}')
+        second = self.answers.get('second')
+        if second:
+            from .settings import SECOND_TEXT
+            by = second.get('second_reviewer')
+            self.say(f"  Second review by another AI: {SECOND_TEXT[second['second_mode']]}"
+                     + (f" ({AGENTS[by]['label']})" if by else ''))
+
+    # 4) authors at the same time
+    def step_authors(self):
         if self.scripted:
-            count = 1 if self.opt('coders') is None else self.opt('coders')
-            if not 1 <= count <= MAX_CODERS:
-                raise Stop(f'--coders: write a number from 1 to {MAX_CODERS}.', 2)
+            count = 1 if self.opt('authors') is None else self.opt('authors')
+            if not 1 <= count <= MAX_AUTHORS:
+                raise Stop(f'--authors: write a number from 1 to {MAX_AUTHORS}.', 2)
         else:
-            self.explain(4, 'Coders at the same time', 'More coders finish sooner, but use up your AI '
-                                                      'subscription faster. One reviewer checks all their work.')
-            count = int(self.choose('How many coders should work at the same time?',
+            self.explain(4, 'Authors at the same time', 'More authors finish sooner, but use up your AI '
+                                                       'subscription faster. One reviewer checks all their work.')
+            count = int(self.choose('How many authors should work at the same time?',
                                     [(str(n), str(n) + (' (uses the subscription faster)' if n > 1 else ''))
-                                     for n in range(1, MAX_CODERS + 1)], '1'))
-        self.answers['coders'] = count
+                                     for n in range(1, MAX_AUTHORS + 1)], '1'))
+        self.answers['authors'] = count
 
     # 5) autonomy
     def step_autonomy(self):
@@ -1353,11 +1546,7 @@ class Wizard:
         return False
 
     def split(self, text):
-        try:
-            command = split_windows(text or '') if self.ctx.platform == 'win32' else shlex.split(text or '')
-        except ValueError:
-            return []
-        return command if command and command[0].strip() else []
+        return split_command(text, self.ctx.platform)
 
     # summary and creation
     # Orkestrator itself: asked once for the whole installation, not for each project (V11)
@@ -1394,15 +1583,17 @@ class Wizard:
         self.say('')
         self.say('Your new project:', 'INFO')
         self.say(f"  Name: {ans['name']}")
+        self.show_mode()
         if ans['storage'] == 'github':
             extra = ' (empty: a first version will be put in it)' if ans['empty'] else ''
             self.say(f"  Kept on GitHub: {self.repository_text()}{extra}")
         else:
             where = 'Google Drive' if ans['storage'] == 'gdrive' else 'this computer'
             self.say(f"  Project folder ({where}): {ans['project_dir']}" + (' (new)' if self.create_dir else ''))
-        self.say(f"  Writes the code: {AGENTS[ans['coder']]['label']}   Checks the code: "
-                 f"{AGENTS[ans['reviewer']]['label']}")
-        self.say(f"  Coders at the same time: {ans['coders']}")
+        self.show_agents()
+        if self.scripted or self.limits_given():
+            self.show_limits()
+        self.say(f"  Authors at the same time: {ans['authors']}")
         self.say(f"  How much it asks you: {ans['autonomy']}, {AUTONOMY_TEXT[ans['autonomy']]}")
         self.say(f"  Automatic check: {ans['check_text'][:100]}")
         self.say(f"  Orkestrator's files for this project: {ans['instance']}")
@@ -1412,7 +1603,15 @@ class Wizard:
             return False
         if self.scripted:
             return True
-        return self.yes_no('Create the project?', default=True)
+        others = (list(dict.fromkeys(m.title for m in self.modes if m.name != ans['mode'].name))
+                  or [m.label for m in self.modes if m is not ans['mode']])
+        if others:
+            self.say(f"  For another kind of work ({', '.join(others[:4])}), type mode at the next question.")
+        while True:
+            answer = self.yes_no('Create the project?', default=True, other='mode' if others else None)
+            if answer != 'mode':
+                return answer
+            self.choose_mode()
 
     def create(self):
         dest = project_files.Destination(self.answers['instance'], self.ctx, self.seen)
@@ -1445,7 +1644,8 @@ class Wizard:
         return self.finished(dest)
 
     def texts(self):
-        return {TEMPLATES['coder']: CODER_TEMPLATE, TEMPLATES['reviewer']: REVIEWER_TEMPLATE,
+        mode = self.answers['mode']
+        return {**({TEMPLATES[role]: mode.texts[role] for role in TEMPLATES} if mode.name == modes.DEFAULT else {}),
                 'plan.json': json.dumps({'schema_version': 1, 'tasks': []}, indent=2) + '\n',
                 'project.json': json.dumps(build_project(self.answers), indent=2, ensure_ascii=False) + '\n'}
 
@@ -1553,10 +1753,26 @@ class Wizard:
             self.say(f'The task was not saved: {plain_error(ex) if isinstance(ex, OSError) else ex}', 'WARN')
         return bool(commands.tasks_to_approve(instance))
 
+    def offer_emails(self, here=''):
+        """Offer to set the notification emails. The project exists: nothing here can undo it."""
+        if self.scripted:
+            return
+        instance = self.answers['instance']
+        try:
+            self.say('')
+            if self.yes_no('Do you want to receive an email when this project needs you? You can also do it later with: '
+                           f'ork email setup{here}.'):
+                emails.ask_and_save(self.ctx, instance, {}, self.io)
+        except (EOFError, KeyboardInterrupt):
+            self.say('')
+        except Stop as ex:
+            self.say(f'{ex} Your project is ready; set the emails later with: ork email setup{here}', 'WARN')
+
     def finished(self, dest):
         """Everything after the creation. Whatever happens here, the project was created."""
         self.told = True
         ans = self.answers
+        self.a.created = str(ans['instance'])       # for the menu, which goes on with this project (V14)
         others = others_running(ans['instance'], self.ctx)  # before the previous default project is forgotten
         if self.replace:
             self.say(f'The old project (settings, tasks and history) was moved to {dest.backup_dir}.')
@@ -1574,6 +1790,7 @@ class Wizard:
             default = False
             self.say(f'The project was created, but it could not be made your default project: {plain_error(ex)}. '
                      f"Use it with: ork --instance \"{ans['instance']}\"", 'WARN')
+        projects.remember(self.ctx, ans['instance'])
         self.say('')
         self.say(f"The project \"{ans['name']}\" was created" + (' and is now your default project.' if default else '.'),
                  'OK')
@@ -1585,16 +1802,21 @@ class Wizard:
             self.running_before(others)
         except (EOFError, KeyboardInterrupt):
             self.say('')
+        self.offer_second_review()
         # Not the default project (its settings were left as they are): a plain command would work on another one.
         here = '' if default else f" --instance \"{ans['instance']}\""
         start = f'Start working: ork start{here}' + (' (or menu choice 1).' if default else '')
         if not self.scripted and self.first_task():
             self.say(f'Next step: {start[0].lower()}{start[1:]}')
+            self.offer_emails(here)
+            self.tell_limits()
             return 0
         self.say('Next steps:')
         self.say(f'  1. Describe the first piece of work: ork task add{here}'
                  + (' (or ork menu, then choice 6, New task).' if default else ''))
         self.say(f'  2. {start}')
+        self.offer_emails(here)
+        self.tell_limits()
         return 0
 
 

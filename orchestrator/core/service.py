@@ -18,23 +18,28 @@ from pathlib import Path
 from typing import NamedTuple
 
 from ..adapters import make_adapter
-from ..adapters.provider_limits import describe
+from ..adapters.provider_limits import describe, quota_pool
 from . import diskspace
-from .config import ConfigError, ReloadBlocked, load_config
+from . import external, modes
+from .config import SECOND_OFF, ConfigError, ReloadBlocked, load_config
 from .diskspace import is_disk_full
+from .email_notify import EmailNotices
 from .eventlog import LEVELS, EventLog, read_events
 from .gitops import GitError, IntegrityError, StopRequested
-from .pipeline import (BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
+from .pipeline import (STEP_AUDIT, BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
                    priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
 from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, Questions, asked, assistant,
-                        resolve)
+                        QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
 from .procs import (CommandNotFound, ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
+from . import quota_policy
+from .quota_watch import CHECK_SECONDS, QuotaWatch, pool_labels
 from .reports import dashboard_html, progress_md, write_tolerant
 from .services import (AVAILABLE, DISABLED, REQUIRES_HUMAN, WAITING, WAITING_QUOTA, WAITING_RATE_LIMIT,
                        TEMPORARILY_UNAVAILABLE, Services)
 from .storage import Storage, StorageError, parse_choice
+from .roles import ROLE_NAMES, canonical_role
 from .state import (BLOCKED_DEPENDENCY, BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, PENDING, READY,
                     RUNNING_STATUS, STEP_DEVELOP, STEP_INTEGRATE, STEP_PUBLISH, STEP_REVIEW, SUSPENDED,
                     SVC_DEGRADED, SVC_IDLE, SVC_PAUSED, SVC_RUNNING, SVC_SAFE_MODE, SVC_STOPPED,
@@ -46,9 +51,10 @@ from .util import (Clock, LockBusy, OrchestratorError, ProcessLock, iso, pid_ali
 
 EXIT_STOPPED, EXIT_CRASH, EXIT_CONFIG, EXIT_BUSY = 0, 1, 2, 3
 CARRIED_OUT = '.carried-out.json'  # end of the name of a stop carried out that no saved state records (V43)
-AGENT_STEPS = {STEP_DEVELOP: 'coder', STEP_REVIEW: 'reviewer'}
+AGENT_STEPS = {STEP_DEVELOP: 'author', STEP_REVIEW: 'reviewer', STEP_AUDIT: 'reviewer'}
+REVIEWS = (STEP_REVIEW, STEP_AUDIT)
 SECONDS_KEY = {STEP_DEVELOP: 'development_seconds', STEP_PUBLISH: 'validation_seconds',
-               STEP_REVIEW: 'review_seconds', STEP_INTEGRATE: 'integration_seconds'}
+               STEP_REVIEW: 'review_seconds', STEP_INTEGRATE: 'integration_seconds', STEP_AUDIT: 'review_seconds'}
 
 
 class InstanceBusy(OrchestratorError):
@@ -89,6 +95,261 @@ class Hold(NamedTuple):
     delay: dict = None
 
 
+class _LeadView:
+    """The service as ``QuotaWatch`` must see it while the work of a role is shared (V35): the settings name, for each
+    role, the agent that the limits are about now."""
+
+    def __init__(self, service, watch):
+        self._service, self._watch = service, watch
+
+    def __getattr__(self, name):
+        return getattr(self._service, name)
+
+    @property
+    def config(self):
+        return self._watch.view()
+
+
+class BalancedQuota(QuotaWatch):
+    """V35: the agents of a role share its work, according to the weekly quota that each one has left.
+
+    The limits, the warnings, the questions and the reserves are those of V15: they look at one agent for each role,
+    its *lead*, the one that ``quota_policy.pick`` would choose now. So a limit is a matter for the person only when no
+    agent of the role is below it. Without ``quota.balancing``, or with one agent for each role, this is ``QuotaWatch``.
+
+    ``state/service.json``, under ``balancing``: ``{'leads': {role: agent}, 'agents': quota_policy.standings(...),
+    'chosen': {role: {'agent', 'task', 'text', 'at'}}}``. In the state of a task, ``balance``: ``{'author': who keeps
+    it, 'authors': [who worked on it], 'reviewer': the last one}``.
+
+    V36: the agent of the second review has no role, so its limits have no question and no fallback. It gets the same
+    warnings, and ``second_quota`` in ``state/service.json`` says until when it may not start: ``{agent: time}``."""
+
+    def __init__(self, service):
+        super().__init__(service)
+        self.real, self.service = service, _LeadView(service, self)
+        self._seen, self._fresh, self._members, self._got = None, {}, {}, {}
+
+    @property
+    def on(self):
+        return self.real.config.balancing
+
+    @property
+    def shared(self):
+        found = self.real.svc.get('balancing')
+        return found if isinstance(found, dict) else {}
+
+    @property
+    def table(self):
+        found = self.shared.get('agents')
+        return found if isinstance(found, dict) else {}
+
+    def members(self):
+        return dict.fromkeys(aid for pool in self.real.config.pools.values() for aid in pool)
+
+    def leads(self):
+        cfg, found = self.real.config, self.shared.get('leads') or {}
+        if all(found.get(role) in cfg.pools[role] for role in ROLE_NAMES) and len(set(found.values())) == len(ROLE_NAMES):
+            return {role: found[role] for role in ROLE_NAMES}
+        return {role: cfg.role_agent(role) for role in ROLE_NAMES}      # after a change of the settings
+
+    def view(self):
+        cfg = self.real.config
+        second = cfg.second_review
+        second = second.agent if second.mode != SECOND_OFF else None
+        if not cfg.balancing and not second:
+            return cfg
+        leads = self.leads()
+        others = {**({f'shared_{aid}': aid for aid in self.members()} if cfg.balancing else {}),
+                  **({'second_review': second} if second else {})}
+        if self._seen is None or self._seen[0] is not cfg or self._seen[1] != leads:
+            changed = copy.copy(cfg)
+            # The others have a job too: they are never proposed as a reserve.
+            changed.data = {**cfg.data, 'roles': {**cfg.data['roles'], **others, **leads}}
+            self._seen = (cfg, leads, changed)
+        return self._seen[2]
+
+    # --- one look
+    def check(self):
+        now, before, self._got = self.real.clock.now(), dict(self.record.get('pools') or {}), {}
+        look = now >= self.due
+        self._check_roles()
+        if look:
+            self._check_second(now, before)
+
+    def _check_second(self, now, before):
+        """The limits of the agents that review a second time (V36), after the look at the roles."""
+        svc, cfg = self.real, self.real.config
+        settings = cfg.quota_settings()
+        agents = {} if settings is None else {
+            aid: quota_pool(aid, cfg.agents[aid], cfg.data['env']) for aid in sorted(svc.second_agents())}
+        if not agents:
+            svc.svc.pop('second_quota', None)
+            return
+        if self._work_left():
+            self._got.update(super()._read({aid: pool for aid, pool in agents.items() if pool not in self._got}))
+        usage = {pool: self._got[pool] for pool in agents.values() if pool in self._got}
+        labels = pool_labels(agents, cfg.agents)
+        result = quota_policy.evaluate(self.path, usage=usage, agents=agents, roles={}, settings=settings, now=now,
+                                       tz=self.tz, labels=labels)
+        record = svc.svc['quota'] = dict(self.record)
+        pools = record.get('pools') or {}
+        record['pools'] = {**before, **pools}  # the last reading of a service that did not answer now
+        record['pools'] = {**super()._pools(usage, agents, labels, settings, now), **pools}
+        if not result.state_read:
+            return  # what was decided before stays in force
+        self._warn(result.notices, now)
+        table = quota_policy.standings(quota_policy.load_state(self.path), usage, agents, settings, now)
+        svc.svc['second_quota'] = held = {aid: s['limit_until'] for aid, s in table.items() if s['limit_until']}
+        self.due = min([self.due, *(t for t in held.values() if t > now)])
+
+    def _check_roles(self):
+        svc, cfg, self._fresh, self._members = self.real, self.real.config, {}, {}
+        if not self.on:
+            svc.svc.pop('balancing', None)
+            return super().check()
+        now = svc.clock.now()
+        if now < self.due:
+            return
+        self._members = {aid: quota_pool(aid, cfg.agents[aid], cfg.data['env']) for aid in self.members()}
+        limits = cfg.quota_settings()
+        settings = limits or quota_policy.QuotaSettings(warn_at_percent=(), windows=('week',))
+        if self._work_left():
+            self._fresh = super()._read(self._members)
+        result = quota_policy.evaluate(self.path, usage=self._fresh, agents=self._members, roles={}, settings=settings,
+                                       now=now, tz=self.tz, labels=pool_labels(self._members, cfg.agents))
+        shared = svc.svc['balancing'] = dict(self.shared)
+        if result.state_read or not self.table:     # else an answer already given is not known: as before
+            minimums = {aid: cfg.agents[aid]['quota'].get('min_remaining_percent') for aid in self._members}
+            shared['agents'] = quota_policy.standings(quota_policy.load_state(self.path), self._fresh, self._members,
+                                                      settings, now, minimums)
+        away, leads = self._away(), {}
+        for role in ROLE_NAMES:
+            ids = [aid for aid in cfg.pools[role] if aid not in leads.values()]
+            leads[role] = quota_policy.pick(ids, self.table, now, away)[0]
+        shared['leads'] = leads
+        if limits is not None and result.state_read:
+            svc.svc['quota'] = dict(self.record)
+            self._warn(result.notices, now)
+        super().check()
+        if limits is None:
+            resets = [s['resets_at'] for s in self.table.values() if s['resets_at'] and s['resets_at'] > now]
+            self.due = min([now + CHECK_SECONDS, *resets])
+
+    def _read(self, agents):
+        new = {aid: pool for aid, pool in agents.items() if pool not in self._fresh}
+        out = {**{pool: self._fresh[pool] for pool in agents.values() if pool in self._fresh}, **super()._read(new)}
+        self._got.update(out)
+        return out
+
+    def _work_left(self):
+        return super()._work_left() or any(t.get('audit_request') for t in self.real.store.tasks().values())
+
+    def _pools(self, usage, agents, labels, settings, now):
+        agents = {**self._members, **agents}
+        labels = pool_labels(agents, self.real.config.agents) if self._members else labels
+        return super()._pools({**self._fresh, **usage}, agents, labels, settings, now)
+
+    # --- who can work
+    def _away(self):
+        """{agent: time} for the agents whose service cannot be used now, whatever the reason."""
+        out = {}
+        for aid in self.members():
+            s = self.real.services.data.get(aid) or {}
+            if s.get('status', AVAILABLE) != AVAILABLE and not self.real.services.usable(aid):
+                out[aid] = s.get('next_attempt') or float('inf')
+        return out
+
+    def _quota_over(self, aid, now):
+        return (quota_policy.avoided_until(aid, self.table, now) is not None
+                or (self.real.services.data.get(aid) or {}).get('status') == WAITING_QUOTA
+                and not self.real.services.usable(aid))
+
+    def hold(self, agent):
+        held = super().hold(agent)
+        until = (self.table.get(agent) or {}).get('limit_until') if self.on and held is None else None
+        if until and until > self.real.clock.now():
+            return {'action': quota_policy.WAIT, 'agent': agent, 'until': until}
+        until = self._second_held().get(agent) if held is None else None
+        return {'action': quota_policy.WAIT, 'agent': agent, 'until': until} if until else held
+
+    def _second_held(self):
+        found, now = self.real.svc.get('second_quota'), self.real.clock.now()
+        return {aid: t for aid, t in (found if isinstance(found, dict) else {}).items() if t > now}
+
+    def over(self, agent):
+        """``agent`` cannot start because of its quota, for a limit of the project or of the service itself."""
+        return self.hold(agent) is not None or ((self.real.services.data.get(agent) or {}).get('status') == WAITING_QUOTA
+                                                and not self.real.services.usable(agent))
+
+    @property
+    def holding(self):
+        return super().holding or bool(self._second_held()) or self.on and any(map(self.hold, self.members()))
+
+    # --- who gets a step
+    def team(self, task, s, step):
+        """({role: agent}, {role: why}) for a step of ``task`` that starts now. It changes nothing."""
+        if not self.on:
+            return self.roles(), {}
+        s = s or {}
+        now, cfg, away = self.real.clock.now(), self.real.config, self._away()
+        running = [j.agent for j in self.real.jobs.values()]
+        busy = {aid for aid in self.members() if running.count(aid) >= int(cfg.agents[aid].get('max_sessions', 1))}
+        usual, why, mine = self.roles(), {}, s.get('balance') or {}
+        outside = external.is_external(task)
+
+        def choose(role, ids, first=''):
+            aid, can = quota_policy.pick(ids, self.table, now, away, busy)
+            if can:
+                why[role] = f'The {role} is "{aid}"{first}: ' + quota_policy.why_picked(
+                    aid, ids, self.table, now, self.tz, away, busy)
+            elif usual[role] not in cfg.pools[role]:
+                aid = usual[role]
+                why[role] = f'The {role} is "{aid}", the reserve{first}: nobody else can take this work now'
+            return aid, can
+
+        team, pool = dict(usual), cfg.pools['author']
+        owner = next((aid for aid in (mine.get('author'), s.get('developed_by')) if aid in pool), None)
+        if len(pool) > 1 and not outside:
+            if owner and (step != STEP_DEVELOP or not self._quota_over(owner, now)):
+                team['author'] = owner
+                why['author'] = f'The author is still "{owner}": a task keeps its author for the corrections'
+            else:
+                first = f' instead of "{owner}", which is at its usage limit' if owner else ''
+                aid, can = choose('author', pool, first)
+                team['author'] = owner if owner and not can and aid in pool else aid
+        pool = cfg.pools['reviewer']
+        if len(pool) > 1:
+            last = None if outside else s.get('developed_by') or team['author']
+            wrote = set() if outside else {last, team['author'], *mine.get('authors', ())}
+            # Nobody who worked on the task; if that is everybody, at least not who wrote the present version.
+            ids = [aid for aid in pool if aid not in wrote] or [aid for aid in pool if aid != last]
+            before = mine.get('reviewer')
+            if s.get('protocol_recovery') is not None and before in ids and not self._quota_over(before, now):
+                team['reviewer'] = before
+                why['reviewer'] = f'The reviewer is still "{before}": it is asked again for its last reply'
+            else:
+                team['reviewer'] = choose('reviewer', ids)[0]
+        return team, why
+
+    def note(self, s, step, agent, team, why):
+        """Record who takes the step that starts now, and tell why."""
+        role = AGENT_STEPS.get(step)
+        if not self.on or not agent or team.get(role) != agent or role not in why:
+            return
+        mine = s['balance'] = dict(s.get('balance') or {})
+        if role == 'reviewer':
+            mine['reviewer'] = agent
+        else:
+            mine['authors'] = list(dict.fromkeys([*mine.get('authors', ()), agent]))
+            if agent in self.real.config.pools[role]:       # a reserve gives the task back
+                mine['author'] = agent
+        shared = self.real.svc['balancing'] = dict(self.shared)
+        shared['chosen'] = {**(shared.get('chosen') or {}),
+                            role: {'agent': agent, 'task': s['id'], 'text': why[role] + '.', 'at': self.real.clock.now()}}
+        self.real.log.info('SCHEDULER', f"{s['id']}: {why[role]}", task=s['id'], agent=agent, event='agent_chosen',
+                           summary=why[role] + '.')
+
+
 class Service:
     def __init__(self, instance, clock=None, inline=False, echo=True):
         self.instance = Path(instance).resolve()
@@ -96,6 +357,7 @@ class Service:
         self.echo = echo
         self._load()  # provvisorio: `acquire` rilegge tutto con il lock in mano
         self.inline = inline
+        self._step = threading.local()  # roles of the step that runs in this thread (V15)
         self.jobs = {}
         self.lock = threading.RLock()
         self.cancel_all = threading.Event()
@@ -131,12 +393,21 @@ class Service:
         questions = Questions(self.instance, self.clock, config.project_id)
         svc = store.service()
         plan = store.get('plan/current.json', None)
+        mode = config.mode_for(plan)  # V51: ConfigError if the mode chosen cannot be used
+        used = self._mode_choice(svc.get('mode'))
+        if used != config.chosen_mode(plan) and self._half_way(store, plan):
+            mode = config.find_mode(used) if used else None     # changed while stopped: see ``settle_mode``
         # Everything was readable: replace the old values all together.
         self.config, self._checked_source, self._read_error = config, config.source, None
+        self.mode = mode         # the one in use, or None (Coding as before V51)
+        self._mode_waits = None  # the choice already reported as waiting
         self._rejected = None  # last refusal written in the log: (content of project.json, reason)
         self.log, self.store, self.services, self.questions = log, store, services, questions
         self.svc, self.plan, self._adapters = svc, plan, {}
         self.pipeline = Pipeline(self)
+        self.mail = EmailNotices(self)       # V53: inactive without notifications.email
+        self.log.listeners.append(self.mail.listen)
+        self.quota = BalancedQuota(self)     # V15, V35: inactive without usage limits or balancing in project.json
         # V05: inattivo senza `storage` in project.json. The way to find Google Drive belongs to this
         # computer, not to the project: a second read keeps it.
         self.storage = Storage(self, getattr(getattr(self, 'storage', None), 'detector', None))
@@ -166,6 +437,78 @@ class Service:
         if changed:
             self.save_svc()
 
+    # ------------------------------------------------------------------ modalità (V51)
+    @staticmethod
+    def _mode_choice(value):
+        """{"name", "version"} of the mode recorded in the state, or None."""
+        return {k: value.get(k) for k in ('name', 'version')} if isinstance(value, dict) else None
+
+    @staticmethod
+    def _half_way(store, plan, jobs=()):
+        """Tasks of the plan started and not merged yet. A state that cannot be read counts as one."""
+        states = store.tasks()
+        return [t['id'] for t in (plan or {}).get('tasks', [])
+                if t['id'] in jobs or store.task_path(t['id']).name in store.corrupt
+                or (states.get(t['id'], {}).get('started') and states[t['id']].get('status') != DONE)]
+
+    def _mode_refusal(self, half_way):
+        used = f'{self.mode.name} {self.mode.version}' if self.mode else 'the instructions it had'
+        more = f' and {len(half_way) - 8} more' if len(half_way) > 8 else ''
+        return ('The mode cannot be changed while tasks are started and not merged yet. Finish the running tasks first '
+                f'({", ".join(half_way[:8])}{more}) and pause the ones not started yet. Until then the project goes on '
+                f'with {used}.')
+
+    def settle_mode(self):
+        """Use the mode chosen in the settings or in the plan, but only while no task is half way: the work, the
+        checks, the review and the approval of a task always follow the same mode. Until then the choice waits.
+        True if the mode changed."""
+        chosen = self.config.chosen_mode(self.plan)
+        if chosen == self._mode_choice(self.svc.get('mode')):
+            self._mode_waits = None
+            return False
+        half_way = self._half_way(self.store, self.plan, self.jobs)
+        if half_way:
+            if self._mode_waits != chosen:
+                self._mode_waits = chosen
+                text = self._mode_refusal(half_way) + ' The new choice is then used by itself.'
+                self.log.warn('CONFIG', text, event='mode_note', summary=text)
+            return False
+        self._use_mode(self.config.mode_for(self.plan))
+        self._mode_waits = None
+        return True
+
+    def _use_mode(self, mode):
+        """Keep a copy of the mode before it is used: its files can then change without changing this project. The
+        choice is saved before any step follows it."""
+        if mode is not None:
+            modes.accept(self.store.state_dir, mode)
+        self.mode = mode
+        if mode is None:
+            self.svc.pop('mode', None)
+        else:
+            self.svc['mode'] = mode.words()
+        self.log.task_word = mode.words()['task'] if mode else 'task'
+        self.save_svc()
+
+    def mode_notes(self):
+        """One line for each thing a person should know about the mode: changed files, newer version, own texts."""
+        mode = self.mode
+        if mode is None:
+            return
+        found = modes.notes(mode, self.instance)
+        for role, kind in (('author', 'code'), ('reviewer', 'review')):
+            path = self.config.instructions_path(role, kind)
+            try:
+                own = path is not None and not modes.standard(role, modes.read_own(path))
+            except (OSError, modes.ModeProblem):
+                continue        # the step itself reports it
+            if own:
+                found.append(('WARN', f'The {mode.role_name(role)} follows the instructions of the project in {path}, '
+                                      f'not the ones of the mode {mode.label}. The skills of the mode are still '
+                                      'added. To use its instructions, remove "instructions" from project.json.'))
+        for level, text in found:
+            self.log.emit(level, 'CONFIG', text, event='mode_note', summary=text)
+
     # ------------------------------------------------------------------ contesto per la pipeline
     @property
     def instance_dir(self):
@@ -173,6 +516,22 @@ class Service:
 
     def stop_requested(self):
         return self.stopping or self.cancel_all.is_set()
+
+    def role_agent(self, role):
+        """Agent that has ``role`` now (V15): the one in the settings, or its fallback while it is at its usage limit.
+        A step keeps until its end the agents it started with."""
+        roles = getattr(self._step, 'roles', None) or self.quota.roles()
+        return roles[canonical_role(role)]
+
+    @contextmanager
+    def _as_team(self, roles):
+        """Inside, the roles are those of one step (V35), as while it runs."""
+        before = getattr(self._step, 'roles', None)
+        self._step.roles = roles
+        try:
+            yield
+        finally:
+            self._step.roles = before
 
     def adapter(self, agent_id):
         if agent_id not in self._adapters:
@@ -350,6 +709,7 @@ class Service:
         self.plan = new_plan
         self.svc['plan'] = {'rev': j['new_rev'], 'sha': j['new_sha'], 'installed': j['utc'], 'by': j['by']}
         self.save_svc()
+        self.settle_mode()
         (self.store.state_dir / 'plan' / 'journal.json').unlink(missing_ok=True)
         d = j['delta']
         self.log.info('PLAN', f"Plan revision {j['new_rev']} installed by {j['by']} ({(j['old_sha'] or '-')[:12]} -> {j['new_sha'][:12]}); "
@@ -358,10 +718,10 @@ class Service:
         self._last_report = 0.0
 
     def check_plan(self, new_plan):
+        done = [tid for tid, s in self.store.tasks().items() if s.get('status') == DONE]
         errors, warnings = validate_plan(new_plan, self.config, self.config.data['workers']['development'],
-                                         previous=self.plan)
+                                         previous=self.plan, done=done)
         if self.plan:
-            done = [tid for tid, s in self.store.tasks().items() if s.get('status') == DONE]
             errors += compare_revisions(self.plan, new_plan, done)
             # Un task avviato non può cambiare repository o branch: il lavoro parziale vive lì.
             old = tasks_by_id(self.plan)
@@ -371,12 +731,19 @@ class Service:
                     for f in ('repository', 'integration_branch', 'development_branch'):
                         if old[tid].get(f) != n.get(f):
                             errors.append(f'{tid} has started: {f} cannot change')
+                    if external.is_external(old[tid]) != external.is_external(n) and s.get('status') != DONE:
+                        errors.append(f'{tid} has started: it cannot change between an AI author and an outside source (add a new task)')
                     removed = set(old[tid].get('allowed_paths', [])) - set(n.get('allowed_paths', []))
                     if removed and s.get('status') != DONE:
                         errors.append(f"{tid} has started: its allowed paths can only grow (removed {sorted(removed)}), or partial work would be discarded")
             for tid, fields in delta(self.plan, new_plan)['changed'].items():
                 if set(fields) - {'priority', 'status', 'stream'} and (self.store.task(tid) or {}).get('integration_journal'):
                     errors.append(f'{tid}: an interrupted merge must be completed before the task can change')
+            chosen = self.config.chosen_mode(new_plan)
+            if chosen not in (self.config.chosen_mode(self.plan), self._mode_choice(self.svc.get('mode'))):
+                half_way = self._half_way(self.store, self.plan, self.jobs)     # V51
+                if half_way:
+                    errors.append(self._mode_refusal(half_way))
         return errors, warnings
 
     def verify_installed_plan(self):
@@ -564,6 +931,8 @@ class Service:
                 self._discard_carried_out()
             self.log.info('ORCHESTRATOR', f'Service started, project {self.config.project_id}, pid {os.getpid()}', event='start',
                           config=self.config.redacted())
+            if not self.settle_mode():
+                self._use_mode(self.mode)   # its copy may have been deleted
             controlauth.control_key(self.instance)  # chiave delle richieste dell'operatore, fuori dall'istanza
             self.refresh_process_holds(recover=True)
             with process_scope(self.process_registry, '_recovery'):
@@ -614,6 +983,8 @@ class Service:
                 if not probation(self, managed_token):
                     raise StartupRefused('Managed probation aborted')
             self.pipeline.git_logs.sweep(self.inline)
+            if not self._mode_waits:
+                self.mode_notes()
         except Exception:
             self.release()
             raise
@@ -647,6 +1018,7 @@ class Service:
         if self._unsaved:
             self._if_space(self._save_finished)
         self._if_space(self.drain_accounting)
+        self.mail.close()
         # A stopped engine holds nothing back: the lines about waiting tasks would no longer be true.
         self.svc.pop('waiting_tasks', None)
         self.svc.pop('disk_low', None)
@@ -738,32 +1110,36 @@ class Service:
     def check_reload(self, candidate):
         """Checks that need more than project.json: the installed plan, the adapters, the instructions files."""
         if self.plan is not None:
-            errors, _ = validate_plan(self.plan, candidate, candidate.data['workers']['development'])
+            done = [tid for tid, s in self.store.tasks().items() if s.get('status') == DONE]
+            errors, _ = validate_plan(self.plan, candidate, candidate.data['workers']['development'], done=done)
             if errors:
                 raise ReloadBlocked('The installed plan does not fit these settings: ' + '; '.join(errors))
         for aid, agent in candidate.agents.items():
             if agent != self.config.agents.get(aid):
                 make_adapter(aid, agent, candidate.data['env'], self.clock)
-        for role, mode in (('coder', 'code'), ('reviewer', 'review')):
+        for role, mode in (('author', 'code'), ('reviewer', 'review')):
             path = candidate.instructions_path(role, mode)
             if path is None or path == self.config.instructions_path(role, mode):
                 continue
             try:
-                path.read_text(encoding='utf-8')
-            except (OSError, ValueError) as ex:
-                raise ReloadBlocked(f'Instructions file not readable for roles.{role}: {path} ({type(ex).__name__})') from ex
+                modes.read_own(path)
+            except (OSError, modes.ModeProblem) as ex:
+                why = str(ex) if isinstance(ex, modes.ModeProblem) else type(ex).__name__
+                raise ReloadBlocked(f'Instructions file not readable for roles.{role}: {path} ({why})') from ex
 
     def apply_config(self, candidate):
         """Adopt valid settings while no step is running; the waiting work goes to the agents now in charge (V12)."""
         old = self.config
         roles_changed = old.data['roles'] != candidate.data['roles']
+        shared_changed = (old.pools, old.balancing) != (candidate.pools, candidate.balancing)      # V35
         replaced = {aid for aid, agent in old.agents.items()
                     if aid in candidate.agents and agent['adapter'] != candidate.agents[aid]['adapter']}
         if roles_changed:
             for t in self.store.tasks().values():
-                # Work of an earlier version has no author recorded: until now it was of the coder.
-                if t.get('started') and t.get('status') != DONE and not t.get('developed_by'):
-                    t['developed_by'] = old.role_agent('coder')
+                # Work of an earlier version has no author recorded: until now it was of the author in charge.
+                if (t.get('started') and t.get('status') != DONE and not t.get('developed_by')
+                        and not external.is_external(self.task(t['id']))):
+                    t['developed_by'] = (t.get('balance') or {}).get('author') or old.role_agent('author')
                     self.store.save_task(t)
         self.config = candidate
         self.pipeline.cfg = candidate
@@ -776,15 +1152,34 @@ class Service:
         if old.data['logging'] != lc:
             self.log.max_bytes, self.log.keep_archives = lc.get('max_bytes'), lc.get('keep_archives')
             self.log.min_level = LEVELS.get(lc.get('level'), LEVELS['INFO'])
+        self.quota.due = 0.0
         self.release_agents(replaced)
-        self._requeue_waiting(roles_changed or bool(replaced))
+        self._requeue_waiting(roles_changed or shared_changed or bool(replaced))
         self._reroute_questions()
         self.save_svc()
+
+    def agents_in_charge(self):
+        """Agents with a role in the settings, as a fallback too, because of a usage limit (V15), shared (V35), or for a
+        second review (V36)."""
+        return {aid for aid in (*self.config.data['roles'].values(), *self.quota.roles().values(),
+                                *(self.quota.members() if self.config.balancing else ()), *self.second_agents()) if aid}
+
+    def second_agents(self):
+        """Agents that review a second time: the one of the settings and those of the requests not carried out yet (V36)."""
+        settings = self.config.second_review
+        found = [settings.agent] if settings.mode != SECOND_OFF else []
+        for t in self.store.tasks().values():
+            req = t.get('audit_request') if t.get('status') == DONE else t.get('second_asked')
+            found.append(req['agent'] if req else None)
+        return {aid for aid in found if aid in self.config.agents}
+
+    def quota_over(self, agent):
+        return self.quota.over(agent)
 
     def release_agents(self, replaced=()):
         """Forget what was waiting for an agent that is no longer in charge. Also at start: the settings may have
         changed while Orkestrator was stopped. The usage limit of an agent still listed is kept: it is still true."""
-        active = set(self.config.data['roles'].values()) - set(replaced)
+        active = self.agents_in_charge() - set(replaced)
         for q in self.questions.items(OPEN):
             sid = q.get('service')
             if sid and not sid.startswith('network:') and sid not in active:
@@ -813,7 +1208,7 @@ class Service:
             pending, task = t.get('protocol_recovery'), self.task(t['id'])
             if pending and task:
                 try:
-                    same = pending.get('mandate') == self.pipeline.mandate(task)
+                    same = pending.get('mandate') == self.pipeline.mandate(task, t)
                 except TaskBlocked:
                     same = True  # instructions already missing before this edit: the step itself reports it
                 if not same:
@@ -875,6 +1270,7 @@ class Service:
         self._if_space(lambda: self.process_control(only_stop=True))
         self._if_space(self.reap)
         self._if_space(self.update_status)
+        self.mail.flush()
         self.heartbeat()
         self._if_space(self.save_svc)
 
@@ -984,7 +1380,11 @@ class Service:
             else:
                 if self.storage.ready:
                     self.storage.sync()
-                if self._reload_config():
+                settled = self._reload_config()
+                self.quota.check()
+                if settled:
+                    if self.settle_mode():
+                        self.mode_notes()
                     self.dispatch()
         self.drain_accounting()
         try:
@@ -994,6 +1394,7 @@ class Service:
             # (le approvazioni restano visibili nel menu e in `ork questions`).
             pass
         self.update_status()
+        self.mail.flush()
         self.heartbeat()
         self.reports()
         self.save_svc()
@@ -1012,6 +1413,11 @@ class Service:
         lim.update(self.svc.get('budget_overrides') or {})
         return lim
 
+    @staticmethod
+    def _acquires(job):
+        """The step only takes a version of outside work: no AI and no author slot (V52)."""
+        return job.step == STEP_DEVELOP and external.is_external(job.task)
+
     def budget_reason(self, step):
         """Limite raggiunto per un passo che consuma agenti (None se si può procedere)."""
         found = self._budget(step)
@@ -1028,10 +1434,10 @@ class Service:
         if lim.get('development_hours') is not None and step == STEP_DEVELOP and scope.get('development_seconds', 0) >= lim['development_hours'] * 3600:
             return (f"development time limit of {lim['development_hours']} h reached",
                     f"the development time limit of {lim['development_hours']} h is reached")
-        if lim.get('reviews') is not None and step == STEP_REVIEW and scope.get('reviews', 0) + sum(j.step == STEP_REVIEW for j in self.jobs.values()) >= lim['reviews']:
+        if lim.get('reviews') is not None and step in REVIEWS and scope.get('reviews', 0) + sum(j.step in REVIEWS for j in self.jobs.values()) >= lim['reviews']:
             return f"limit of {lim['reviews']} reviews reached", f"the limit of {lim['reviews']} reviews is reached"
         sessions = scope.get('sessions', 0) if scope is w else sum((c.get('sessions') or {}).values())
-        if lim.get('agent_sessions') is not None and sessions + sum(j.step in AGENT_STEPS for j in self.jobs.values()) >= lim['agent_sessions']:
+        if lim.get('agent_sessions') is not None and sessions + sum(j.step in AGENT_STEPS and not self._acquires(j) for j in self.jobs.values()) >= lim['agent_sessions']:
             return (f"limit of {lim['agent_sessions']} sessions reached",
                     f"the limit of {lim['agent_sessions']} AI sessions is reached")
         if lim.get('cost_usd') is not None and scope.get('cost_usd', 0.0) >= lim['cost_usd']:
@@ -1157,8 +1563,9 @@ class Service:
             if self.stopping:
                 return
             running_steps = [j.step for j in self.jobs.values()]
-            hold = (self.blocking_reason(task, s, step, states, anc, running_steps, workers, probe)
-                    or self.quota_hold(s, step, probe))
+            with self._as_team(self.quota.team(task, s, step)[0]):
+                hold = (self.blocking_reason(task, s, step, states, anc, running_steps, workers, probe)
+                        or (None if external.is_external(task) else self.quota_hold(s, step, probe)))
             yield tid, task, s, step, hold
 
     def waiting_tasks(self, states=None):
@@ -1213,13 +1620,47 @@ class Service:
                 self.log.info('SCHEDULER', f'{tid}: resumed by itself ({step})', task=tid, event='resumed')
             self.launch(task, s, step)
             states[tid] = s
+        self._dispatch_audits(states)
+
+    def _dispatch_audits(self, states):
+        """Reviews of merged tasks (V36), with what the other tasks leave free: they hold nothing back."""
+        for tid, s in states.items():
+            req, task = s.get('audit_request'), self.task(tid)
+            if not req or s.get('status') != DONE or tid in self.jobs or tid in self._held or self.stopping:
+                continue
+            aid = req['agent']
+            if not task or 'review' not in (self.config.agents.get(aid) or {}).get('capabilities', ()):
+                self._audit_failed(s, 'the task is no longer in the plan' if not task else f'"{aid}" can no longer review')
+                self.store.save_task(s)
+                continue
+            hold = self._audit_hold(task, aid)
+            if hold is None:
+                self.launch(task, s, STEP_AUDIT)
+            elif req.get('waiting') != hold.message:
+                req['waiting'] = hold.message
+                self.store.save_task(s)
+
+    def _audit_hold(self, task, agent):
+        rid, ib = task['repository'], task['integration_branch']
+        if self.process_blocker(task) is not None:
+            return Hold('conflict', 'process', 'waits: an earlier process has not ended yet')
+        if self.quarantined(rid, ib):
+            return Hold(WAITING_SERVICE, 'quarantine', f'waits: branch {ib} must be checked first, see the open questions')
+        if not self.services.usable(f'network:{rid}'):
+            return Hold(WAITING_SERVICE, 'network', f'waits: the repository {rid} cannot be reached')
+        return self._agent_hold(agent, STEP_AUDIT, self._agent_lane(agent))
+
+    def _audit_failed(self, s, why):
+        self.pipeline.audit_over(s, error=why[:500])
+        text = f"{s['id']}: the review after the merge could not be done: {why[:500]}. The merge was not changed."
+        self.log.warn('REVIEW', text, task=s['id'], agent=s['audits'][-1]['agent'], event='audit_failed', summary=text)
 
     def quota_hold(self, s, step, probe=True):
-        """Hold while the coder has less than `min_remaining_percent` left.
+        """Hold while the author has less than `min_remaining_percent` left.
         ``probe=False``: only a wait already recorded, no question to the AI service."""
         if step != STEP_DEVELOP or (s or {}).get('protocol_recovery') is not None:
             return None
-        agent = self.config.role_agent(AGENT_STEPS[step])
+        agent = self.role_agent(AGENT_STEPS[step])
         minimum = (self.config.agents[agent].get('quota') or {}).get('min_remaining_percent')
         if not minimum:
             return None
@@ -1240,9 +1681,12 @@ class Service:
 
     def _step_lane(self, task, step, running_steps, workers):
         """Hold se i posti per questo tipo di passo sono occupati."""
-        if step == STEP_DEVELOP:
+        if step == STEP_DEVELOP and external.is_external(task):
+            if any(self._acquires(j) for j in self.jobs.values()):
+                return Hold('busy', 'another version is being taken', 'waits: the version of another task is being taken')
+        elif step == STEP_DEVELOP:
             limit = int(workers.get('development', 1))
-            if running_steps.count(step) >= limit:
+            if running_steps.count(step) - sum(self._acquires(j) for j in self.jobs.values()) >= limit:
                 return Hold('busy', 'development workers busy', f'waits for a free development slot (limit: {limit})')
         elif step == STEP_PUBLISH:
             limit = int(workers.get('validation', 1))
@@ -1276,8 +1720,8 @@ class Service:
         if self.quarantined(rid, ib):
             return Hold(WAITING_SERVICE, f'branch {ib} in quarantine',
                         f'waits: branch {ib} must be checked first, see the open questions')
-        role = AGENT_STEPS.get(step)
-        agent = self.pipeline.agent_for(step, s)
+        agent = self.pipeline.agent_for(step, s, task)
+        role = AGENT_STEPS.get(step) if agent else None
         step_lane = self._step_lane(task, step, running_steps, workers)
         agent_lane = self._agent_lane(agent)
         unverified = None
@@ -1301,9 +1745,9 @@ class Service:
             pending_review = {x['id'] for x in states.values() if x.get('step') in (STEP_PUBLISH, STEP_REVIEW)
                               and x.get('status') not in (DONE, SUSPENDED) and not self._parked(self.task(x['id']))}
             pending_review.update(j.tid for j in self.jobs.values() if j.step in (STEP_DEVELOP, STEP_PUBLISH, STEP_REVIEW))
-            reviewer = self.config.role_agent('reviewer')
+            reviewer = self.role_agent('reviewer')
             if (unverified is None and len(pending_review) >= workers.get('max_unreviewed_candidates', 1)
-                    and not self.services.usable(reviewer)):
+                    and (not self.services.usable(reviewer) or self.quota.hold(reviewer))):
                 return Hold(WAITING_SERVICE, 'too many candidates waiting for a review',
                             f"waits: {', '.join(sorted(pending_review))} must be reviewed first and {reviewer} is not available")
         # conflitti con i task attivi (avviati e non completati), salvo dipendenza esplicita
@@ -1331,34 +1775,53 @@ class Service:
         net = f'network:{rid}'
         if not self.services.usable(net):
             return Hold(WAITING_SERVICE, f'the network to {rid} is not available', f'waits: the repository {rid} cannot be reached')
-        if role:
-            if not self.services.usable(agent):
-                why = {WAITING_QUOTA: 'has reached its usage limit',
-                       REQUIRES_HUMAN: 'needs your attention, see the open questions',
-                       }.get(self.services.get(agent)['status'], 'is not available')
-                return Hold(WAITING_SERVICE, f'{agent} {self.services.status(agent)}', f'waits: {agent} {why}')
-            if agent_lane:
-                return agent_lane
-            limit = self._budget(step)
-            if limit:
-                return Hold(WAITING_BUDGET, limit[0], f'waits: {limit[1]}')
+        held = self._agent_hold(agent, step, agent_lane) if role else None
+        if held:
+            return held
         if step_lane:
             return step_lane
         if step == STEP_INTEGRATE and self.missing_approvals(task, 'integrate'):
             return Hold('approval', 'approvals for the merge are missing')
         return None
 
+    def _agent_hold(self, agent, step, agent_lane):
+        """Hold if this agent cannot start a step now: its service, its usage limit, its sessions, the budget."""
+        if not self.services.usable(agent):
+            why = {WAITING_QUOTA: 'has reached its usage limit',
+                   REQUIRES_HUMAN: 'needs your attention, see the open questions',
+                   }.get(self.services.get(agent)['status'], 'is not available')
+            return Hold(WAITING_SERVICE, f'{agent} {self.services.status(agent)}', f'waits: {agent} {why}')
+        held = self.quota.hold(agent)
+        if held:
+            return Hold(WAITING_SERVICE, f'{agent}: usage limit of the project reached',
+                        f'waits: {agent} has reached the usage limit set for this project; its quota resets '
+                        f'{self.quota.when(held)}')
+        if agent_lane:
+            return agent_lane
+        limit = self._budget(step)
+        return Hold(WAITING_BUDGET, limit[0], f'waits: {limit[1]}') if limit else None
+
     # ------------------------------------------------------------------ esecuzione
     def launch(self, task, s, step):
         tid = task['id']
-        agent = self.pipeline.agent_for(step, s)
+        audit = step == STEP_AUDIT      # V36: the task stays completed
+        if audit:
+            team, why, agent = self.quota.roles(), {}, s['audit_request']['agent']
+            s['audit_request'].pop('waiting', None)
+        else:
+            if step == STEP_REVIEW:
+                self.pipeline.settle_second(s)
+            team, why = self.quota.team(task, s, step)
+            with self._as_team(team):
+                agent = self.pipeline.agent_for(step, s, task)
         if agent:
             self.services.note_attempt(agent)
+        self.quota.note(s, step, agent, team, why)
         if not s.get('started') and 'autonomy' not in s:
             # V06: il livello in vigore all'avvio resta per questo task anche se cambia dopo.
             s['autonomy'] = self.config.data.get('autonomy')
-        s['status'] = RUNNING_STATUS[step]
-        s['step'] = step
+        if not audit:
+            s.update(status=RUNNING_STATUS[step], step=step)
         s.pop('waiting_reason', None)
         s.pop('development_wait', None)
         s['job'] = {'step': step, 'started': self.clock.now(), 'pid': None, 'process_registry': True}
@@ -1366,8 +1829,10 @@ class Service:
         job = Job(tid, step, task, s, self.clock.monotonic(), threading.Event(), agent=agent)
         job.extra['service_generations'] = {sid: self.services.get(sid).get('generation', 0)
                                             for sid in (agent, f"network:{task['repository']}") if sid}
+        job.extra['roles'] = team
         self.jobs[tid] = job
-        self.log.info('SCHEDULER', f'{tid}: step {step} started' + (f' with {agent}' if agent else ''), task=tid, agent=agent, event='step_start', step=step)
+        self.log.info('SCHEDULER', f'{tid}: step {step} started' + (f' with {agent}' if agent else ''), task=tid, agent=agent, event='step_start',
+                      step='acquire' if self._acquires(job) else step)
         if self.inline:
             self._run_job(job)
         else:
@@ -1378,6 +1843,7 @@ class Service:
         cancel = job.cancel
         if self.cancel_all.is_set():
             cancel.set()
+        self._step.roles = job.extra.get('roles')
         try:
             with process_scope(self.process_registry, job.tid, cancel):
                 self.pipeline.run_step(job.task, job.state, job.step, cancel)
@@ -1391,6 +1857,8 @@ class Service:
         except Exception as ex:  # nessun errore di un passo diventa un arresto del coordinatore
             job.outcome = ('unexpected', ex)
             job.extra['traceback'] = traceback.format_exc()
+        finally:
+            self._step.roles = None  # without threads the next step runs in this one
         if job.outcome[0] not in ('ok', 'interrupted') and self._disk_error(job.outcome[1]):
             job.outcome = ('disk_full', job.outcome[1])
 
@@ -1403,6 +1871,8 @@ class Service:
             if job.outcome is None:
                 continue
             del self.jobs[tid]
+            if job.agent:
+                self.quota.due = 0.0  # it has just used some of its quota: look before the next step
             if job.outcome[0] == 'disk_full':
                 self._disk_retry = self.clock.now() + diskspace.RETRY_SECONDS
             self.apply_outcome(job)
@@ -1415,8 +1885,14 @@ class Service:
         t, task = job.state, job.task
         tid = task['id']
         kind, ex = job.outcome
+        merged = {k: t.get(k) for k in ('status', 'step', 'blocked')} if job.step == STEP_AUDIT else {}
+        if merged and kind not in ('ok', 'interrupted', 'disk_full', 'ServiceWait', 'ServiceHuman'):
+            # No question for work already merged: the request ends with its reason.
+            if t.get('audit_request'):
+                self._audit_failed(t, str(ex) or type(ex).__name__)
+            kind, ex = 'ok', None
         dur = self.clock.monotonic() - job.started
-        key = SECONDS_KEY.get(job.step)
+        key = None if self._acquires(job) else SECONDS_KEY.get(job.step)
         if key:
             self.count(key, dur)
         t['job'] = None
@@ -1497,7 +1973,8 @@ class Service:
                 self.block(t, 'technical', f'Error in the step {job.step}: {type(ex).__name__}: {ex}', {
                     'context': detail[-3000:], 'topic': 'missing_program' if isinstance(ex, CommandNotFound) else 'step_error',
                     'values': {'program': str(ex).removeprefix('Program not found: ').split('. Check', 1)[0],
-                               'step': STEP_WORDS.get(job.step)}}, save=False)
+                               'step': 'while a version of the outside work was being taken' if self._acquires(job)
+                               else STEP_WORDS.get(job.step)}}, save=False)
             else:
                 t['status'] = READY
         if job.agent and agent_ok and kind not in ('interrupted',):
@@ -1517,6 +1994,9 @@ class Service:
             if not self._git_pending(t):
                 self._reset_development(t, pending['reason'])
                 applied = True
+        if merged:
+            t.update(merged)
+            t.pop('waiting_reason', None)
         try:
             if refused:
                 raise refused[0]  # the task is never saved before its question
@@ -1565,6 +2045,17 @@ class Service:
         """One line in the log window for a question about the whole project."""
         self.log.warn('QUESTIONS', f"{q['id']}: question recorded for {q['recipient']}", event='question_open', **self.shown(q))
 
+    def ask_quota(self, decision, usage, when, choices, about):
+        """The question about an agent at the usage limit of the project (V15, see ``QuotaWatch``)."""
+        q, new = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='quota_limit',
+                                    topic='quota_limit', problem=decision.message, choices=choices,
+                                    values={'usage': usage, 'agent': decision.agent, 'when': when}, category='technical')
+        q['quota'] = about
+        self.questions.save()
+        if new:
+            self.announce(q)
+            self.notify('question', f"q:{q['id']}", f"{q['id']}: {q['summary']} See the choices with: ork questions")
+
     # ------------------------------------------------------------------ stato generale
     def update_status(self):
         prev = self.svc.get('status')
@@ -1609,7 +2100,8 @@ class Service:
                     st, reason = SVC_IDLE, 'no task can start now'
         waiting = [f'{tid} {why}' for tid, why in self.waiting_tasks().items()]
         self.svc['status'] = st
-        self.svc['status_reason'] = '\n  '.join([reason] + waiting)  # `status` prints it: one line per task
+        notes = waiting + ([self.mail.problem] if self.mail.problem else [])
+        self.svc['status_reason'] = '\n  '.join([reason] + notes)  # `status` prints it: one line per task
         # An engine that stays idle writes again only when what it waits for has changed.
         news = st == SVC_IDLE and waiting and waiting != self.svc.get('waiting_tasks')
         # The person can end their own pause while the disk is still full: say why work does not continue.
@@ -1640,18 +2132,19 @@ class Service:
                     and s.get('alarmed_since') != s.get('since')):
                 s['alarmed_since'] = s.get('since')
                 self.services.save()
+                self.mail.add('service_long_wait', agent=sid)
                 self.notify('service_requires_human', f"wait:{sid}:{s.get('since')}", f'{sid} has been waiting for more than {alarm_h} hours. Check it with: ork status')
 
     def used_services(self):
         """State of the agents that have a role, and of the network. The others hold nothing back."""
-        idle = self.config.agents.keys() - set(self.config.data['roles'].values())
+        idle = self.config.agents.keys() - self.agents_in_charge()
         return [s for sid, s in self.services.data.items() if sid not in idle]
 
     def service_wait(self, states, remaining):
         """(status, reason) while tasks wait for a service: a usage limit, or something that is not a limit."""
         waits = {s['status'] for s in self.used_services() if s['status'] in WAITING}
         limited = waits & {WAITING_QUOTA, WAITING_RATE_LIMIT}
-        if limited or any((states.get(t['id']) or {}).get('development_wait') for t in remaining):
+        if limited or self.quota.holding or any((states.get(t['id']) or {}).get('development_wait') for t in remaining):
             return SVC_WAITING_QUOTA, 'waiting for the usage limit of an AI service to end'
         if self.svc.get('quarantined'):
             return SVC_WAITING_HUMAN, 'a branch of the project must be checked'
@@ -1909,6 +2402,12 @@ class Service:
         if cmd == 'task-redevelop':
             need(op)
             return self.cmd_redevelop(a['task'], a.get('reason'), who)
+        if cmd == 'task-deliver':
+            need(op)
+            return self.cmd_deliver(a['task'], who)
+        if cmd == 'review-again':
+            need(op)
+            return self.cmd_review_again(a['task'], a.get('agent'), who)
         if cmd == 'task-complete-manual':
             need(op)
             t = self.task(a['task'])
@@ -1963,6 +2462,9 @@ class Service:
             return {'ok': False, 'error': f"{who!r} cannot answer this question. Use --as with the recipient ({q['recipient']}), an identity with that role, or an operator."}
         if q.get('storage') and parse_choice(a.get('text')) is None:
             return {'ok': False, 'error': 'Answer with 1 (import my changes), 2 (discard my changes) or 3 (pause).'}
+        if q.get('kind') in external.QUESTIONS and action is None:
+            # Other words could mean "not yet": a version is taken only when a person clearly asks for it.
+            return {'ok': False, 'error': 'The answer to this question must be the number of one of the choices.'}
         if action == PAUSE and not self.config.is_operator(who):
             raise RoleDenied(self.config.role_error(who, self.config.data['governance']['operator_roles']))
         affected = set(q.get('blocked_tasks') or [])
@@ -1977,6 +2479,11 @@ class Service:
             return {'ok': False, 'error': 'An earlier answer is still being saved: restart'}
         if action == ACCEPT:
             return self.accept_branch(q, who)
+        if action in (QUOTA_SWITCH, QUOTA_WAIT, QUOTA_RAISE):
+            # First: after a crash the request is read again, and a choice already saved is not changed.
+            refused = self.quota.answer(q, action)
+            if refused:
+                return {'ok': False, 'error': refused}
         self.store.put('answer-journal.json', {'who': who, 'args': a})
         result = self.replay_answer()
         if self.svc.get('answer_journal_error'):
@@ -2049,6 +2556,9 @@ class Service:
                 if action == HOLD:
                     self.hold_task(t)
                     continue
+                if q.get('kind') in external.QUESTIONS and action in external.TAKES_VERSION:
+                    external.request(t, who, q['answered_at'])
+                    self.drop_merge_approvals(tid)
                 t['last_block'] = t.get('blocked')
                 t['step'] = (t.get('blocked') or {}).get('resume_step') or t.get('step') or STEP_DEVELOP
                 t['blocked'] = None
@@ -2099,6 +2609,99 @@ class Service:
         held = t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL)
         return q if held and q and q['status'] == OPEN and q.get('kind') == 'integration_conflict' else None
 
+    def drop_merge_approvals(self, tid):
+        """An approval of the merge was given for the version seen then, never for the next one (V52)."""
+        got = self.store.get('approvals.json', {})
+        kept = {k: v for k, v in got.items() if not (v.get('task') == tid and v.get('stage') == 'integrate')}
+        if kept != got:
+            self.store.put('approvals.json', kept)
+        return kept != got
+
+    def cmd_deliver(self, tid, who):
+        """Take the present version of the source branch of an outside task (V52). While a step is running the
+        request stays in its folder, so that neither a stop nor a restart can lose it."""
+        task = self.task(tid)
+        if not task:
+            return {'ok': False, 'error': 'the task does not exist'}
+        if not external.is_external(task):
+            return {'ok': False, 'error': f'{tid} has no outside source: its work is done by the AI author'}
+        if task.get('status', 'approved') != 'approved':
+            return {'ok': False, 'error': f'{tid} is not approved to run: reactivate the task first'}
+        t = self.store.task(tid) or new_task_state(tid)
+        if t.get('status') == DONE:
+            return {'ok': False, 'error': f'{tid} is already completed'}
+        if tid in self._process_holds:
+            return {'ok': False, 'error': 'Earlier processes of this task have not ended yet: try again later'}
+        if tid in self.jobs:
+            self._held.add(tid)
+            return {'ok': True, 'deferred': True}
+        if t.get('integration_journal'):
+            return {'ok': False, 'error': f'{tid} is being merged'}
+        q = self.questions.get((t.get('blocked') or {}).get('question'))
+        blocked = t.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED)
+        if blocked and not external.replaced_by_delivery(q, tid):
+            return {'ok': False, 'error': f"{tid} waits for the answer to {q['id'] if q else 'a question'}: answer that question first"}
+        external.request(t, who, iso(self.clock.now()))
+        t.update(status=READY, step=STEP_DEVELOP, blocked=None)
+        t.pop('waiting_reason', None)
+        for k in ('errors', 'agent_errors', 'protocol_errors'):
+            t['counters'][k] = 0
+        dropped = self.drop_merge_approvals(tid)
+        self.store.save_task(t)
+        if blocked and q['status'] == OPEN:
+            self.questions.withdraw(q['id'], f'A new version was asked by {who}')
+        return {'ok': True, 'message': f"the present version of {external.source_branch(task)} will be taken for {tid}"
+                + ('. The approval of its merge must be given again' if dropped else '')}
+
+    def cmd_review_again(self, tid, agent, who):
+        """One more review by another AI (V36): needed for the merge if the task is not merged yet, else only an opinion.
+        While a step is running the request stays in its folder, so that neither a stop nor a restart can lose it."""
+        task, cfg = self.task(tid), self.config
+        if not task:
+            return {'ok': False, 'error': 'the task does not exist'}
+        t = self.store.task(tid)
+        merged = bool(t) and t.get('status') == DONE
+        if task.get('status') == 'manual' or not t or not t.get('started') or merged and not (t.get('integrated_sha') and t.get('base')):
+            return {'ok': False, 'error': f'{tid} has no work of an AI to review'}
+        agent = agent or cfg.second_review.agent
+        if not agent:
+            return {'ok': False, 'error': 'choose who reviews: add --with and the name of an AI assistant'}
+        if agent not in cfg.agents:
+            return {'ok': False, 'error': f'the AI assistant "{agent}" is not in the settings of this project'}
+        if 'review' not in cfg.agents[agent]['capabilities']:
+            return {'ok': False, 'error': f'"{agent}" cannot review: it has not the capability "review"'}
+        for author in self.pipeline.writers(task, t):
+            if cfg.provider(author) == cfg.provider(agent):
+                return {'ok': False, 'error': f'"{agent}" uses the same AI as "{author}", which wrote this work: choose another one'}
+        if not merged and agent == (t.get('reviewed_by') or cfg.role_agent('reviewer')):
+            return {'ok': False, 'error': f'"{agent}" is already the reviewer of {tid}: choose another one'}
+        if tid in self._process_holds:
+            return {'ok': False, 'error': 'Earlier processes of this task have not ended yet: try again later'}
+        if tid in self.jobs:
+            self._held.add(tid)
+            return {'ok': True, 'deferred': True}
+        if t.get('integration_journal'):
+            return {'ok': False, 'error': f'{tid} is being merged: ask again when it is completed'}
+        request = {'agent': agent, 'by': who, 'at': iso(self.clock.now())}
+        if merged:
+            if t.get('audit_request'):
+                return {'ok': False, 'error': f"{tid} already waits for a review by \"{t['audit_request']['agent']}\""}
+            t['audit_request'] = {**request, 'n': max((x['n'] for x in t.get('audits') or []), default=0) + 1}
+            text = f'"{agent}" will review {tid} as it was merged. The merge is not changed.'
+        else:
+            t['second_asked'] = {**request, 'n': (t.get('second_asked') or {}).get('n', 0) + 1}
+            waiting = self.pipeline.second_turn(t)
+            if waiting:
+                if waiting['agent'] != agent:
+                    self.pipeline.clear_protocol(t)     # a reply of the agent chosen before
+                waiting.update(agent=agent, asked=t['second_asked']['n'])
+            else:
+                self.pipeline.ask_second(task, t)
+            text = f'"{agent}" must approve {tid} too before it is merged.'
+        self.store.save_task(t)
+        self.quota.due = 0.0
+        return {'ok': True, 'message': text}
+
     @staticmethod
     def _git_pending(t):
         return any(t.get(key) for key in ('publish_journal', 'refresh_journal', 'integration_journal'))
@@ -2111,6 +2714,8 @@ class Service:
             return {'ok': False, 'error': 'a reason is required'}
         if task.get('status') in ('manual', 'proposed'):
             return {'ok': False, 'error': 'this task cannot be run'}
+        if who and external.is_external(task):
+            return {'ok': False, 'error': f'the work of {tid} is done outside: when its new version is ready, use task deliver'}
         if tid in self._process_holds:
             return {'ok': False, 'error': 'earlier processes may still be running'}
         t = self.store.task(tid) or new_task_state(tid)
@@ -2160,7 +2765,7 @@ class Service:
                  last_review=None, gate_mandate=None, report='', regate=False,
                  feedback='Mandato modificato: rivalutare il lavoro esistente. ' + reason.strip())
         for key in ('protocol_recovery', 'failed_test_retry', 'validation_progress', 'gate_file',
-                    'gate_publish_error', 'regate_sha', 'summary'):
+                    'gate_publish_error', 'regate_sha', 'summary', 'second_review'):
             t.pop(key, None)
         t['counters'].update(protocol_errors=0, validation_failures=0, fix_rounds=0,
                              no_change=0, stalls=0, regates=0)
@@ -2210,6 +2815,8 @@ class Service:
                                                       'by': who, 'at': iso(self.clock.now()), 'id': f"plan-{self.svc['plan']['rev']}"})
                 self.store.save_task(s)
         self._branch_cache = {}
+        if 'mode' in d['top_level']:
+            self.mode_notes()
         return {'ok': True, 'message': f"revision {self.svc['plan']['rev']}", 'warnings': warnings}
 
     def cmd_integration_accept(self, who, a):

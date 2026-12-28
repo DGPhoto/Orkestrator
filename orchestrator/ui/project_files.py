@@ -28,15 +28,16 @@ STAGING_NAME = re.compile(re.escape(STAGING) + r'[0-9a-f]{16}')
 LOCKS = ('instance.lock', 'supervisor.lock')     # taken by every way of starting the engine
 HELD = (*LOCKS, 'state/' + LAUNCHER_LOCK)         # what the wizard holds in an old project until it moves
 # Everything the engine, its command lines and this wizard write at the top of a project folder.
-KNOWN = {'project.json', 'plan.json', 'supervisor.json', 'templates', 'state', 'logs', 'control', 'questions',
+KNOWN = {'project.json', 'plan.json', 'supervisor.json', 'templates', 'modes', 'state', 'logs', 'control', 'questions',
          'storage', 'worktrees', 'tmp', 'manager', 'migration', 'reports', 'discarded', 'dashboard.html',
-         'PROGRESS.md', 'QUESTIONS.md', 'notifications.jsonl', 'RUNNING.lock', '.nohooks', *LOCKS}
+         'PROGRESS.md', 'QUESTIONS.md', 'notifications.jsonl', 'RUNNING.lock', '.nohooks', *LOCKS,
+         'history.jsonl', 'history.log', '.history.lock'}     # V10
 # Backups and private folders of the wizard, and the temporary files of the engine's own writes
 # (``<name>.<process number>.tmp``): never an arbitrary ending after a reserved name (V39, X10).
 KNOWN_PATTERN = re.compile(r'(backup-\d{8}T[0-9A-Za-z-]*|(project|plan)\.json\.\d+\.tmp|'
                            + STAGING_NAME.pattern + ')')
 SYSTEM_FILES = {'.DS_Store', 'desktop.ini', 'Thumbs.db'}
-NEW_FILES = ('templates/coder.md', 'templates/reviewer.md', 'plan.json', 'project.json')
+NEW_FILES = ('templates/author.md', 'templates/reviewer.md', 'plan.json', 'project.json')
 # Folders that hold a person's documents: a project is a folder inside them, never the whole of them.
 PERSONAL = ('Documents', 'Desktop', 'Downloads', 'Pictures', 'Music', 'Videos', 'Movies', 'Public', 'Library',
             'AppData', 'OneDrive', 'Dropbox', 'Google Drive', 'My Drive', 'iCloudDrive')
@@ -200,6 +201,9 @@ def reserved_place(folder, ctx, drives=()):
                       (settings, "Orkestrator's own settings are kept")):
         if inside(own, where):
             return f'{what} in {folder}.'
+    from .projects import new_instance_dir
+    if inside(new_instance_dir(ctx, 'x').parent, where):
+        return f"Orkestrator's files of all your projects are kept in {folder}."
     if inside(where, settings):
         return f"Orkestrator's own settings are kept in {settings}."
     if inside(ctx.home, where):

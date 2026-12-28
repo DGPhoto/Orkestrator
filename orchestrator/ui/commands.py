@@ -1,21 +1,31 @@
 """Simple commands for the ``ork`` and ``orkestrator`` launchers (short and full name, same command).
 
-  ork start [--no-log-window] [--approve-plan]    ork stop [--now] [--wait SECONDS]
+  ork start [--no-log-window] [--approve-plan] [--autonomy LEVEL] [--authors N]
+  ork --resume                                    continue the last work session (V10, see sessions.py)
+  ork settings | approvals | approve T01 | history    the choices of the menu as commands (V10)
+  ork stop [--now] [--wait SECONDS]
   ork pause | resume | status | questions | doctor | version | help
   ork log [--lines N] [--no-follow]               ork answer Q-007 "text" | --file FILE
   ork menu                                        numbered menu (also: ork alone, in a terminal)
   ork task add                                    describe a new task, step by step (same as menu choice 6)
+  ork email [setup | test | on | off]             notifications by email (V53, see emails.py)
+  ork task deliver T1 [--show]                    take the new version of work done outside, or show its review (V52)
+  ork review again T1 [--with ASSISTANT]          one more review by another AI, also after the merge (V36)
+  ork progress [--watch] | report [--format html] the whole project on one screen, or in a file (V13, see progress.py)
+  ork projects [--remove NAME | --move [NAME]]    the projects of this computer (V14, see projects.py)
   ork new-project [--name N --storage S --project-dir D --github-url U --yes ...]
                                                   create a project step by step (V06, see wizard.py)
 
-Every command works on the default project saved in the user settings, or on the
-folder given with ``--instance``. The engine commands of version 3 stay unchanged.
+Every command works on the project given with ``--project NAME`` or ``--instance FOLDER``, else on the one of
+the current folder, else on the last used one (V14). ``status``, ``log``, ``stop``, ``progress`` and
+``report`` accept ``--all``. The engine commands of version 3 stay unchanged.
 Processes, windows, PATH lookups, clock and streams (input too) come from ``System`` so tests
 never start a real engine, terminal or AI assistant.
 """
 import argparse
 import difflib
 import errno
+import getpass
 import json
 import os
 import re
@@ -27,9 +37,12 @@ import time
 from pathlib import Path
 
 from .. import __version__
-from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, STRUCTURE_ERRORS, ConfigError, IdentityError,
-                           load_config)
+from ..core import modes
+from ..core.config import (ROOT_FIELD, SECRET_IN_ENV_SET, SESSION_ENV, STRUCTURE_ERRORS, ConfigError,
+                           IdentityError, ModeNotUsable, load_config)
 from ..core.diskspace import WHAT_TO_DO, free_bytes, low_text, min_free
+from ..core.external import is_external, source_branch
+from ..core.plan import AUTONOMY_LEVELS
 from ..core.questions import ONLY_CHOICES, resolve, upgrade
 from ..core.util import (InstallationBusy, InstallationUse, acquire_stable, iso, is_locked, pid_alive as _pid_alive,
                          read_json, write_json)
@@ -53,13 +66,19 @@ ADD_TASK = 'Add one with: ork task add (or menu: New task)'
 LEVEL_NAMES = ('OK', 'INFO', 'WARN', 'ERROR', 'QUESTION')
 
 
+def _read_limits(aid, agent, env, now):
+    from ..adapters.provider_limits import read_limits
+    return read_limits(agent.get('adapter', 'command'), agent, env, aid, now)
+
+
 class System:
     """Everything that touches the computer. Tests replace any part of it."""
 
     def __init__(self, platform=None, env=None, home_dir=None, which=None, popen=None, run=None,
                  sleep=None, now=None, python=None, version_info=None, stdout=None, stderr=None,
                  open_window=None, pid_alive=None, tz=None, engine=None, stdin=None, open_url=None,
-                 detect_drive=None, cwd=None, disk_free=None):
+                 detect_drive=None, cwd=None, disk_free=None, boot=None, window_size=None, open_file=None,
+                 wait_enter=None, read_limits=None):
         self.platform = sys.platform if platform is None else platform
         self.env = os.environ if env is None else env
         self._home = home_dir
@@ -81,7 +100,43 @@ class System:
         self._detect_drive = detect_drive
         self._cwd = cwd
         self.disk_free = disk_free or free_bytes
+        self.boot = boot                # when the computer started; None: ask the system (history, V10)
         self.output_closed = False      # nobody reads the output any more (for example: ork status | head -2)
+        self.window_size = window_size or (lambda: tuple(shutil.get_terminal_size()))   # (columns, rows), V13
+        self.open_file = open_file or (lambda path: platform_open.open_file(
+            path, self.platform, self.which, self.popen, self.env, self.sleep))
+        self.wait_enter = wait_enter or self._wait_enter
+        self.read_limits = read_limits or _read_limits     # (agent id, its settings, env settings, now), V15
+
+    def _wait_enter(self, seconds):
+        """Wait at most ``seconds``. True as soon as Enter is pressed, or if nobody can press it (V13)."""
+        if self.stdin is None:
+            return True
+        try:
+            real = self.stdin.isatty() and self.stdin.fileno() >= 0
+        except (AttributeError, ValueError, OSError):
+            real = False
+        if not real:                    # answers from a script: the next line is the Enter
+            self.sleep(seconds)
+            self.stdin.readline()
+            return True
+        if sys.platform == 'win32':
+            import msvcrt
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                while msvcrt.kbhit():
+                    key = msvcrt.getwch()
+                    if key == '\x03':
+                        raise KeyboardInterrupt
+                    if key in '\r\n':
+                        return True
+                time.sleep(0.05)
+            return False
+        import select
+        if not select.select([self.stdin], [], [], seconds)[0]:
+            return False
+        self.stdin.readline()
+        return True
 
     def detect_drive(self):
         """Google Drive for desktop folders ("My Drive"), for the project wizard."""
@@ -103,6 +158,18 @@ class System:
     @property
     def settings(self):
         return home.settings_path(self.platform, self.env, self.home)
+
+    def read_password(self, prompt):
+        """One line that is not shown while it is typed, and never written again (V53)."""
+        if self.stdin is None or self.output_closed:
+            raise EOFError
+        if self.stdin is sys.stdin and self.stdin.isatty():
+            return getpass.getpass(prompt)
+        self.write(prompt)
+        line = self.stdin.readline()
+        if not line:
+            raise EOFError
+        return line.rstrip('\r\n')
 
     def write(self, text, level=None, err=False, end='\n'):
         stream = self.stderr if err else self.stdout
@@ -210,16 +277,10 @@ def unreadable(what, ex):
     return None
 
 
-def find_instance(a, ctx):
-    if getattr(a, 'instance', None):
-        path = Path(a.instance)
-    elif ctx.env.get('ORCH_INSTANCE'):
-        path = Path(ctx.env['ORCH_INSTANCE'])
-    else:
-        path = home.default_instance(ctx.settings)
-        if path is None:
-            raise Stop(NO_PROJECT)
-    path = path.expanduser().resolve()
+def find_instance(a, ctx, ask=True):
+    """The project of this command (order in ``projects.choose``). ``ask``: in a terminal, when it is not clear."""
+    from . import projects
+    path = projects.find(a, ctx, ask)
     if not (path / 'project.json').is_file():
         raise Stop(f'No project was found in {path}. Create one with: ork new-project '
                    '(or choose another project folder with --instance FOLDER).')
@@ -246,13 +307,10 @@ def project_name(instance):
 
 
 def others_running(instance, ctx):
-    """Other projects of this person that are working now: the folders where the wizard puts projects,
-    and the default project. A look only: no file is created in them."""
-    folders = [home.default_instance(ctx.settings)]
-    try:
-        folders += sorted((ctx.engine / 'instances').iterdir())
-    except OSError:
-        pass
+    """Other projects of this person that are working now, the default one first. A look only: no file is
+    created in them."""
+    from . import projects
+    folders = [home.default_instance(ctx.settings), *(path for _, path in projects.known(ctx))]
     out = []
     for folder in folders:
         try:
@@ -282,6 +340,8 @@ def settings_problem(ex):
     name = SETTINGS_FILE[0].upper() + SETTINGS_FILE[1:]
     if isinstance(ex, IdentityError):
         return identity_problem(ex.who, ex.roles)
+    if isinstance(ex, ModeNotUsable):       # V51: already written for the person
+        return text
     keys = getattr(ex, 'fields', [])
     if keys or 'Settings not valid' in text:
         # Valid JSON of the wrong shape or wrong values (V26): name the settings, never the internal text.
@@ -473,11 +533,13 @@ def identity(instance, group, live=False, ctx=None):
 def request(ctx, instance, cmd, args, group, done, queued):
     """Send an operator request; wait briefly for the engine to apply it."""
     from .. import cli
+    from . import sessions
     running = engine_state(instance, ctx) != 'stopped'
     who = identity(instance, group, live=running, ctx=ctx)
     rid = None
     try:
         rid = cli.post(instance, cmd, who, args)
+        sessions.note_request(ctx, instance, cmd, args)
         if not running:
             ctx.write(queued)
             ctx.write('If it is refused then, the reason appears in the activity log: ork log')
@@ -506,9 +568,11 @@ def request(ctx, instance, cmd, args, group, done, queued):
 KEEP_WINDOW_OPEN = 'Keep this window open, or start Orkestrator from a normal Command Prompt.'
 
 
-def spawn_engine(ctx, command, log):
+def spawn_engine(ctx, command, log, session=None):
     options = {'cwd': str(ctx.engine), 'stdin': subprocess.DEVNULL, 'stdout': log, 'stderr': subprocess.STDOUT,
                'env': {**ctx.env, 'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8'}}
+    if session:
+        options['env'][SESSION_ENV] = session   # the options of this session are for this engine only (V10)
     if ctx.platform == 'win32':
         # Hidden console shared by git and the AI tools; survives closing this window.
         flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
@@ -548,7 +612,23 @@ def plan_problem(instance):
         return unreadable(f'{PLAN_FILE} is not a valid plan', ex)
     if not isinstance(data, dict) or not isinstance(data.get('tasks'), list):
         return f'{PLAN_FILE} must contain a group of settings between {{ and }} with a list of "tasks".'
+    return plan_mode_problem(instance, data)
+
+
+def plan_mode_problem(instance, plan):
+    """What to correct in the mode chosen by ``plan``, or None (V51). The text of the check is for the person."""
+    if not isinstance(plan, dict) or 'mode' not in plan:
+        return None
+    try:
+        modes.find(plan['mode'], instance)
+    except modes.ModeProblem as ex:
+        return f'{PLAN_FILE} has problems. {ex}'
     return None
+
+
+def installed_mode_problem(instance):
+    """The same for the plan already installed, which the engine reads at every start."""
+    return plan_mode_problem(instance, _read(instance / 'state' / 'plan' / 'current.json', {}))
 
 
 def tasks_to_approve(instance):
@@ -563,6 +643,9 @@ def tasks_to_approve(instance):
 def plan_errors(errors):
     """The plan problems found by the engine rules, in plain English: only the tasks they are about are
     named (the rules write their reasons for the technical log)."""
+    for error in errors:
+        if str(error).startswith('mode: '):     # V51: already written for the person
+            return f'{PLAN_FILE} has problems. {str(error)[6:]}'
     names = []
     for error in errors:
         match = re.match(r'([A-Za-z0-9][\w.-]*): ', str(error))
@@ -632,7 +715,8 @@ def start_problem(instance, approve, console):
         load_config(instance)
     except (ConfigError, OSError, UnicodeError, *STRUCTURE_ERRORS) as ex:
         return settings_problem(ex)
-    problem = state_problem(instance) or (plan_problem(instance) if approve else None)
+    problem = (state_problem(instance) or installed_mode_problem(instance)
+               or (plan_problem(instance) if approve else None))
     problem = problem or start_refusal(_tail(console, 20))
     if not problem and approve and not (instance / 'plan.json').exists():
         return f'{PLAN_FILE} is missing. {ADD_TASK}'
@@ -640,6 +724,11 @@ def start_problem(instance, approve, console):
 
 
 def cmd_start(a, ctx):
+    if getattr(a, 'resume', False):
+        from .sessions import resume
+        return resume(a, ctx)
+    from . import projects
+    projects.finish_moves(ctx)
     launched = []
     try:
         return _start(a, ctx, launched)
@@ -662,7 +751,40 @@ def cmd_start(a, ctx):
         return 0
 
 
+def open_log(ctx, instance):
+    """Open the activity window, or say how to follow the activity."""
+    opened, message = ctx.open_window(instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen,
+                                      env=ctx.env, python=ctx.python, engine=ctx.engine, sleep=ctx.sleep)
+    ctx.write(message, None if opened else 'WARN')
+    if opened:
+        ctx.write('If no window appears, follow the activity with: ork log')
+
+
+def open_progress(ctx, instance):
+    """Open the window of ``ork progress --watch``, or say how to see the progress (V13)."""
+    opened, message = platform_open.open_progress_window(
+        instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen, env=ctx.env, python=ctx.python,
+        engine=ctx.engine, sleep=ctx.sleep)
+    ctx.write(message, None if opened else 'WARN')
+
+
+def continue_work(ctx, instance):
+    """``ork --resume``: end a pause asked in the last session, with the same request as ``ork resume``."""
+    from .. import cli
+    from . import sessions
+    from .menu import queued
+    asked = [r.get('cmd') for r in queued(instance) if r.get('cmd') in ('pause', 'resume')]
+    paused = asked[-1] == 'pause' if asked else _read(instance / 'state' / 'service.json', {}).get('paused')
+    if paused:
+        cli.post(instance, 'resume', identity(instance, 'operator_roles', ctx=ctx), {})
+        sessions.note_request(ctx, instance, 'resume', {})
+        ctx.write('Work was paused: it continues now.')
+
+
 def _start(a, ctx, launched):
+    from . import sessions
+    options = sessions.check_options(a)
+    window = options.setdefault('log_window', True)
     instance = find_instance(a, ctx)
     # Stable: the wizard removes this file, while it holds it, when it replaces a project (V32).
     guard = acquire_stable(instance / 'state' / LAUNCHER_LOCK)
@@ -672,6 +794,7 @@ def _start(a, ctx, launched):
     # Until the engine holds its own use of the installation, this start holds one, so that an
     # installation, update or removal cannot begin in between (V20, X09).
     use = InstallationUse(ctx.engine, instance, 'ork start', env={})
+    session = None
     try:
         use.acquire()
     except InstallationBusy as ex:
@@ -690,7 +813,7 @@ def _start(a, ctx, launched):
             ctx.write(f'{NO_TASKS} {ADD_TASK}', 'WARN')
             return 0
         identity(instance, 'plan_approvers' if approve else 'operator_roles', ctx=ctx)
-        problem = plan_problem(instance) if approve else None
+        problem = installed_mode_problem(instance) or (plan_problem(instance) if approve else None)
         if problem:
             # The engine would only fail and retry: say why now, in plain English (V26, V4RC11-X05).
             raise Stop(f'Orkestrator was not started. {problem}', 1)
@@ -700,12 +823,22 @@ def _start(a, ctx, launched):
             ctx.write('The project plan will be approved and installed at the first start.')
         console = instance / 'logs' / 'engine-console.log'
         console.parent.mkdir(parents=True, exist_ok=True)
+        resuming = getattr(a, 'continue_work', False)
+        if sessions.settle(ctx, instance) and not resuming:     # ork --resume has already said it
+            ctx.write('The last session did not end normally (the computer was turned off, or the program was '
+                      'closed). The saved work is kept and continues.', 'WARN')
+        if resuming:
+            continue_work(ctx, instance)
+        session = sessions.begin(ctx, instance, options, getattr(a, 'typed', None) or ['start'])
+        only_now = ', '.join(f'{sessions.OPTION_TEXT[k]}: {options[k]}' for k in ('autonomy', 'authors') if k in options)
+        if only_now:
+            ctx.write(f'Only for this work session: {only_now}. The project settings stay as they are.')
         started = ctx.now()
         with open(console, 'ab') as log:
             log.write(f'--- {iso(started)} ork start ---\n'.encode('utf-8'))
             log.flush()
             try:
-                proc = spawn_engine(ctx, command, log)
+                proc = spawn_engine(ctx, command, log, session)
             except OSError as ex:
                 raise Stop(f'Orkestrator could not start ({computer_reason(ex)}). '
                            'Check your computer with: ork doctor', 1) from ex
@@ -725,6 +858,12 @@ def _start(a, ctx, launched):
             ctx.write('.', end='')
             ctx.sleep(0.5)
         ctx.write('')
+        if outcome == 'failed':
+            sessions.finish(ctx, instance, session, outcome='error')
+    except BaseException:
+        if session and not launched:
+            sessions.finish(ctx, instance, session, outcome='error')
+        raise
     finally:
         use.release()
         guard.release()
@@ -740,20 +879,21 @@ def _start(a, ctx, launched):
         ctx.write(f'Orkestrator is running in the background (process {proc.pid}).', 'OK')
     else:
         ctx.write(f'Orkestrator is still starting (process {proc.pid}). Check with: ork status', 'WARN')
-    if a.no_log_window:
-        ctx.write('Follow the activity with: ork log')
+    if window:
+        open_log(ctx, instance)
     else:
-        opened, message = ctx.open_window(instance, platform=ctx.platform, which=ctx.which, popen=ctx.popen,
-                                          env=ctx.env, python=ctx.python, engine=ctx.engine, sleep=ctx.sleep)
-        ctx.write(message, None if opened else 'WARN')
-        if opened:
-            ctx.write('If no window appears, follow the activity with: ork log')
+        ctx.write('Follow the activity with: ork log')
+    if getattr(a, 'progress_window', False):
+        open_progress(ctx, instance)
     ctx.write('Stop it with: ork stop')
     return 0
 
 
 def cmd_stop(a, ctx):
     from .. import cli
+    from . import projects, sessions
+    if getattr(a, 'all', False):
+        return projects.stop_all(a, ctx)
     instance = find_instance(a, ctx)
     if engine_state(instance, ctx) == 'stopped':
         others = others_running(instance, ctx)
@@ -764,6 +904,8 @@ def cmd_stop(a, ctx):
             ctx.write('Orkestrator is not running.')
         return 0
     rid = cli.post(instance, 'stop', identity(instance, 'operator_roles', live=True, ctx=ctx), {'now': a.now})
+    sessions.note_request(ctx, instance, 'stop', {'now': a.now})
+    projects.stopped_alone(ctx, instance)
     ctx.write('Stopping now. Unfinished work is kept for later.' if a.now
               else 'Stopping. Work in progress finishes first; this can take a while.')
     ctx.write('Waiting', end='')
@@ -771,6 +913,7 @@ def cmd_stop(a, ctx):
     try:
         while ctx.now() < end:
             if engine_state(instance, ctx) == 'stopped':
+                sessions.finish_current(ctx, instance)
                 ctx.write('')
                 ctx.write('Orkestrator stopped.', 'OK')
                 others = others_running(instance, ctx)
@@ -881,6 +1024,58 @@ def cmd_questions(a, ctx):
     return 0
 
 
+def approve_words(ap, waiting):
+    """What to type after ``ork approve``: the task, and the step when the task waits for more than one."""
+    same = [x for x in waiting if x['task'] == ap['task']]
+    if len(same) == 1:
+        return str(ap['task'])
+    if sum(x['stage'] == ap['stage'] for x in same) == 1:
+        return f"{ap['task']} --stage {ap['stage']}"
+    return f"{ap['id']} --task {ap['task']} --stage {ap['stage']}"
+
+
+def cmd_approvals(a, ctx):
+    """The approvals of menu choice 4, with the command that gives each one (V10)."""
+    from .menu import STAGES, approval_name, waiting_for_you
+    (_, waiting), (_, sent) = waiting_for_you(find_instance(a, ctx))
+    for ap in sent:
+        ctx.write(f'{approval_name(ap)}: sent. Orkestrator reads it when it runs.')
+    if not waiting:
+        ctx.write('No approvals are waiting for you.', 'OK')
+        return 0
+    ctx.write(f'{len(waiting)} approval(s) waiting for you:', 'QUESTION')
+    for ap in waiting:
+        ctx.write('')
+        ctx.write(approval_name(ap) + (f' "{ap["title"]}"' if ap.get('title') else ''), 'QUESTION')
+        ctx.write(f"   You are asked for {STAGES.get(ap['stage'], 'approval for the step ' + repr(ap['stage']))}.")
+        ctx.write(f'   Give it with: ork approve {approve_words(ap, waiting)}')
+    return 0
+
+
+def cmd_approve(a, ctx):
+    from .menu import Menu, waiting_for_you
+    if not a.approval:
+        raise Stop('Say which approval to give, for example: ork approve T01. See what is waiting with: ork approvals')
+    instance = find_instance(a, ctx)
+    (_, waiting), (_, sent) = waiting_for_you(instance)
+
+    def wanted(ap):
+        return (a.approval.casefold() in (str(ap['id']).casefold(), str(ap['task']).casefold())
+                and a.task in (None, ap['task']) and a.stage in (None, ap['stage']))
+    found = [ap for ap in waiting if wanted(ap)]
+    if not found:
+        if any(map(wanted, sent)):
+            ctx.write('This approval was already sent. Orkestrator reads it when it runs.')
+            return 0
+        raise Stop(f'No approval "{one_line(a.approval, 60)}" is waiting for you. See what is waiting with: '
+                   'ork approvals', 1)
+    if len(found) > 1:
+        raise Stop('More than one approval has this name. Type one of these: '
+                   + '; '.join(f'ork approve {approve_words(ap, waiting)}' for ap in found), 1)
+    # The same project, even if another one becomes the last used one now (V14).
+    return Menu(argparse.Namespace(instance=str(instance)), ctx).approve(found[0], ask=False, note=a.note)
+
+
 def find_question(items, typed):
     """The question with the number typed. ``q-3``, ``Q3`` and ``3`` are Q-003 (V48)."""
     exact = [q for q in items if q.get('id') == typed]
@@ -940,7 +1135,11 @@ def _show(ctx, line):
 
 
 def cmd_log(a, ctx):
+    from . import projects
+    if getattr(a, 'all', False):
+        return projects.log_all(a, ctx)
     instance = find_instance(a, ctx)
+    projects.window_title(ctx, project_name(instance))
     path = instance / 'logs' / 'activity.log'
     def identity_of(st):
         return (st.st_dev, st.st_ino)
@@ -1015,15 +1214,26 @@ def lines_backwards(f, end, block=65536):
         yield rest.decode('utf-8', 'replace').rstrip('\r')
 
 
+def mode_words(instance):
+    """The words of the mode in use, saved by the engine (V51)."""
+    words = _read(instance / 'state' / 'service.json', {}).get('mode')
+    return {'task': 'task', 'tasks': 'tasks', **(words if isinstance(words, dict) else {})}
+
+
+def capital(word):
+    return word[:1].upper() + word[1:]
+
+
 def last_error(instance):
     """Most recent ERROR line of the activity log since the last start (searched from the end), or None:
     an error from before the last start is over (V28, V4UX-12), and so is the error of a task that is now
     finished (V48)."""
     path = instance / 'logs' / 'activity.log'
     finished = {}
+    word = re.escape(capital(mode_words(instance)['task']))
 
     def over(line):
-        task = re.match(r'Task ([A-Za-z0-9][\w.-]*) ', (line.split(None, 4)[4:] or [''])[0])
+        task = re.match(rf'(?:Task|{word}) ([A-Za-z0-9][\w.-]*) ', (line.split(None, 4)[4:] or [''])[0])
         if not task:
             return False
         tid = task.group(1)
@@ -1079,7 +1289,68 @@ def approvals_line(approvals):
     return f'To do: {what}. Give {"it" if len(approvals) == 1 else "them"} with: ork menu, then choice 4'
 
 
+def limit_problems(instance, ctx):
+    """[(sentence, level)] for the AI services of a project that cannot be used now."""
+    problems = []
+    for sid, s in sorted(_read(instance / 'state' / 'services.json', {}).items()):
+        if not isinstance(s, dict) or s.get('status') in (None, 'AVAILABLE'):
+            continue
+        if s['status'] in ('WAITING_QUOTA', 'WAITING_RATE_LIMIT', 'TEMPORARILY_UNAVAILABLE'):
+            text = 'subscription limit reached' if s['status'] == 'WAITING_QUOTA' else 'temporarily unavailable'
+            when = s.get('next_attempt') or s.get('until')
+            name = f'AI {sid}'
+            if sid.startswith('network:'):
+                name, text = f'Online copy of the project "{sid[8:]}"', 'cannot be reached'
+            problems.append((f'{name}: {text}.' + (f' Next attempt at {_when(when, ctx)}.' if when else ''), 'WARN'))
+        else:
+            cause = re.search(r': (auth|credit|missing) \(', str(s.get('reason') or ''))
+            text = {'auth': 'not signed in', 'credit': 'its credit or subscription has ended',
+                    'missing': 'its program was not found'}.get(cause.group(1) if cause else '', 'needs your attention')
+            problems.append((f'AI {sid}: {text}. See: ork questions', 'ERROR'))
+    return problems + quota_lines(instance, ctx)
+
+
+def quota_lines(instance, ctx):
+    """[(sentence, level)] for the usage limits of the project (V15), as the engine saw them last."""
+    from ..core.quota_watch import state_lines
+    record = _read(instance / 'state' / 'service.json', {}).get('quota') or {}
+    return [(f'AI {label}: {text}.', level) for label, text, level in state_lines(record, ctx.now(), ctx.tz)]
+
+
+def balance_lines(instance):
+    """Who got the last work and why, while the work of a role is shared (V35)."""
+    from ..core.quota_policy import balance_lines as lines
+    return lines(_read(instance / 'state' / 'service.json', {}).get('balancing'))
+
+
+def review_lines(instance, tasks):
+    """[(sentence, level)], at most two: second reviews that were skipped and reviews after the merge to look at (V36)."""
+    skipped, later = [], []
+    for task in tasks:
+        state = _read(instance / 'state' / 'tasks' / f"{task.get('id')}.json", {}) if isinstance(task, dict) else {}
+        second, audits = state.get('second_review'), state.get('audits')
+        if isinstance(second, dict) and second.get('state') == 'skipped':
+            skipped.append((task['id'], str(second.get('reason') or 'reason not known')))
+        last = audits[-1] if isinstance(audits, list) and audits and isinstance(audits[-1], dict) else {}
+        if last and last.get('verdict') != 'APPROVED':
+            later.append(task['id'])
+
+    def names(ids):
+        return ', '.join(map(str, ids[:5])) + (f' and {len(ids) - 5} more' if len(ids) > 5 else '')
+    out = []
+    if skipped:
+        why = {reason for _, reason in skipped}
+        out.append((f'Second review skipped: {names([tid for tid, _ in skipped])}'
+                    + (f' ({one_line(why.pop(), 100)}).' if len(why) == 1 else '. See why with: ork report'), 'WARN'))
+    if later:
+        out.append((f'Not approved by a review after the merge: {names(later)}. See: ork report', 'WARN'))
+    return out
+
+
 def cmd_status(a, ctx):
+    from . import projects
+    if getattr(a, 'all', False):
+        return projects.status_all(a, ctx)
     instance = find_instance(a, ctx)
     svc = _read(instance / 'state' / 'service.json', {})
     state = engine_state(instance, ctx)
@@ -1113,7 +1384,7 @@ def cmd_status(a, ctx):
                else 'blocked' if status in BLOCKED else 'waiting')
         counts[key] += 1
     if plan:
-        ctx.write('Tasks: ' + ', '.join(f'{n} {k}' for k, n in counts.items()),
+        ctx.write(capital(mode_words(instance)['tasks']) + ': ' + ', '.join(f'{n} {k}' for k, n in counts.items()),
                   'ERROR' if counts['blocked'] else None)
     else:
         ready = tasks_to_approve(instance)
@@ -1133,23 +1404,13 @@ def cmd_status(a, ctx):
 
     # At most STATUS_LINES lines in all: beyond the room left, the AI services are grouped in one line.
     others = others_running(instance, ctx)
-    room = STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others)
-    problems = []
-    for sid, s in sorted(_read(instance / 'state' / 'services.json', {}).items()):
-        if not isinstance(s, dict) or s.get('status') in (None, 'AVAILABLE'):
-            continue
-        if s['status'] in ('WAITING_QUOTA', 'WAITING_RATE_LIMIT', 'TEMPORARILY_UNAVAILABLE'):
-            text = 'subscription limit reached' if s['status'] == 'WAITING_QUOTA' else 'temporarily unavailable'
-            when = s.get('next_attempt') or s.get('until')
-            name = f'AI {sid}'
-            if sid.startswith('network:'):
-                name, text = f'Online copy of the project "{sid[8:]}"', 'cannot be reached'
-            problems.append((f'{name}: {text}.' + (f' Next attempt at {_when(when, ctx)}.' if when else ''), 'WARN'))
-        else:
-            cause = re.search(r': (auth|credit|missing) \(', str(s.get('reason') or ''))
-            text = {'auth': 'not signed in', 'credit': 'its credit or subscription has ended',
-                    'missing': 'its program was not found'}.get(cause.group(1) if cause else '', 'needs your attention')
-            problems.append((f'AI {sid}: {text}. See: ork questions', 'ERROR'))
+    from .emails import status_line
+    emails = status_line(instance, _read(instance / 'project.json', {}))
+    shared = balance_lines(instance)
+    room = STATUS_LINES - 5 - bool(svc.get('safe_mode')) - bool(others) - bool(emails) - len(shared)
+    reviews = review_lines(instance, plan)[:max(0, room - 1)]
+    room = max(1, room - len(reviews))
+    problems = limit_problems(instance, ctx)
     if len(problems) > room:
         rest = problems[room - 1:]
         attention = any(level == 'ERROR' for _, level in rest)
@@ -1161,12 +1422,18 @@ def cmd_status(a, ctx):
         ctx.write(text, level)
     if not problems:
         ctx.write('AI limits: none reached')
+    for line in shared:
+        ctx.write(line)
+    for text, level in reviews:
+        ctx.write(text, level)
 
     error = (last_error(instance) or (problem and 'not enough free space on the disk, see the first line')
              or (sudden and 'the last run ended suddenly, see the first line'))
     ctx.write(f'Last error: {error}' if error else 'Last error: none', 'ERROR' if error else None)
+    if emails:
+        ctx.write(emails, 'WARN')
     if others:
-        ctx.write(others_note(others), 'WARN')
+        ctx.write(f'{others_note(others)}. {projects.SHARED_LIMITS} See them all with: ork status --all', 'WARN')
     return 0
 
 
@@ -1293,6 +1560,9 @@ def doctor_checks(ctx, instance=None, project_error=None):
         secrets = secret_env_names(ex)
         if secrets:
             yield 'ERROR', SECRET_ENV_PROBLEM.format(names=', '.join(secrets)), SECRET_ENV_FIX
+        if 'notifications.email.password' in getattr(ex, 'fields', ()):     # V53
+            yield 'ERROR', 'The password of the notification emails is written in the project settings.', \
+                'Remove it from there, then type: ork email setup (it is saved outside the project).'
         yield from doctor.disk_checks(ctx, instance)
         return
     yield 'OK', 'Project settings are valid', None
@@ -1311,6 +1581,8 @@ def doctor_checks(ctx, instance=None, project_error=None):
         if program and not _available(ctx, program):
             yield 'ERROR', f'The AI assistant "{aid}" needs the program "{program}", which was not found.', \
                 PROGRAM_FIX.get(program) or PROGRAM_FIX_DEFAULT.format(path=instance / 'project.json')
+    from . import emails
+    yield from emails.checks(ctx, instance, cfg.data)
     if (cfg.data.get('storage') or {}).get('mode', 'github') != 'github':
         return
     env = {**ctx.env, 'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never'}
@@ -1385,8 +1657,56 @@ Every command uses your default project; add --instance FOLDER to use another pr
 # Shown after HELP, whose exact text is also in the guides (docs/guide).
 HELP_UPDATES = """New versions of Orkestrator:
   ork update          Look for a new version and install it now (--check: only look)
-  ork settings        Show or change the automatic updates
-                      (--auto-update on|off --update-channel stable|preview)
+  ork settings --auto-update on|off --update-channel stable|preview
+                      Change the automatic updates
+Without questions, for example in a script:
+  ork settings        Show the settings of the project. Change them with: --autonomy LEVEL --authors N
+                      --author ASSISTANT --reviewer ASSISTANT --validation "COMMAND"
+  ork start --autonomy LEVEL --authors N
+                      The same, but only for this work session
+  ork task add --title "..." --description "..." --criteria "..."
+                      Add a task (also --paths and --priority; repeat --criteria for more points)
+  ork approvals       Show the approvals waiting for you    ork approve T01    Give one
+Work sessions (docs/V4-V10.md):
+  ork --resume        Continue the last session, with the same options (also: ork start --resume)
+  ork history         Show the last sessions and what you did (--session ID, --last N, --since 2026-12-31,
+                      --grep TEXT)
+AI assistants and usage limits (docs/V4-V15.md):
+  ork agents          Show the assistants, what each one does and how much of its quota is used
+  ork agents set --author ASSISTANT --reviewer ASSISTANT
+                      Change who writes and who checks (also --author-fallback, --reviewer-fallback: who takes
+                      over at the usage limit)
+  ork agents add      Add an assistant for a program found on this computer
+  ork settings --warn-at 50,75 --stop-at 90
+                      When to warn about the quota, and when to start no new work (off: never)
+  ork settings --authors-pool codex,claude --balancing on
+                      Share the work between several assistants, according to the quota that each one has
+                      left (also --reviewers-pool; docs/V4-V35.md)
+A second review by another AI (docs/V4-V36.md):
+  ork settings --second-review always
+                      Merge only what another AI approves too (also when_same_llm, sampled, on_demand, off;
+                      --second-reviewer ASSISTANT, --second-percent N, --second-on-quota wait|skip)
+  ork review again T1 --with ASSISTANT
+                      One more review of the task T1. After the merge it is only an opinion: nothing is undone
+Notifications by email (docs/V4-V53.md):
+  ork email           Show the settings (setup: set them, step by step; test: send a test email;
+                      on, off: turn the emails on or off)
+Work done outside Orkestrator, by people or other tools (docs/V4-V52.md):
+  ork task deliver T1 Take the new version from the branch of the task T1, then check and review it
+                      (--show: show the versions already taken and the last review)
+How the whole project is going (docs/V4-V13.md):
+  ork progress        Every task, the questions and the limits on one screen, with the time still needed
+                      (--watch: keep it updated, for a second window; --interval N: every N seconds)
+  ork start --progress-window
+                      Open that view in a new window when the work starts
+  ork report          Save a report of the plan, point by point (--format md|html, --out FILE, --open)
+Several projects, also at the same time (docs/V4-V14.md):
+  ork projects        Show your projects (--remove NAME: take one off the list, its files stay)
+  ork status --all    What is happening in every project    ork log --all     The activity of all of them
+  ork stop --all      Stop every project; ork --resume continues all the projects that were working
+  ork progress --all  The same view for every project   ork report --all  One report with all of them
+  ork COMMAND --project NAME
+                      Use this project. Without it: the one of the present folder, else the last one used
 More about one command: ork COMMAND --help, for example: ork start --help"""
 
 # One line for each command, in "ork COMMAND --help".
@@ -1396,6 +1716,8 @@ ABOUT = {
     'pause': 'Pause new work. The work that is already running ends normally.',
     'resume': 'Continue the work after a pause.',
     'status': 'Show what is happening in your project.',
+    'progress': 'Show the whole project on one screen: every task, what waits for you, the limits and the time still needed.',
+    'report': 'Save a report of the plan, point by point, to read or to share.',
     'log': 'Follow the activity of your project in this window. Ctrl+C closes it; the work goes on.',
     'questions': 'Show the questions and the approvals that are waiting for you.',
     'answer': 'Answer a question of your project, for example: ork answer Q-007 "Yes, go ahead"',
@@ -1404,9 +1726,36 @@ ABOUT = {
     'help': 'Show all the commands.',
     'menu': 'Open the menu with numbered choices.',
     'new-project': 'Create a new project, step by step. With --name nothing is asked.',
-    'task': 'Describe a new task, step by step, and add it to the plan.',
+    'task': 'Describe a new task, step by step or with the options, and add it to the plan (add), or take the new '
+            'version of a task done outside Orkestrator (deliver).',
     'update': 'Look for a new version of Orkestrator and install it now.',
-    'settings': 'Show or change the automatic updates.',
+    'settings': 'Show or change the settings of your project and the automatic updates.',
+    'review': 'Ask another AI assistant to review a task again. Before the merge its approval is needed too; after the '
+              'merge it is only an opinion: nothing is undone.',
+    'approvals': 'Show the approvals that are waiting for you.',
+    'approve': 'Give an approval that is waiting for you, without other questions.',
+    'history': 'Show the last work sessions: when they began and ended, their options and what you did.',
+    'projects': 'Show your projects, take one off the list, or move their files out of the program folder.',
+    'agents': 'Show the AI assistants, what each one does and how much of its quota is used; change who does what, or '
+              'add one.',
+    'email': 'Receive an email when something happens in your project: set it up, try it, turn it on or off.',
+}
+
+# One example for each command, in "ork COMMAND --help" (V10).
+EXAMPLES = {
+    'start': 'ork start --autonomy supervised --authors 2', 'stop': 'ork stop --now', 'pause': 'ork pause',
+    'resume': 'ork resume', 'status': 'ork status', 'log': 'ork log --lines 50', 'questions': 'ork questions',
+    'answer': 'ork answer Q-007 "Yes, go ahead"', 'approvals': 'ork approvals', 'approve': 'ork approve T01',
+    'doctor': 'ork doctor', 'version': 'ork version', 'help': 'ork help', 'menu': 'ork menu',
+    'new-project': 'ork new-project --name "My app" --storage local --autonomy balanced --yes',
+    'task': 'ork task add --title "Monthly report" --description "Print the monthly report" '
+            '--criteria "The report opens without errors" --paths src/ --priority P1',
+    'update': 'ork update --check',
+    'settings': 'ork settings --autonomy balanced --authors 2 --validation "python -m pytest"',
+    'history': 'ork history --last 3 --grep approved', 'email': 'ork email test',
+    'projects': 'ork projects --remove my-app',
+    'progress': 'ork progress --watch --interval 10', 'report': 'ork report --format html --open',
+    'agents': 'ork agents set --author claude --reviewer codex', 'review': 'ork review again T1 --with claude',
 }
 
 
@@ -1422,16 +1771,8 @@ def cmd_help(a, ctx):
     return 0
 
 
-def not_available(feature):
-    def command(a, ctx):
-        ctx.write(f'{feature} is not in this version: it will be available in 4.0 rc2. '
-                  'See the available commands with: ork help', 'WARN')
-        return 2
-    return command
-
-
 def unknown_command(name, ctx):
-    close = difflib.get_close_matches(name.lower(), [*COMMANDS, *LATER], 1)
+    close = difflib.get_close_matches(name.lower(), COMMANDS, 1)
     hint = f' Did you mean: ork {close[0]}?' if close else ''
     ctx.write(f'"{name}" is not an Orkestrator command.{hint} See: ork help', 'ERROR', err=True)
     return 2
@@ -1442,11 +1783,102 @@ def cmd_menu(a, ctx):
     return run_menu(a, ctx)
 
 
+def show_deliveries(ctx, instance, task):
+    """The versions taken for an outside task and the last review, for the person who does the work (V52)."""
+    state = _read(instance / 'state' / 'tasks' / f"{task['id']}.json", {})
+    ctx.write(f"Task {task['id']} \"{task.get('title') or ''}\", work done on the branch {source_branch(task)}")
+    versions = [d for d in [*(state.get('deliveries') or []), state.get('delivery')] if isinstance(d, dict)]
+    if not versions:
+        ctx.write('No version was taken yet.')
+    for d in versions:
+        ctx.write(f"  {d.get('n')}. {d.get('sha')} from {d.get('branch')}, taken {_when(d.get('at'), ctx)}: "
+                  f"{d.get('result') or 'not finished yet'}")
+    report = next((d['report'] for d in reversed(versions) if d.get('report')), None)
+    if report:
+        ctx.write('')
+        ctx.write(f'Last review ({report}):')
+        try:
+            ctx.write(Path(report).read_text(encoding='utf-8'))
+        except (OSError, UnicodeError):
+            ctx.write('This file cannot be read.', 'WARN')
+    return 0
+
+
+def cmd_deliver(a, ctx):
+    instance = find_instance(a, ctx)
+    if not a.task:
+        raise Stop('Write the number of the task, for example: ork task deliver T1')
+    tasks = [t for t in _read(instance / 'state' / 'plan' / 'current.json', {}).get('tasks') or [] if isinstance(t, dict)]
+    task = next((t for t in tasks if str(t.get('id')).casefold() == a.task.casefold()), None)
+    if task is None:
+        raise Stop(f'The task {a.task} is not in the plan in use.', 1)
+    if not is_external(task):
+        raise Stop(f'The task {task["id"]} is done by the AI, not outside Orkestrator: there is no version to take.', 1)
+    if a.show:
+        return show_deliveries(ctx, instance, task)
+    return request(ctx, instance, 'task-deliver', {'task': task['id']}, 'operator_roles',
+                   f'The present version of the branch {source_branch(task)} will be taken, checked and reviewed.',
+                   'Orkestrator is not running. The version will be taken when it starts.')
+
+
+def cmd_review(a, ctx):
+    """``ork review again TASK --with ASSISTANT`` (V36)."""
+    from .agents import _load
+    instance = find_instance(a, ctx)
+    if not a.task:
+        raise Stop('Write the number of the task, for example: ork review again T1')
+    tasks = [t for t in _read(instance / 'state' / 'plan' / 'current.json', {}).get('tasks') or [] if isinstance(t, dict)]
+    task = next((t for t in tasks if str(t.get('id')).casefold() == a.task.casefold()), None)
+    if task is None:
+        raise Stop(f'The task {a.task} is not in the plan in use.', 1)
+    state, cfg = _read(instance / 'state' / 'tasks' / f"{task['id']}.json", {}), _load(instance)
+    if not state.get('started'):
+        raise Stop(f"The task {task['id']} has not started yet: there is nothing to review.", 1)
+    merged = state.get('status') == 'DONE'
+    agent = _another_reviewer(cfg, task, state, a.agent, merged)
+    if merged:
+        done = (f"{agent} will review the task {task['id']} as it was merged. Nothing is undone. See the result with: "
+                'ork report')
+    else:
+        done = f"{agent} must approve the task {task['id']} too before it is merged."
+    return request(ctx, instance, 'review-again', {'task': task['id'], 'agent': agent}, 'operator_roles', done,
+                   'Orkestrator is not running. The review will be done when it starts.')
+
+
+def _another_reviewer(cfg, task, state, typed, merged):
+    """The assistant for one more review: the one typed (its name or its program), else the one of the settings, else any
+    that can do it. The engine checks it again."""
+    from .settings import program_of
+    author = None if is_external(task) else cfg.provider(state.get('developed_by') or cfg.role_agent('author'))
+    first = state.get('reviewed_by') or cfg.role_agent('reviewer')
+    able = [aid for aid, agent in cfg.agents.items() if 'review' in agent['capabilities'] and cfg.provider(aid) != author
+            and (merged or aid != first) and typed in (None, aid, program_of(agent))]
+    able.sort(key=lambda aid: (aid != typed, aid != cfg.second_review.agent, aid == first))
+    if able:
+        return able[0]
+    if typed:
+        raise Stop(f'"{typed}" cannot review this task again. ' + ANOTHER_AI.format('' if merged else ', and not the first reviewer'), 1)
+    raise Stop('No assistant of this project can review this task again. '
+               + ANOTHER_AI.format('' if merged else ', and not the first reviewer'), 1)
+
+
+ANOTHER_AI = ('It must be another AI than the author{}. See the assistants with: ork agents. Add one with: ork agents add '
+              'PROGRAM --role reviewer')
+
+
+TASK_OPTIONS = ('title', 'description', 'criteria', 'paths', 'priority', 'repository', 'branch')
+
+
 def cmd_task(a, ctx):
-    """``ork task add``: the same steps as menu choice 6."""
+    """``ork task add``: the same steps as menu choice 6. ``ork task deliver``: see ``cmd_deliver``."""
+    if a.action == 'deliver':
+        return cmd_deliver(a, ctx)
+    if a.task or a.show:
+        raise Stop('To add a task type only: ork task add')
     from .menu import Menu
+    given = any(getattr(a, name, None) is not None for name in TASK_OPTIONS)
     try:
-        return Menu(a, ctx).do_new_task()
+        return Menu(a, ctx).do_new_task(a if given else None)
     except EOFError:  # closed window or end of a script, before the confirmation
         ctx.write('No more answers were given. Nothing was saved.', 'WARN')
         return 1
@@ -1458,7 +1890,37 @@ def cmd_update(a, ctx):
 
 
 def cmd_settings(a, ctx):
-    from .updates import cmd_settings as run
+    from .settings import cmd_settings as run
+    return run(a, ctx)
+
+
+def cmd_agents(a, ctx):
+    from .agents import cmd_agents as run
+    return run(a, ctx)
+
+
+def cmd_history(a, ctx):
+    from .sessions import cmd_history as run
+    return run(a, ctx)
+
+
+def cmd_email(a, ctx):
+    from .emails import cmd_email as run
+    return run(a, ctx)
+
+
+def cmd_projects(a, ctx):
+    from .projects import cmd_projects as run
+    return run(a, ctx)
+
+
+def cmd_progress(a, ctx):
+    from .progress import cmd_progress as run
+    return run(a, ctx)
+
+
+def cmd_report(a, ctx):
+    from .progress import cmd_report as run
     return run(a, ctx)
 
 
@@ -1472,10 +1934,11 @@ COMMANDS = {
     'log': cmd_log, 'questions': cmd_questions, 'answer': cmd_answer, 'doctor': cmd_doctor,
     'version': cmd_version, 'help': cmd_help,
     'menu': cmd_menu, 'new-project': cmd_new_project, 'task': cmd_task,
-    'update': cmd_update, 'settings': cmd_settings,
+    'update': cmd_update, 'settings': cmd_settings, 'email': cmd_email,
+    'approvals': cmd_approvals, 'approve': cmd_approve, 'history': cmd_history,
+    'projects': cmd_projects, 'progress': cmd_progress, 'report': cmd_report, 'agents': cmd_agents,
+    'review': cmd_review,
 }
-# Planned for 4.0 rc2: they are recognised, so the answer is clear (V40).
-LATER = {'progress': not_available('"ork progress"'), 'report': not_available('"ork report"')}
 DEFAULT_COMMAND = 'help'    # ork alone when nobody is typing (scripts, pipes)
 INTERACTIVE_COMMAND = 'menu'
 
@@ -1491,42 +1954,109 @@ class CommandHelp(argparse.Action):
 
 def parser():
     p = argparse.ArgumentParser(prog='ork', description='Orkestrator simple commands.', add_help=False)
-    p.add_argument('--instance', metavar='FOLDER', help='project folder (default: your default project)')
+    p.add_argument('--instance', metavar='FOLDER', help='project folder (without it: the present one, else the last used)')
+    p.add_argument('--project', metavar='NAME', help='name of the project, as shown by: ork projects')
     p.add_argument('-h', '--help', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--version', action='store_true', help=argparse.SUPPRESS)
-    p.add_argument('--resume', action='store_true', help=argparse.SUPPRESS)     # planned for 4.0 rc2
+    p.add_argument('--resume', action='store_true', help=argparse.SUPPRESS)     # see with_command
     sub = p.add_subparsers(dest='cmd', metavar='COMMAND')
 
     def add(name):
-        sp = sub.add_parser(name, add_help=False, description=ABOUT[name])
+        sp = sub.add_parser(name, add_help=False, description=ABOUT[name], epilog=f'Example: {EXAMPLES[name]}')
         sp.add_argument('-h', '--help', action=CommandHelp, nargs=0, default=argparse.SUPPRESS,
                         help='show this help')
         sp.add_argument('--instance', metavar='FOLDER', default=argparse.SUPPRESS,
-                        help='project folder (without it: your default project)')
+                        help='project folder (without it: the present one, else the last used)')
+        if name not in ('new-project', 'projects'):     # there a name is something else
+            sp.add_argument('--project', metavar='NAME', default=argparse.SUPPRESS,
+                            help='name of the project, as shown by: ork projects')
         return sp
 
+    def every(sp, text):
+        sp.add_argument('--all', action='store_true', help=text)
+
     sp = add('start')
-    sp.add_argument('--no-log-window', action='store_true', help='do not open the activity window')
+    window = sp.add_mutually_exclusive_group()
+    window.add_argument('--no-log-window', action='store_true', help='do not open the activity window')
+    window.add_argument('--log-window', action='store_true',
+                        help='open it: for --resume, when the last session did not')
+    sp.add_argument('--progress-window', action='store_true',
+                    help='also open a window with the progress of the whole project, which keeps itself updated')
     sp.add_argument('--approve-plan', action='store_true',
                     help='approve and install the present plan file (plan.json), also if a plan is already in use')
-    sp.add_argument('--resume', nargs='?', const=True, help=argparse.SUPPRESS)  # planned for 4.0 rc2
+    from .settings import add_options as add_settings
+    from .wizard import SameOption, add_options
+    sp.add_argument('--autonomy', choices=AUTONOMY_LEVELS,
+                    help='how often your permission is asked, only for this work session')
+    sp.add_argument('--authors', '--coders', action=SameOption, type=int, metavar='N',
+                    help='how many tasks can be written at the same time, 1 to 3, only for this work session')
+    sp.add_argument('--resume', action='store_true',
+                    help='continue the last work session with its options; the options given here come first')
     sp = add('stop')
     sp.add_argument('--now', action='store_true', help='stop immediately; the work done so far is kept')
     sp.add_argument('--wait', type=float, default=600, metavar='SECONDS',
                     help='how long to wait for the end of the current work (without it: 600)')
-    for name in ('pause', 'resume', 'status', 'questions', 'doctor', 'version', 'help', 'menu'):
+    every(sp, 'stop every project that is running')
+    every(add('status'), 'show every project in one line')
+    sp = add('progress')
+    sp.add_argument('--watch', action='store_true', help='keep it updated until Ctrl+C, for example in a second window')
+    sp.add_argument('--interval', type=int, metavar='N', help='with --watch: update every N seconds (without it: 5)')
+    every(sp, 'every project, one after the other')
+    sp = add('report')
+    sp.add_argument('--format', choices=('md', 'html'),
+                    help='md: text for GitHub and editors (used without this option); html: a page for the browser')
+    sp.add_argument('--out', metavar='FILE',
+                    help="where to save it (without it: a new file in the folder reports of Orkestrator's files)")
+    sp.add_argument('--open', action='store_true', help='open it when it is ready')
+    every(sp, 'one report with a section for every project')
+    from .projects import add_options as add_projects
+    add_projects(add('projects'))
+    for name in ('pause', 'resume', 'questions', 'approvals', 'doctor', 'version', 'help', 'menu'):
         add(name)
     add('update').add_argument('--check', action='store_true', help='only look for a new version')
-    sp = add('settings')
-    sp.add_argument('--auto-update', choices=('on', 'off'), help='install the new versions automatically, or not')
-    sp.add_argument('--update-channel', choices=('stable', 'preview'),
-                    help='which versions: only finished ones, or also previews')
-    from .wizard import add_options
+    add_settings(add('settings'))
+    from .agents import add_options as add_agents
+    add_agents(add('agents'))
+    sp = add('approve')
+    sp.add_argument('approval', metavar='ID', nargs='?', help='task, or name of the approval, as shown by: ork approvals')
+    sp.add_argument('--task', help='only the approval of this task')
+    sp.add_argument('--stage', help='only the approval for this step: start or integrate')
+    sp.add_argument('--note', default='', help='a note to keep with the approval')
+    sp.add_argument('--yes', action='store_true', help='accepted for scripts: this command never asks')
+    sp = add('history')
+    sp.add_argument('--session', metavar='ID', help='only this session')
+    sp.add_argument('--last', type=int, metavar='N', help='only the last N sessions (without options: 10)')
+    sp.add_argument('--since', metavar='YYYY-MM-DD', help='only from this day')
+    sp.add_argument('--grep', metavar='TEXT', help='only the lines with this text')
+    from . import emails
+    emails.add_options(add('email'))
     add_options(add('new-project'))
-    add('task').add_argument('action', nargs='?', choices=('add',), default='add', help='add a task')
+    sp = add('review')
+    sp.add_argument('action', nargs='?', choices=('again',), default='again', help='again: ask for one more review')
+    sp.add_argument('task', nargs='?', metavar='TASK', help='number of the task, for example T1')
+    sp.add_argument('--with', dest='agent', metavar='ASSISTANT',
+                    help='who reviews: a name shown by ork agents, codex or claude; not the same AI as the author (without it: '
+                         'the second reviewer of the settings)')
+    sp = add('task')
+    sp.add_argument('action', nargs='?', choices=('add', 'deliver'), default='add',
+                    help='add: describe a new task; deliver: take the new version of work done outside')
+    sp.add_argument('task', nargs='?', metavar='TASK', help='number of the task, only for deliver')
+    sp.add_argument('--show', action='store_true',
+                    help='only for deliver: show the versions taken and the last review')
+    sp.add_argument('--title', help='add: a few words that name the task; with it nothing is asked')
+    sp.add_argument('--description', help='add: what should be done, in plain words')
+    sp.add_argument('--criteria', action='append', metavar='TEXT',
+                    help='add: how you will know it is done (repeat it for more points)')
+    sp.add_argument('--paths', action='append', nargs='+', metavar='PATH',
+                    help='add: files or folders that may be changed (without it: the whole project)')
+    sp.add_argument('--priority', help='add: how urgent it is, for example P1 (without it: the middle one)')
+    sp.add_argument('--repository', help='add: part of the project, when there is more than one')
+    sp.add_argument('--branch', help='add: where the finished work goes, when there is more than one place')
+    sp.add_argument('--yes', action='store_true', help='add: confirm that the approvals given are asked again')
     sp = add('log')
     sp.add_argument('--lines', type=int, default=20, metavar='N', help='lines shown first (without it: 20)')
     sp.add_argument('--no-follow', action='store_true', help='show the last lines and end')
+    every(sp, 'the activity of every project, with its name in front of each line')
     sp = add('answer')
     sp.add_argument('question', help='number of the question, for example Q-007')
     sp.add_argument('text', nargs='?', help='your answer, in quotes')
@@ -1538,19 +2068,26 @@ def typed_command(argv):
     """The word typed as the command, or None (only options, or an option this parser explains itself)."""
     words = iter(argv)
     for word in words:
-        if word == '--instance':
+        if word in ('--instance', '--project', '--autonomy', '--authors', '--coders'):   # options of ork --resume too
             next(words, None)
         elif not word.startswith('-'):
             return word
     return None
 
 
+def with_command(argv):
+    """``ork --resume ...`` is ``ork start --resume ...``."""
+    argv = list(argv)
+    if '--resume' not in argv or typed_command(argv[:argv.index('--resume')]) is not None:
+        return argv
+    return ['start', *argv]
+
+
 def main(argv=None, ctx=None):
     ctx = ctx or System()
-    argv = list(sys.argv[1:] if argv is None else argv)
+    given = list(sys.argv[1:] if argv is None else argv)
+    argv = with_command(given)
     typed = typed_command(argv)
-    if typed in LATER:
-        return LATER[typed](None, ctx)
     if typed is not None and typed not in COMMANDS:
         return unknown_command(typed, ctx)
     try:
@@ -1558,12 +2095,11 @@ def main(argv=None, ctx=None):
     except HelpWanted as ex:
         ctx.write(str(ex))
         return 0
+    a.typed = given         # for the history
     if a.help:
         name = 'help'
     elif a.version:
         name = 'version'
-    elif a.resume:
-        return not_available('"--resume"')(a, ctx)
     elif a.cmd:
         name = a.cmd
     else:

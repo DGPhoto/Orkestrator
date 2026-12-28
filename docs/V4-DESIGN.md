@@ -131,12 +131,12 @@ dell'operatore, prevale sulla prima stesura; dettagli in `docs/V4-V06.md`):
    Repository vuoto: alla conferma finale la procedura crea il primo commit (file di una cartella
    indicata dall'utente, con le esclusioni della V05, o un README minimo) e lo pubblica su `main`;
 3. **agenti AI**: rileva `claude` e `codex` sul PATH e lo stato del login senza richieste a pagamento
-   (solo `--version` e `codex login status`); chiede quale fa il **coder** e quale il **reviewer**
-   (predefinito: coder ChatGPT/Codex, reviewer Claude). Con una sola CLI, o la stessa scelta per
-   entrambi, due agenti distinti (es. `claude-coder` e `claude-reviewer`): la regola
-   "coder ≠ reviewer" resta rispettata. Nessun agente: spiega come installarne uno ed esce senza
+   (solo `--version` e `codex login status`); chiede quale fa l'**author** (D16, V50: fino alla rc1 `coder`, ancora accettato) e quale il **reviewer**
+   (predefinito: author ChatGPT/Codex, reviewer Claude). Con una sola CLI, o la stessa scelta per
+   entrambi, due agenti distinti (es. `claude-author` e `claude-reviewer`): la regola
+   "author ≠ reviewer" resta rispettata. Nessun agente: spiega come installarne uno ed esce senza
    errori, prima di qualsiasi altra domanda;
-4. **numero di coder in parallelo** (`workers.development`, 1–3, predefinito 1), con l'avviso che più
+4. **numero di author in parallelo** (`workers.development`, 1–3, predefinito 1), con l'avviso che più
    agenti consumano più in fretta l'abbonamento; il reviewer resta uno;
 5. **livello di autonomia**, nuovo campo `autonomy` di `project.json` (predefinito `balanced`;
    assenza del campo = comportamento 3.x):
@@ -155,7 +155,7 @@ dell'operatore, prevale sulla prima stesura; dettagli in `docs/V4-V06.md`):
    (con `ast`, equivalente a `compileall` senza lasciare `__pycache__` nel progetto), o un comando proprio.
 Nulla viene scritto prima della conferma finale, salvo il repository GitHub creato su richiesta esplicita.
 Crea la cartella dell'istanza (in `<cartella motore>/instances/<nome>` o `--instance-dir`),
-`project.json`, `plan.json` vuoto, i template di istruzioni coder/reviewer in inglese, imposta
+`project.json`, `plan.json` vuoto, i template di istruzioni author/reviewer in inglese, imposta
 l'istanza come predefinita. Ogni file generato passa la validazione di configurazione esistente.
 Rifiuta di sovrascrivere un'istanza esistente senza conferma e non tocca mai un'istanza in esecuzione.
 Con conferma sposta **tutto** il contenuto dell'istanza (impostazioni, piano, template e stato del
@@ -165,6 +165,13 @@ Si sostituisce solo un'istanza Orkestrator (cartella con `project.json`): ogni a
 vuota è rifiutata anche con `--yes` e non viene toccata; una cartella che è o contiene la cartella
 del motore o quella delle impostazioni è sempre rifiutata. Subito prima di scrivere la procedura
 ricontrolla che l'istanza sia ancora un'istanza Orkestrator e ancora ferma.
+
+### Modalità di lavoro (V51, D17/D18)
+Una **modalità** è una cartella con `mode.json` e un file di istruzioni per ruolo: solo istruzioni, skill e vocabolario.
+Passi, controlli, review, integrazione e regole di sicurezza restano al motore. Incluse: Coding (predefinita, stessi
+prompt della rc1) e Writing. Il progetto sceglie nome e versione in `project.json` o `plan.json` e conserva la copia
+accettata in `state/modes/`. La modalità non cambia mentre un task è iniziato e non ancora integrato. Formato
+ed esempio in `docs/V4-V51.md`.
 
 ### Installazione (V07)
 - L'utente scarica lo zip della release da GitHub, lo estrae, e fa doppio clic su

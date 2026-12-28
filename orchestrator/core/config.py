@@ -4,14 +4,20 @@ Le credenziali non stanno nella configurazione: solo nomi di variabili d'ambient
 di autenticazione già configurate dagli strumenti (es. `env.set_from_env`).
 """
 import copy
+import dataclasses
 import json
 import math
+import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 from .util import OrchestratorError, safe_name
+from . import email_notify, external, modes, quota_policy
 from . import storage as _storage
 from .plan import AUTONOMY_LEVELS
+from .questions import assistant
+from .roles import AUTHOR, EARLIER_AUTHOR, ROLE_NAMES, canonical_keys, canonical_role, two_names
 from .procs import secret_like_name
 
 # Marker read by `ork doctor` (V33): the reason a name is refused in env.set.
@@ -75,7 +81,14 @@ class ReloadBlocked(ConfigError):
     file): they are checked again without a new edit (V12)."""
 
 
-ROLE_NAMES = ('coder', 'reviewer')
+class ModeNotUsable(ReloadBlocked):
+    """The mode chosen in project.json or in the plan cannot be used (V51). The text is for the person."""
+
+    def __init__(self, reason):
+        super().__init__(str(reason), ['mode: '])
+        self.summary = f'The new settings were not applied; the previous ones remain in use. {reason}'
+
+
 VERDICTS = ('APPROVED', 'CHANGES_REQUIRED', 'VERIFICATION_PENDING', 'STOP')
 
 DEFAULTS = {
@@ -96,13 +109,14 @@ DEFAULTS = {
                    'plan_approvers': ['operator'], 'operator_roles': ['operator']},
     'logging': {'max_bytes': 10 * 1024 * 1024, 'keep_archives': None, 'level': 'INFO'},
     'notifications': {'command': None, 'events': ['question', 'service_requires_human', 'safe_mode',
-                                                   'plan_complete', 'budget']},
+                                                   'plan_complete', 'budget', 'quota']},
     'monitoring': {'loop_seconds': 5, 'report_every_seconds': 15},
     'scheduling': {'step_order': ['integrate', 'review', 'publish', 'develop']},
 }
 
 ROOT_FIELD = 'project.json'
-SETTINGS_GROUPS = (*DEFAULTS, 'project', 'repositories', 'agents', 'roles', 'storage', 'autonomy')
+SETTINGS_GROUPS = (*DEFAULTS, 'project', 'repositories', 'agents', 'roles', 'storage', 'autonomy', 'mode',
+                   'quota')
 
 AGENT_DEFAULTS = {
     'adapter': 'command', 'command': [], 'model': None, 'model_args': ['--model', '{model}'],
@@ -111,6 +125,25 @@ AGENT_DEFAULTS = {
     'quota': {'backoff_seconds': [900, 1800, 3600, 7200], 'alarm_after_hours': 6},
     'error_patterns': {}, 'cost_limit_usd': None, 'workdir': 'task', 'structured_output': 'auto',
 }
+
+# V15: agent that takes a role while the one in charge is at its usage limit (optional).
+FALLBACKS = {AUTHOR: 'author_fallback', 'reviewer': 'reviewer_fallback'}
+EARLIER_FALLBACK = 'coder_fallback'
+LIMIT_FIELDS = ('warn_at_percent', 'stop_at_percent')      # in the section quota, and in agents.<name>.quota
+BALANCING = ('on', 'off')   # V35: quota.balancing
+# V36: review.second_mode, review.second_on_quota and the part of the tasks for "sampled".
+SECOND_OFF, SECOND_ALWAYS, SECOND_SAME, SECOND_SAMPLED, SECOND_ON_DEMAND = SECOND_MODES = (
+    'off', 'always', 'when_same_llm', 'sampled', 'on_demand')
+SECOND_ON_QUOTA = ('wait', 'skip')
+SECOND_PERCENT = 25
+
+
+class SecondReview(NamedTuple):
+    """The second review of the settings (V36). ``agent`` is None when nobody was chosen."""
+    mode: str
+    agent: str
+    percent: float
+    on_quota: str
 
 _ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
 
@@ -123,6 +156,23 @@ def _merge(base, over):
         else:
             out[k] = copy.deepcopy(v)
     return out
+
+
+def split_pools(roles):
+    """(roles with one agent each, {role: (agents,)}, problems) (V35). A role can have a list of agents: the first one
+    has the role, the others share its work while quota.balancing is on."""
+    out, pools, errors = dict(roles), {}, []
+    for role in ROLE_NAMES:
+        given = out.get(role)
+        if isinstance(given, list):
+            names = [aid for aid in given if isinstance(aid, str) and aid]
+            if not given or names != given or len(set(names)) != len(names):
+                errors.append(f'roles.{role}: the name of an agent, or a list of different names')
+            out[role] = names[0] if names else None
+            pools[role] = tuple(dict.fromkeys(names))
+        else:
+            pools[role] = (given,) if isinstance(given, str) and given else ()
+    return out, pools, errors
 
 
 def _valid_command(command):
@@ -216,6 +266,8 @@ def _validate_quota(path, quota, errors):
     delays = quota['backoff_seconds']
     if not isinstance(delays, list) or not all(map(_positive, delays)):
         errors.append(f'{path}.backoff_seconds: a list of positive numbers')
+    _, wrong = quota_policy.parse_settings({k: quota[k] for k in LIMIT_FIELDS if k in quota})
+    errors.extend(path + text.removeprefix('quota') for text in wrong)
 
 
 class ProjectConfig:
@@ -223,6 +275,13 @@ class ProjectConfig:
         self.raw = data
         self.root = Path(root)
         self.data = _merge(DEFAULTS, data)
+        # V50: `coder` is read as `author`; the file and `raw` stay as they are.
+        roles, self.two_authors = canonical_keys(self.data.get('roles'))
+        roles, self.two_fallbacks = canonical_keys(roles, FALLBACKS[AUTHOR], EARLIER_FALLBACK)
+        self.pools, self.pool_problems = {role: () for role in ROLE_NAMES}, []
+        if roles is not None:
+            roles, self.pools, self.pool_problems = split_pools(roles)
+            self.data['roles'] = roles
         # V05: senza `storage` nulla cambia; con local/gdrive il remoto è la copia locale dell'istanza.
         self.storage_errors = _storage.apply_defaults(self.data, self.root)
         governance = self.data['governance']
@@ -247,7 +306,117 @@ class ProjectConfig:
             raise ConfigError(f'Repository not configured: {rid}')
 
     def role_agent(self, role):
-        return self.data['roles'].get(role)
+        return self.data['roles'].get(canonical_role(role))
+
+    def provider(self, aid):
+        """The AI service behind an agent, to tell if two of them are the same LLM (V36). An agent of a program that is
+        not known is a service of its own."""
+        return assistant(aid, self.agents.get(aid))['who']
+
+    @property
+    def second_review(self):
+        """Who gives a second review and when (V36). Without the settings: never."""
+        review = self.data['review']
+        return SecondReview(review.get('second_mode', SECOND_OFF), review.get('second_reviewer'),
+                            review.get('second_percent', SECOND_PERCENT), review.get('second_on_quota', SECOND_ON_QUOTA[0]))
+
+    def _second_errors(self):
+        errors, (mode, agent, percent, on_quota) = [], self.second_review
+        if mode not in SECOND_MODES:
+            errors.append('review.second_mode: use ' + ', '.join(f'"{m}"' for m in SECOND_MODES))
+        if type(percent) not in (int, float) or not 1 <= percent <= 100:
+            errors.append('review.second_percent: a number from 1 to 100')
+        if on_quota not in SECOND_ON_QUOTA:
+            errors.append('review.second_on_quota: "wait" or "skip"')
+        if agent is not None and not (isinstance(agent, str) and agent):
+            return errors + ['review.second_reviewer: the name of an agent']
+        if errors or mode == SECOND_OFF:
+            return errors
+        if agent is None:
+            return [] if mode == SECOND_ON_DEMAND else ['review.second_reviewer: required by review.second_mode']
+        if agent not in self.agents:
+            return [f'review.second_reviewer: agent {agent} is not configured']
+        roles = self.data.get('roles') or {}
+        if 'review' not in self.agents[agent]['capabilities']:
+            errors.append(f'review.second_reviewer: the agent {agent} must have the capability "review"')
+        if agent in roles.values() or any(agent in pool for pool in self.pools.values()):
+            errors.append(f'review.second_reviewer: {agent} already has another job')
+        for aid in dict.fromkeys([*self.pools[AUTHOR], roles.get(FALLBACKS[AUTHOR])]):
+            if aid in self.agents and aid != agent and self.provider(aid) == self.provider(agent):
+                errors.append(f'review.second_reviewer: {agent} is the same AI as {aid}, which writes the work')
+        return errors
+
+    @property
+    def balancing(self):
+        """True if the agents of a role share its work (V35): asked for, and at least one role has two agents."""
+        section = self.data.get('quota')
+        return bool(section) and section.get('balancing') == 'on' and any(len(p) > 1 for p in self.pools.values())
+
+    def quota_settings(self, others=None):
+        """The usage limits of the project (V15) as a ``QuotaSettings``, or None when it has none: the work then goes
+        on as in version 3. ``others``: {role: agent} for the roles without a fallback in the settings."""
+        section, roles = self.data.get('quota'), self.data['roles']
+        if section and section.keys() == {'balancing'}:
+            section = None      # V35: sharing the work is not a limit
+        agents = {}
+        for aid, agent in self.agents.items():
+            found = {k: agent['quota'][k] for k in LIMIT_FIELDS if k in agent['quota']}
+            if found:
+                parsed, _ = quota_policy.parse_settings(found)
+                # With no limits for the whole project, an agent that has its own gets the usual warnings too.
+                agents[aid] = {k: getattr(parsed, k) for k in (LIMIT_FIELDS if section is None else found)}
+        if section is None and not agents:
+            return None
+        parsed, _ = quota_policy.parse_settings({k: section[k] for k in LIMIT_FIELDS if k in section or ()}
+                                                if section is not None else {'warn_at_percent': []})
+        return dataclasses.replace(
+            parsed, agents=agents, windows=('session', 'week') if (section or {}).get('include_session') else ('week',),
+            ask_without_fallback=True,
+            **{field: roles.get(field) or (others or {}).get(role) for role, field in FALLBACKS.items()})
+
+    def _quota_errors(self):
+        """Problems of the section ``quota`` and of the fallbacks (V15)."""
+        errors, roles, section = [], self.data.get('roles') or {}, self.data.get('quota')
+        if section is not None:
+            _, wrong = quota_policy.parse_settings({k: section[k] for k in LIMIT_FIELDS if k in section})
+            errors += wrong
+            if type(section.get('include_session', False)) is not bool:
+                errors.append('quota.include_session: true or false')
+            if section.get('balancing', 'off') not in BALANCING:
+                errors.append('quota.balancing: "on" or "off"')
+            errors += [f'quota.{k}: this setting belongs to roles: write roles.{k}'
+                       for k in (*FALLBACKS.values(), EARLIER_FALLBACK) if k in section]
+        if self.two_fallbacks:
+            field = FALLBACKS[AUTHOR]
+            errors.append(f'roles.{field}: ' + two_names(f'roles.{field}', f'roles.{EARLIER_FALLBACK}'))
+        given = {field: roles[field] for field in FALLBACKS.values() if roles.get(field) is not None}
+        parsed, wrong = quota_policy.parse_settings(given)
+        if not wrong:
+            wrong, _ = quota_policy.check_roles({r: roles.get(r) for r in ROLE_NAMES}, {aid: aid for aid in self.agents},
+                                                parsed)
+            wrong = [text for text in wrong if text.startswith('quota.')]   # author and reviewer: see ``validate``
+            for role, ability in ((AUTHOR, 'code'), ('reviewer', 'review')):
+                agent = self.agents.get(parsed.fallback(role))
+                if agent and ability not in agent['capabilities']:
+                    errors.append(f'roles.{FALLBACKS[role]}: the agent must have the capability "{ability}"')
+                if any(parsed.fallback(role) in pool[1:] for pool in self.pools.values()):
+                    errors.append(f'roles.{FALLBACKS[role]}: this agent already shares the work of a role')
+        return errors + ['roles' + text.removeprefix('quota') for text in wrong]
+
+    def _pool_errors(self):
+        """Problems of the roles with more than one agent (V35). The first agent of each one: see ``validate``."""
+        errors = list(self.pool_problems)
+        for role, ability in ((AUTHOR, 'code'), ('reviewer', 'review')):
+            for aid in self.pools[role][1:]:
+                if aid not in self.agents:
+                    errors.append(f'roles.{role}: agent {aid} is not configured')
+                elif ability not in self.agents[aid]['capabilities']:
+                    errors.append(f'roles.{role}: the agent {aid} must have the capability "{ability}"')
+        reviewers = self.pools['reviewer']
+        if len(reviewers) == 1 and reviewers[0] in self.pools[AUTHOR][1:]:
+            errors.append(f'roles.reviewer: {reviewers[0]} also writes the work, so another agent must be able to '
+                          'review what it wrote')
+        return errors
 
     def resolve_human(self, who=None, role_group=None):
         governance = self.data['governance']
@@ -288,6 +457,21 @@ class ProjectConfig:
         p = Path(rel)
         return p if p.is_absolute() else self.root / p
 
+    def mode_for(self, plan=None):
+        """Mode in use: the one of the plan, else the one of project.json, else None (Coding as before V51: the
+        instructions of the project, or the ones in the engine)."""
+        return self.find_mode(plan['mode']) if isinstance(plan, dict) and 'mode' in plan else self.mode
+
+    def chosen_mode(self, plan=None):
+        """The choice that ``mode_for`` follows, {"name", "version"} or None, without reading the mode."""
+        return plan['mode'] if isinstance(plan, dict) and 'mode' in plan else self.data.get('mode')
+
+    def find_mode(self, chosen):
+        try:
+            return modes.find(chosen, self.root)
+        except modes.ModeProblem as ex:
+            raise ModeNotUsable(ex) from ex
+
     def integration_branch_cfg(self, rid, branch):
         return self.repo(rid).get('integration_branches', {}).get(branch)
 
@@ -295,6 +479,9 @@ class ProjectConfig:
         """Configurazione da registrare all'avvio: nessun valore di variabili d'ambiente."""
         d = copy.deepcopy(self.data)
         d.get('env', {}).pop('set', None)
+        email = d['notifications'].get('email')
+        if isinstance(email, dict):     # V53: no address of a person in the log
+            d['notifications']['email'] = {k: email[k] for k in ('enabled', 'level') if k in email}
         return d
 
     def instructions_path(self, role, mode):
@@ -333,7 +520,7 @@ class ProjectConfig:
             elif key == 'agents':
                 self._agent_changes(candidate, changed, check, changes)
             elif key == 'roles':
-                changes.extend(f'roles.{r}: {old.get(r)} -> {new.get(r)}' for r in fields)
+                changes.extend(f'roles.{r}: {old.get(r)} -> {new.get(r)}' for r in fields if r not in self.pools)
             elif key == 'governance':
                 changes.extend('governance.' + field for field in fields)
                 errors.extend(candidate.governance_errors())
@@ -367,6 +554,9 @@ class ProjectConfig:
                 errors.append(f'{key}: a group of settings is required')
             else:
                 changes.append(key)  # not a setting of the engine
+        # V35: ``roles`` above has only the first agent of each role.
+        changes = [f"roles.{role}: {', '.join(old)} -> {', '.join(candidate.pools[role])}"
+                   for role, old in self.pools.items() if old != candidate.pools[role]] + changes
         if errors:
             raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
         if restart:
@@ -485,20 +675,31 @@ class ProjectConfig:
             if int(a.get('max_sessions', 1)) < 1:
                 errors.append(_problem(f'agents.{aid}.max_sessions', f'agents.{aid}.max_sessions >= 1'))
         roles = d.get('roles') or {}
+        errors.extend(self._quota_errors())
+        errors.extend(self._pool_errors())
+        errors.extend(self._second_errors())
+        if self.two_authors:
+            errors.append(_problem(f'roles.{AUTHOR} (roles.{EARLIER_AUTHOR}, its earlier name, has a different value: '
+                                   f'keep only roles.{AUTHOR})',
+                                   f'roles.{AUTHOR}: ' + two_names(f'roles.{AUTHOR}', f'roles.{EARLIER_AUTHOR}')))
         for r in ROLE_NAMES:
             if r not in roles:
                 errors.append(_problem(f'roles.{r}', f'roles.{r} is required'))
             elif roles[r] not in agents:
                 errors.append(f'roles.{r}: agent {roles[r]} is not configured')
-        if roles.get('coder') in agents and 'code' not in agents[roles['coder']]['capabilities']:
-            errors.append(_problem(f"agents.{roles['coder']}.capabilities", 'the coder must have the capability "code"'))
+        if roles.get(AUTHOR) in agents and 'code' not in agents[roles[AUTHOR]]['capabilities']:
+            errors.append(_problem(f"agents.{roles[AUTHOR]}.capabilities", 'the author must have the capability "code"'))
         if roles.get('reviewer') in agents and 'review' not in agents[roles['reviewer']]['capabilities']:
             errors.append(_problem(f"agents.{roles['reviewer']}.capabilities", 'the reviewer must have the capability "review"'))
-        if roles.get('coder') and roles.get('coder') == roles.get('reviewer'):
-            errors.append(_problem('roles.reviewer', 'the coder and the reviewer must be two different agents (independent review)'))
+        if roles.get(AUTHOR) and roles.get(AUTHOR) == roles.get('reviewer'):
+            errors.append(_problem('roles.reviewer', 'the author and the reviewer must be two different agents (independent review)'))
         w = d['workers']
         for field in ('development', 'validation'):
-            if int(w.get(field, 1)) < 1:
+            if field == 'development' and type(w.get(field)) is int and w[field] == 0:
+                why = external.no_author_problem(self.root)  # V52: only checks, reviews and merges
+                if why:
+                    errors.append(_problem('workers.development', f'workers.development: {why}'))
+            elif int(w.get(field, 1)) < 1:
                 errors.append(_problem(f'workers.{field}', f'workers.{field} >= 1'))
         if type(w['max_unreviewed_candidates']) is not int or w['max_unreviewed_candidates'] < 0:
             errors.append('workers.max_unreviewed_candidates: a whole number, zero or more')
@@ -567,6 +768,7 @@ class ProjectConfig:
         labels = d['review']['verdict_labels']
         if set(labels) != set(VERDICTS) or len(set(labels.values())) != len(VERDICTS):
             errors.append('review.verdict_labels: a different label for each verdict')
+        errors.extend(email_notify.problems(d['notifications'].get('email')))
         humans = d['governance']['humans']
         for hid in humans:
             if not _ID.match(hid):
@@ -581,6 +783,7 @@ class ProjectConfig:
                 errors.append(f'env.set.{k}: {SECRET_IN_ENV_SET} (it reads {v})')
         if errors:
             raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
+        self.mode = self.find_mode(d['mode']) if 'mode' in d else None     # null is a mistake, not a choice
 
 
 # Errors that malformed but syntactically valid JSON can raise while settings are merged and checked.
@@ -605,7 +808,7 @@ def structure_errors(data):
         if isinstance(default, dict) and key in data:
             need(data[key], dict, key)
     # null is accepted where it always was (it reads as "not set"): project, repositories, roles.
-    for key in ('project', 'repositories', 'roles'):
+    for key in ('project', 'repositories', 'roles', 'quota'):
         if data.get(key) is not None:
             need(data[key], dict, key)
     if 'agents' in data:
@@ -643,6 +846,54 @@ def structure_errors(data):
     return errors
 
 
+# --- options valid for one session (V10) ---------------------------------------------------------
+#
+# ``ork start --autonomy ... --authors N`` does not change project.json: the options are in state/session.json
+# with the id of the session. The engine started for that session gets the id in its environment and applies
+# them to every reading of the settings; any other engine ignores them.
+SESSION_FILE = 'session.json'
+SESSION_ENV = 'ORCH_SESSION'        # never passed to the programs of the tasks, like every ORCH_ name
+
+
+def session_record(root):
+    """Content of state/session.json, {} if there is none or it cannot be read."""
+    try:
+        data = json.loads((Path(root) / 'state' / SESSION_FILE).read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) and isinstance(data.get('session'), str) else {}
+
+
+def with_session_options(data, record):
+    """A copy of the settings ``data`` with the options of the session ``record``. Values that are not valid
+    are left out: the settings of the project are then the ones in use."""
+    options = record.get('options')
+    if not isinstance(options, dict) or not isinstance(data, dict):
+        return data
+    out = dict(data)
+    if options.get('autonomy') in AUTONOMY_LEVELS:
+        out['autonomy'] = options['autonomy']
+    count = options.get('authors')
+    if type(count) is int and count >= 1 and isinstance(data.get('workers', {}), dict):
+        out['workers'] = {**data.get('workers', {}), 'development': count}
+        out['agents'] = room_for(data, count)
+    return out
+
+
+def room_for(data, count):
+    """The agents of ``data``, where the author can work on ``count`` tasks at the same time."""
+    agents, roles = data.get('agents'), data.get('roles')
+    authors = (roles.get(AUTHOR) or roles.get(EARLIER_AUTHOR)) if isinstance(roles, dict) else None
+    if not isinstance(agents, dict):
+        return agents
+    for author in authors if isinstance(authors, list) else [authors]:      # V35: each one of a list
+        agent = agents.get(author) if isinstance(author, str) else None
+        now = agent.get('max_sessions', AGENT_DEFAULTS['max_sessions']) if isinstance(agent, dict) else None
+        if type(now) is int and now < count:
+            agents = {**agents, author: {**agent, 'max_sessions': count}}
+    return agents
+
+
 def load_config(instance_dir, source=None):
     """The project settings, or ConfigError for any problem of the file: missing, not UTF-8, not JSON, a
     number that Python refuses to convert, JSON of the wrong shape (V26, V38). ``__cause__`` is the
@@ -665,6 +916,11 @@ def load_config(instance_dir, source=None):
     errors = structure_errors(data)
     if errors:
         raise ConfigError('Settings not valid:\n- ' + '\n- '.join(errors), errors)
+    session = os.environ.get(SESSION_ENV)
+    if session:
+        record = session_record(root)
+        if record.get('session') == session:
+            data = with_session_options(data, record)
     try:
         config = ProjectConfig(data, root)
     except ConfigError:

@@ -137,9 +137,12 @@ class CommandsExist(GuideCase):
                            'doctor', 'help', 'pause', 'resume'):
                 self.assertIn(needed, names, f'{lang}: the guide explains "ork {needed}"')
 
-    def test_the_later_commands_are_not_offered_yet(self):
+    def test_progress_and_report_exist_but_the_guides_do_not_offer_them_yet(self):
+        offered = {title: method for _, title, _, method in menu.REPORTS}
         for name in ('progress', 'report'):
-            self.assertNotIn(name, commands.COMMANDS)
+            self.assertIn(name, commands.COMMANDS)
+            self.assertEqual(self.parse(f'ork {name}').cmd, name)
+            self.assertTrue(callable(getattr(menu.Menu, offered[name.title()])), f'{name}: also in the menu')
         for lang, found in self.sections.items():
             for marker, _, body in found:
                 self.assertNotRegex(body, r'\bork (progress|report)\b', f'{lang}/{marker}')

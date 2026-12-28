@@ -51,13 +51,22 @@ class Help(V03Case):
 
 
 class NotHereYet(V03Case):
-    def test_planned_commands_say_when(self):
-        for words in (('progress',), ('report', '--open'), ('progress', '--help'), ('start', '--resume'),
-                      ('start', '--resume', 'S-001'), ('--resume',)):
+    def test_progress_and_report_are_here_now(self):
+        """They were announced for 4.0 rc2 until V13 added them."""
+        opened = []
+        for words, shown in ((('progress',), 'ETA'), (('report', '--open'), 'Report saved: '),
+                             (('progress', '--help'), 'usage: ork progress'), (('report', '--help'), 'usage: ork report')):
             with self.subTest(words=words):
-                self.assertEqual(self.ork(*words), 2)
-                self.assertIn('it will be available in 4.0 rc2', self.text)
-                self.assertNotIn('usage:', self.text)
+                self.assertEqual(self.ork(*words, open_file=lambda path: opened.append(path) or True), 0, self.text)
+                self.assertIn(shown, self.text)
+                self.assertNotIn('it will be available', self.text)
+        [path] = opened
+        self.assertEqual(path.parent, self.instance / 'reports')
+        self.assertTrue(path.read_text(encoding='utf-8').startswith('# Progress: '))
+        self.assertEqual(self.ork('help'), 0)
+        for name in ('progress', 'report'):
+            self.assertIn(name, commands.COMMANDS)
+            self.assertRegex(self.text, rf'(?m)^  ork {name} ')
         self.assertEqual(self.popen_calls, [])
 
     def test_an_answer_can_contain_these_words(self):

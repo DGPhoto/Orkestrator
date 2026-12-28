@@ -5,6 +5,8 @@ rem Works from the engine folder or from its launchers subfolder.
 setlocal
 set "ENGINE=%~dp0"
 if not exist "%ENGINE%orchestrator\__init__.py" set "ENGINE=%~dp0..\"
+rem The program is missing while an installation changes the files, or after one that was cut off (V41).
+if not exist "%ENGINE%orchestrator\__init__.py" goto incomplete
 set "PYEXE="
 rem First the Python that the installation checked (launchers\python-path), then py -3, then python.
 set "SAVED="
@@ -15,6 +17,8 @@ rem "python" can be a shortcut to the Microsoft Store that does not run Python (
 set "STOREALIAS="
 if not defined PYEXE where python >nul 2>nul && set "STOREALIAS=1"
 if not defined PYEXE where python >nul 2>nul && python -c "import sys" >nul 2>nul && set "PYEXE=python"
+rem Only an old Python answers: keep it, so that the message below says "newer", not "not installed" (V41).
+if not defined PYEXE where py >nul 2>nul && py -3 -c "import sys" >nul 2>nul && set "PYEXE=py -3"
 if defined PYEXE set "STOREALIAS="
 if not defined PYEXE goto nopython
 %PYEXE% -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>nul
@@ -29,6 +33,11 @@ rem can be another Orkestrator: this does the same as "-m" after removing the cu
 rem entry) from the places Python looks in. No PYTHONSAFEPATH: the programs of the projects would inherit it.
 %PYEXE% -c "import sys; sys.path[:] = [p for p in sys.path if p]; del sys.argv[1]; import runpy; runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)" -m orchestrator ork %*
 exit /b %ERRORLEVEL%
+
+:incomplete
+echo Orkestrator is not complete: an installation was probably interrupted. 1>&2
+echo Run the installation again (from the folder you downloaded) to repair it. Your projects are kept. 1>&2
+exit /b 1
 
 :nopython
 if defined STOREALIAS echo The "python" command on this computer only opens the Microsoft Store: it is not Python itself. 1>&2

@@ -227,6 +227,7 @@ Orkestrator menu (no project found: choose 8 to create one)
   7) Project settings
   8) New project
   9) Check my computer (doctor)
+  H) History
   0) Exit
 Choose a number and press Enter:
 ```
@@ -383,6 +384,7 @@ These files of yours will be put online:
     notes.txt
   Everybody who can open that repository will be able to read them.
 Put these 2 files online? Type y for yes, n for no [y/N]: y
+  For another kind of work (Writing), type mode at the next question.
 Create the project? Type y for yes, n for no [Y/n]: y
 Creating the repository on GitHub...
 The repository was created: https://github.com/your-name/my-second-project.git
@@ -438,12 +440,12 @@ Se la cartella contiene già dei file, diventano la prima versione del progetto.
 
 ### Passo 3: gli assistenti AI
 
-Un assistente scrive il codice (il *coder*), un altro lo controlla (il *reviewer*). Il
-suggerimento è ChatGPT (Codex) come coder e Claude come reviewer:
+Un assistente scrive il codice (l'*author*, l'autore), un altro lo controlla (il *reviewer*). Il
+suggerimento è ChatGPT (Codex) come author e Claude come reviewer:
 
 ```text
 3. AI assistants
-   One assistant writes the code (coder), another one checks it (reviewer).
+   One assistant writes the code (author), another one checks it (reviewer).
 Found: ChatGPT (Codex)
 Found: Claude (Claude Code) (make sure you signed in once: claude, then type /login)
 Which assistant writes the code?
@@ -469,19 +471,19 @@ No AI assistant was found on this computer. Orkestrator needs at least one to wr
 Then run this again: ork new-project (or menu choice 8). No project was created.
 ```
 
-### Passo 4: quanti coder
+### Passo 4: quanti author
 
 ```text
-4. Coders at the same time
-   More coders finish sooner, but use up your AI subscription faster. One reviewer checks all their work.
-How many coders should work at the same time?
+4. Authors at the same time
+   More authors finish sooner, but use up your AI subscription faster. One reviewer checks all their work.
+How many authors should work at the same time?
   1) 1 (default)
   2) 2 (uses the subscription faster)
   3) 3 (uses the subscription faster)
 Choose a number from 1 to 3, or press Enter for the default:
 ```
 
-Più coder finiscono prima ma consumano più in fretta l'abbonamento AI. Comincia con 1.
+Più author finiscono prima ma consumano più in fretta l'abbonamento AI. Comincia con 1.
 
 ### Passo 5: quanto ti chiede Orkestrator (autonomia)
 
@@ -524,12 +526,14 @@ Choose a number from 1 to 3, or press Enter for the default:
 
 Your new project:
   Name: My first project
+  Kind of work: Coding 1.1
   Project folder (this computer): ~/My first project (new)
   Writes the code: ChatGPT (Codex)   Checks the code: Claude (Claude Code)
-  Coders at the same time: 1
+  Authors at the same time: 1
   How much it asks you: balanced, also asks your approval before each finished task goes into your project.
   Automatic check: only a very basic check, that Python files have no syntax errors
-  Orkestrator's files for this project: ~/Orkestrator/instances/my-first-project
+  Orkestrator's files for this project: ~/.local/share/orkestrator/projects/my-first-project
+  For another kind of work (Writing), type mode at the next question.
 Create the project? Type y for yes, n for no [Y/n]:
 
 The project "My first project" was created and is now your default project.
@@ -553,6 +557,9 @@ Lo schermo dice che il controllo si può cambiare dopo. In questa versione non c
 
 Alla fine la procedura propone di descrivere subito il primo task. In questa guida la risposta è
 `n`, così puoi leggere prima la sezione 5; rispondendo `y` ti fa le stesse domande della sezione 5.
+
+Per scrivere testi invece di programmi, scrivi `mode` a questa domanda e scegli Writing: gli assistenti diventano uno
+scrittore e un revisore di bozze.
 
 Se qualcosa va storto: rispondi `n` a "Create the project?" e non viene creato nulla. Premi
 Ctrl+C in qualsiasi momento per interrompere. Se esiste già un progetto con lo stesso nome, la
@@ -618,7 +625,7 @@ nascosti (come `.env`) vengono rifiutati.
 
 Se aggiungi un task mentre Orkestrator è in funzione, l'attività può mostrare
 `WARN Please check the plan.` Significa solo che due task possono cambiare gli stessi file; con
-un solo coder vengono svolti uno dopo l'altro.
+un solo author vengono svolti uno dopo l'altro.
 
 <!-- section: start-stop -->
 ## 6. Avvio e arresto
@@ -635,7 +642,7 @@ Cosa vedi la prima volta (su Linux senza interfaccia grafica):
 The project plan will be approved and installed at the first start.
 Starting Orkestrator...
 Orkestrator is running in the background (process 1632000).
-Could not open a log window on this computer. To follow the activity, open a new terminal window and run: ork log --instance "~/Orkestrator/instances/my-first-project"
+Could not open a log window on this computer. To follow the activity, open a new terminal window and run: ork log --instance "~/.local/share/orkestrator/projects/my-first-project"
 Stop it with: ork stop
 ```
 
@@ -654,7 +661,7 @@ ork status
 
 ```text
 Orkestrator: running
-Project: My first project (~/Orkestrator/instances/my-first-project)
+Project: My first project (~/.local/share/orkestrator/projects/my-first-project)
 Tasks: 0 done, 1 in progress, 0 blocked, 0 waiting
 Questions: none
 AI limits: none reached
@@ -987,7 +994,7 @@ messaggio dopo `ork start` mostra il comando esatto).
 
 - Quanto ti chiede Orkestrator: voce 7 del menu, poi `1`.
 - Gli aggiornamenti automatici: voce 7 del menu, poi `2`, oppure la sezione 13.
-- Gli assistenti, il numero di coder e il controllo automatico: in questa versione non c'è un comando. La schermata
+- Gli assistenti, il numero di author e il controllo automatico: in questa versione non c'è un comando. La schermata
   delle impostazioni indica un file (`project.json`) che una persona esperta può modificare per te. Senza aiuto, crea di
   nuovo il progetto, come spiegato qui sotto. Il nuovo elenco dei task parte vuoto.
 
@@ -1087,7 +1094,8 @@ anche conservati online.
 - **Task:** un lavoro, descritto con parole semplici.
 - **Piano:** l'elenco dei task.
 - **Assistente AI:** un programma (Codex o Claude Code) che scrive o controlla il codice per te.
-- **Coder / reviewer:** l'assistente che scrive il codice / quello che lo controlla.
+- **Author / reviewer:** l'assistente che scrive il codice / quello che lo controlla. Le impostazioni create con
+  una versione precedente dicono `coder` invece di `author`: funzionano così come sono.
 - **Controllo automatico:** una verifica eseguita a ogni modifica prima della revisione.
 - **Approvazione:** il tuo permesso, chiesto secondo il livello di autonomia.
 - **Autonomia:** quanto spesso Orkestrator ti chiede (`autonomous`, `balanced`, `supervised`).

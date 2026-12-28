@@ -18,6 +18,13 @@ else
     engine=$(CDPATH= cd -- "$here/.." && pwd)
 fi
 
+# The program is missing while an installation changes the files, or after one that was cut off (V41).
+if [ ! -f "$engine/orchestrator/__init__.py" ]; then
+    echo "Orkestrator is not complete: an installation was probably interrupted." >&2
+    echo "Run the installation again (from the folder you downloaded) to repair it. Your projects are kept." >&2
+    exit 1
+fi
+
 # First the Python that the installation checked (saved in launchers/python-path), then the same
 # names as install.command; each one must be Python 3.10 or newer.
 saved=
