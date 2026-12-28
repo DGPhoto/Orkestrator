@@ -124,7 +124,9 @@ Include only requested fields. Use arrays of strings for all three lists. Give e
 In each description, mark files used only for context as read-only, including files assigned to another part.
 Request changes only to files in that part's allowed_paths. Use separate files unless a
 dependency orders the parts. Parts get the original task ID followed by their position
-starting at 1. In depends_on list only such IDs for necessary prerequisites, otherwise use [].
+starting at 1. Each part inherits the original prerequisites. In depends_on, list the IDs
+of other new parts that must finish first, or [] if none. You may repeat the original
+prerequisites. Do not add any other task from the plan.
 If there is no useful split, return an empty parts array."""
 
 

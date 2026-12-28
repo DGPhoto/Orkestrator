@@ -8,7 +8,7 @@ from statistics import median
 
 from ..core.progress_report import ENGINE_START_EVENTS, STEP_END_EVENTS, _epoch
 from .context import direct_path
-from .evidence import cited_files
+from .evidence import Integration, cited_files
 
 FILE_POINTS = 0.5
 BYTES_PER_POINT = 16 * 1024
@@ -83,42 +83,51 @@ def _events(root, directory):
 
 
 # The service records the full ID in data.sha and its first 12 digits in the message.
-_MERGED = re.compile(r'([\w.-]+): merged ([0-9a-fA-F]{7,64}) into \S+')
+_MERGED = re.compile(r'([\w.-]+): merged ([0-9a-fA-F]{7,64}) into (\S+)')
 
 
-def _integration_id(record):
+def _integration(record):
     data = record.get('data')
-    for fields in (data, record):
-        if isinstance(fields, dict):
-            for key in ('sha', 'integrated_sha'):
-                value = fields.get(key)
-                if isinstance(value, str) and re.fullmatch('[0-9a-fA-F]{7,64}', value):
-                    return value.lower()
-    message = record.get('message')
-    if isinstance(message, str):
-        match = _MERGED.fullmatch(message)
-        if match and match[1] == record.get('task'):
-            return match[2].lower()
+    if not isinstance(data, dict):
+        data = {}
+
+    def field(*names, pattern=None):
+        for fields in (data, record):
+            for name in names:
+                value = fields.get(name)
+                if isinstance(value, str) and value and (not pattern or re.fullmatch(pattern, value)):
+                    return value
+
+    sha = field('sha', 'integrated_sha', pattern='[0-9a-fA-F]{7,64}')
+    branch = field('branch', 'integration_branch')
+    match = _MERGED.fullmatch(field('message') or '')
+    if match and match[1] == record.get('task'):
+        sha = sha or match[2]
+        branch = branch or match[3]
+    return Integration(record['task'], sha.lower() if sha else None, field('repository'), branch)
 
 
-def _supplement_ids(root, samples, directory):
-    missing = {tid for tid, row in samples.items() if not row.get('sha') and 'lines' not in row}
+def _supplement_ids(root, integrations, directory):
+    missing = {item.tid: item for item in integrations if not item.sha}
     if missing and directory == 'state':
         for record in _events(root, 'logs'):
             tid = record.get('task')
             if record.get('event') == 'integrated' and isinstance(tid, str) and tid in missing:
-                sha = _integration_id(record)
-                if sha:
-                    samples[tid]['sha'] = sha
-                    missing.remove(tid)
+                logged = _integration(record)
+                if logged.sha:
+                    item = missing.pop(tid)
+                    item.sha = logged.sha
+                    item.repository = item.repository or logged.repository
+                    item.branch = item.branch or logged.branch
     if missing:
         for line in _log_lines(root / 'logs', 'orchestrator', 'log'):
             fields = line.split(maxsplit=3)
             if len(fields) == 4 and fields[1] == 'INFO' and fields[2] in missing:
                 match = _MERGED.fullmatch(fields[3].rstrip())
                 if match and match[1] == fields[2]:
-                    samples[match[1]]['sha'] = match[2].lower()
-                    missing.remove(match[1])
+                    item = missing.pop(match[1])
+                    item.sha = match[2].lower()
+                    item.branch = item.branch or match[3]
                     if not missing:
                         break
 
@@ -128,13 +137,25 @@ def _samples(events):
     active = {}
     totals = defaultdict(lambda: defaultdict(float))
     completed = {}
+    integrations = []
+    refreshed = set()
     for record in events:
         event, tid = record.get('event'), record.get('task')
         if not isinstance(event, str):
             continue
         if event in ENGINE_START_EVENTS:
             active.clear()
-        if not isinstance(tid, str) or not tid or tid in completed:
+        if not isinstance(tid, str) or not tid:
+            continue
+        if event in ('refresh', 'refresh_recovered', 'conflict_resolved'):
+            refreshed.add(tid)
+        if event == 'integrated':
+            # Even an integration without timings or with its own line count
+            # can be the base of the next task on this branch.
+            item = _integration(record)
+            item.refreshed = tid in refreshed
+            integrations.append(item)
+        if tid in completed:
             continue
         data = record.get('data')
         if not isinstance(data, dict):
@@ -153,17 +174,18 @@ def _samples(events):
             totals[tid]['lines'] = changed
         if event == 'integrated' and totals[tid].get('develop'):
             completed[tid] = totals.pop(tid)
-            completed[tid]['sha'] = _integration_id(record)
-    return completed
+            completed[tid]['integration'] = item
+    return completed, integrations
 
 
 def history(root):
     for directory in ('state', 'logs'):
-        samples = _samples(_events(root, directory))
+        samples, integrations = _samples(_events(root, directory))
         if samples:
-            _supplement_ids(root, samples, directory)
-            return samples, f'{directory}/events.jsonl'
-    return {}, 'defaults'
+            if any('lines' not in row for row in samples.values()):
+                _supplement_ids(root, integrations, directory)
+            return samples, f'{directory}/events.jsonl', integrations
+    return {}, 'defaults', []
 
 
 def calibrate(samples, source, sources):

@@ -227,10 +227,15 @@ The Planner looks for completed tasks in `state/events.jsonl`, then in the servi
 The report separates line counts from events and from local Git history. In JSON, `calibration.line_sample_size` is the number of tasks with a positive count. The two counts in `calibration.line_sources` (`events` and `git`) add up to that total.
 
 1. A positive `data.changed_lines` in the task's events takes priority.
-2. Otherwise the Planner looks for the integration commit recorded in the `integrated` event (`data.sha`) or in the service log, including archived logs. It adds the insertions and deletions between that commit and its first parent, even for a merge or a commit whose title omits the task ID. Binary files contribute no lines.
-3. For older records without a commit identifier, the Planner can still match commit titles as described under **Changed files** below.
+2. Otherwise the Planner looks for the final commit recorded in the `integrated` event (`data.sha`) or in the service log, including archived logs. It counts lines added and removed between the integration branch just before the task and that final commit. This includes all rounds of corrections and excludes work already integrated by other tasks. Binary files contribute no lines.
+   - The Planner first uses `base` from `state/tasks/<ID>.json` when `integrated_sha` matches the recorded commit.
+   - Otherwise it checks the preceding integration on the same repository and branch, including tasks without timing samples. That commit must be an ancestor of the final commit. The Planner checks intervening commits for a gap or another task's work. When the task merged an updated base, the preceding integration must match the incoming base.
+3. If the base is uncertain, the Planner adds up changes from commits identified by title as described under **Changed files** below. This can count a line more than once if a correction changes it again. With a recorded final commit, only its history qualifies. If the local copy lacks that commit, the task keeps its timing data without a line count. Older records without a commit identifier can still use titles on the integration branch.
+4. As a last resort, the Planner compares the final commit with its first parent. It skips this fallback for a merge that brought an updated base into the task, since that comparison would count other tasks' changes.
 
-The Planner reads the instance's local integration copy first. It can also use an existing local repository configured for the project. It never fetches history or changes the working files. When no local history is available to fill in missing counts, the report warns you. Tasks without a usable count still contribute to the phase durations. If no task has a usable count, one point uses the median development duration. Without usable timing samples, all rates use the defaults.
+The Planner reads the instance's local integration copy first. It can also use an existing local repository configured for the project. It never fetches history or changes the working files. The report warns you if no local history is available or if the local copy cannot supply all missing counts. For example, a recorded commit may be absent or contain only binary changes.
+
+Tasks without a usable count still contribute to the phase durations. If no task has a usable count, one point uses the median development duration. Without usable timing samples, all rates use the defaults.
 
 ## Counts and thresholds
 

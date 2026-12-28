@@ -4,6 +4,7 @@ import re
 import stat
 import subprocess
 from collections import defaultdict
+from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,6 +13,27 @@ from urllib.request import url2pathname
 from ..core.gitops import Git, GitError
 from ..core.storage import storage_repository
 from ..core.util import read_json, safe_name
+
+
+@dataclass
+class Integration:
+    tid: str
+    sha: str | None
+    repository: str | None
+    branch: str | None
+    refreshed: bool = False
+    base: str | None = None
+    previous: str | None = None
+
+    def read_base(self, state):
+        base, head = state.get('base'), state.get('integrated_sha')
+        if (isinstance(base, str) and re.fullmatch('[0-9a-fA-F]{7,64}', base)
+                and isinstance(head, str) and re.fullmatch('[0-9a-fA-F]{7,64}', head)
+                and head.lower().startswith(self.sha)):
+            # A service log may abbreviate the commit. Resolve the saved ID
+            # in the local copy before using this pair.
+            self.sha = head.lower()
+            self.base = base.lower()
 
 
 class LocalGit(Git):
@@ -127,17 +149,29 @@ def _past_tasks(root):
                 yield from (t for t in plan['tasks'] if isinstance(t, dict))
 
 
-def _prefixes(plan, root):
-    # Keep only prefix assignments, even when revisions contain long descriptions.
-    prefixes = {(t['repository'], t['integration_branch']): defaultdict(set) for t in plan['tasks']}
+def _prefixes(plan, root, config):
+    # Keep only assignments and prefixes, even when revisions have long descriptions.
+    assignments = {t['id']: (t['repository'], t['integration_branch']) for t in plan['tasks']}
+    prefixes = {key: defaultdict(set) for key in assignments.values()}
+    if config:
+        for rid, repo in config.data['repositories'].items():
+            for branch in repo['integration_branches']:
+                prefixes.setdefault((rid, branch), defaultdict(set))
+    historical = defaultdict(set)
     for task in chain(plan['tasks'], _past_tasks(root)):
         key = (task.get('repository'), task.get('integration_branch'))
         if not all(isinstance(part, str) for part in key) or key not in prefixes:
             continue
         tid, prefix = task.get('id'), task.get('commit_prefix', 'feat')
-        if isinstance(tid, str) and isinstance(prefix, str) and prefix.strip():
+        if not isinstance(tid, str):
+            continue
+        historical[tid].add(key)
+        if isinstance(prefix, str) and prefix.strip():
             prefixes[key][prefix.strip()].add(tid)
-    return prefixes
+    for tid, keys in historical.items():
+        if len(keys) == 1:
+            assignments.setdefault(tid, next(iter(keys)))
+    return prefixes, assignments
 
 
 def _owner(subject, prefixes):
@@ -169,23 +203,45 @@ def _numstat(git, folder, base, head):
     return paths, lines
 
 
-def _changes(git, folder, ref, prefixes, need_lines):
-    lookup = dict(sorted(prefixes.items(), key=lambda pair: -len(pair[0])))
-    log = git.run(folder, 'log', '--no-merges', '--format=%H%x09%P%x09%s', ref, '--')
-    changed = defaultdict(set)
-    lines = defaultdict(int)
-    incomplete = set()
+def _commits(git, folder, ref):
+    log = git.run(folder, 'log', '--format=%H%x09%P%x09%s', ref, '--')
+    commits = {}
     for line in log.splitlines():
         fields = line.split('\t', 2)
         if len(fields) != 3:
             continue
-        head, base, subject = fields
-        if not re.fullmatch('[0-9a-f]+', head) or not re.fullmatch('[0-9a-f]+', base):
+        head, parents, subject = fields
+        parents = parents.split()
+        if all(re.fullmatch('[0-9a-f]+', sha) for sha in [head, *parents]):
+            commits[head] = parents, subject
+    return commits
+
+
+def _reachable(commits, head, target):
+    stack, seen = [head], set()
+    while stack:
+        current = stack.pop()
+        if current == target:
+            return True
+        if current in commits and current not in seen:
+            seen.add(current)
+            stack.extend(commits[current][0])
+    return False
+
+
+def _changes(git, folder, commits, lookup, need_lines, *, count_files):
+    changed = defaultdict(set)
+    lines = defaultdict(int)
+    incomplete = set()
+    for head, (parents, subject) in commits.items():
+        if len(parents) != 1:
             continue
+        base = parents[0]
         tid = _owner(subject, lookup)
         if not tid:
             continue
-        if tid in need_lines and tid not in incomplete:
+        tip = need_lines.get(tid)
+        if tid in need_lines and tid not in incomplete and (not tip or _reachable(commits, tip, head)):
             # One diff gives both the names and the line counts. A binary
             # change still counts as a file, with no measurable text lines.
             try:
@@ -196,7 +252,8 @@ def _changes(git, folder, ref, prefixes, need_lines):
                 changed[tid].update(paths)
                 lines[tid] += count
                 continue
-        changed[tid].update(git.diff_paths(folder, base, head))
+        if count_files:
+            changed[tid].update(git.diff_paths(folder, base, head))
     return ({tid: len(files) for tid, files in sorted(changed.items()) if files},
             {tid: count for tid, count in lines.items() if count and tid not in incomplete})
 
@@ -254,64 +311,172 @@ def _bare(folder):
     return (folder / 'HEAD').is_file() and (folder / 'objects').is_dir()
 
 
-def _integration_lines(git, repositories, commits):
-    """Use the first local copy containing each integration and its first parent."""
-    lines = {}
-    for tid, sha in commits.items():
-        for folder in repositories:
-            try:
-                _, lines[tid] = _numstat(git, folder, sha + '^1', sha)
+def _resolve(commits, sha):
+    if not sha or sha in commits:
+        return sha
+    if len(sha) < 40:
+        matches = [head for head in commits if head.startswith(sha)]
+        if len(matches) == 1:
+            return matches[0]
+
+
+def _update_merge(item, parents, subject):
+    # A refresh merges the new base INTO the task. Automatic Git titles
+    # include the merged ID, and conflict resolutions start with "merge:".
+    return (len(parents) == 2 and
+            (item.refreshed or parents[1] in subject or subject.lower().startswith('merge')))
+
+
+def _previous_base(item, head, commits, lookup):
+    """Prove ancestry without crossing another integration or an unidentified gap."""
+    previous = _resolve(commits, item.previous)
+    if not previous or previous == head:
+        return None
+    tip = head
+    while head in commits:
+        parents, subject = commits[head]
+        if head != tip and _owner(subject, lookup) != item.tid:
+            if not (item.refreshed and len(parents) == 2):
                 break
-            except GitError:
+        if _update_merge(item, parents, subject):
+            return previous if previous == parents[1] else None
+        if previous in parents:
+            return previous
+        # Between integrations only this task's own corrections are safe.
+        # A merge may bring in an entire unrecorded branch.
+        if len(parents) != 1:
+            break
+        head = parents[0]
+
+
+def _integration_lines(git, folder, commits, lookup, pending, *, count_files=True):
+    measured, fallback = {}, {}
+    by_title = {}
+    for tid, item in pending.items():
+        if not item.sha:
+            by_title[tid] = None
+            continue
+        head = _resolve(commits, item.sha)
+        if not head:
+            # Do not substitute an unrelated title for a missing recorded commit.
+            continue
+        base = _resolve(commits, item.base)
+        if not base or not _reachable(commits, head, base):
+            base = _previous_base(item, head, commits, lookup)
+        if base:
+            try:
+                _, measured[tid] = _numstat(git, folder, base, head)
                 continue
-    return lines
+            except GitError:
+                pass
+        by_title[tid] = head
+        parents, subject = commits[head]
+        if parents and not _update_merge(item, parents, subject):
+            fallback[tid] = (parents[0], head)
+    changes, lines = _changes(git, folder, commits, lookup, by_title, count_files=count_files)
+    lines.update(measured)
+    for tid, (base, head) in fallback.items():
+        if tid not in lines:
+            try:
+                _, lines[tid] = _numstat(git, folder, base, head)
+            except GitError:
+                pass
+    return changes, lines
 
 
-def _branch_history(git, locations, repositories, ref, prefixes, by_title):
-    names, sizes = None, {}
-    for folder in repositories:
+def _histories(git, folder, ref, pending):
+    """Prefer the branch. A moved or deleted branch can leave usable objects."""
+    try:
+        commits = _commits(git, folder, ref)
+    except GitError:
+        commits = {}
+    else:
+        yield commits, True
+    missing = {item.sha for item in pending.values() if item.sha and not _resolve(commits, item.sha)}
+    for item in reversed(pending.values()):
+        if item.sha not in missing:
+            continue
         try:
-            names, sizes = _branch_inventory(git, folder, ref)
-            changes, lines = _changes(git, folder, ref, prefixes, by_title)
-            return names, changes, sizes, lines, True
+            detached = _commits(git, folder, item.sha)
         except GitError:
             continue
+        yield detached, False
+        missing = {sha for sha in missing if not _resolve(detached, sha)}
+
+
+def _branch_history(git, locations, ref, prefixes, pending):
+    names, sizes, changes, lines = None, {}, None, {}
+    lookup = dict(sorted(prefixes.items(), key=lambda pair: -len(pair[0])))
+    has_history = False
     for folder in locations:
-        if names is None and folder.is_dir() and not _bare(folder):
-            names, sizes = _inventory(folder)
-    return names, {}, sizes, {}, False
+        if not (folder / '.git').exists() and not _bare(folder):
+            continue
+        if names is None:
+            try:
+                names, sizes = _branch_inventory(git, folder, ref)
+            except GitError:
+                pass
+        for commits, on_branch in _histories(git, folder, ref, pending):
+            # Only the branch can supply a file baseline or identify a task
+            # without a recorded commit.
+            eligible = {tid: item for tid, item in pending.items()
+                        if tid not in lines and (on_branch or item.sha)}
+            try:
+                files, counts = _integration_lines(git, folder, commits, lookup, eligible,
+                                                   count_files=on_branch and changes is None)
+            except GitError:
+                continue
+            if on_branch and changes is None:
+                changes = files
+            has_history = True
+            lines.update(counts)
+        if changes is not None and pending.keys() <= lines.keys():
+            break
+    if names is None:
+        for folder in locations:
+            if folder.is_dir() and not _bare(folder):
+                names, sizes = _inventory(folder)
+                if names is not None:
+                    break
+    return names, changes or {}, sizes, {tid: n for tid, n in lines.items() if n}, has_history
 
 
-def evidence(root, plan, config, need_lines):
+def _locate_integrations(integrations, assignments, branches):
+    previous = {}
+    for item in integrations:
+        rid, branch = assignments.get(item.tid, (None, None))
+        rid, branch = item.repository or rid, item.branch or branch
+        keys = [key for key in branches if (not rid or key[0] == rid) and (not branch or key[1] == branch)]
+        if len(keys) == 1:
+            key = keys[0]
+            item.repository, item.branch = key
+            item.previous = previous.get(key)
+            previous[key] = item.sha
+        else:
+            # An ambiguous event cannot be skipped when selecting the previous tip.
+            for key in keys:
+                previous.pop(key, None)
+
+
+def evidence(root, plan, config, need_lines, integrations):
     """One inventory and one history scan per repository and integration branch."""
     folders = local_folders(config)
     result = {}
     git = LocalGit(root)
-    # A recorded integration takes precedence over any guesses from commit titles.
-    by_title = {tid for tid, sha in need_lines.items() if not sha}
-    pending = {tid: sha for tid, sha in need_lines.items() if sha}
-    assignments = {t['id']: (t['repository'], t['integration_branch']) for t in plan['tasks']}
-    branches = _prefixes(plan, root)
-    if config and pending.keys() - assignments.keys():
-        # Older samples can belong to a branch no longer used by the selected plan.
-        for rid, repo in config.data['repositories'].items():
-            for branch in repo['integration_branches']:
-                branches.setdefault((rid, branch), None)
+    selected = {(t['repository'], t['integration_branch']) for t in plan['tasks']}
+    branches, assignments = _prefixes(plan, root, config)
+    _locate_integrations(integrations, assignments, branches)
+    remaining = dict(need_lines)
     for key, prefixes in branches.items():
         rid, branch = key
+        pending = {tid: item for tid, item in remaining.items()
+                   if item.repository in (None, rid) and item.branch in (None, branch)}
+        if key not in selected and not pending:
+            continue
         locations = list(_locations(root, folders, rid, branch))
-        repositories = [f for f in locations if (f / '.git').exists() or _bare(f)]
-        commits = {tid: sha for tid, sha in pending.items() if assignments.get(tid, key) == key}
-        measured = _integration_lines(git, repositories, commits)
-        for tid in measured:
-            del pending[tid]
-        if prefixes is None:
-            names, changes, sizes, lines, has_history = None, {}, {}, {}, False
-        else:
-            names, changes, sizes, lines, has_history = _branch_history(
-                git, locations, repositories, f'refs/heads/{branch}', prefixes, by_title)
-        lines.update({tid: n for tid, n in measured.items() if n})
-        result[key] = names, changes, sizes, lines, has_history or bool(measured)
+        result[key] = _branch_history(git, locations, f'refs/heads/{branch}', prefixes, pending)
+        for tid in result[key][3]:
+            remaining.pop(tid)
     return result
 
 

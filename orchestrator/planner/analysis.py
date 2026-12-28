@@ -32,9 +32,12 @@ class Measurements:
 
     def collect(self, root, plan, config):
         if self.sources is None:
-            samples, source = estimates.history(root)
-            missing = {tid: row['sha'] for tid, row in samples.items() if 'lines' not in row}
-            branches = evidence(root, plan, config, missing)
+            samples, source, integrations = estimates.history(root)
+            missing = {tid: row['integration'] for tid, row in samples.items() if 'lines' not in row}
+            for tid, item in missing.items():
+                if item.sha:
+                    item.read_base(task_state(root, tid) or {})
+            branches = evidence(root, plan, config, missing, integrations)
             self.sources = {key: BranchEvidence(*values) for key, values in branches.items()}
             self.calibration = estimates.calibrate(samples, source, self.sources)
 
@@ -319,9 +322,12 @@ def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, sc
     measurements = measurements or Measurements()
     measurements.collect(root, plan, config)
     report['calibration'] = measurements.calibration
-    if (measurements.calibration['line_sample_size'] < measurements.calibration['sample_size']
-            and not any(branch.has_history for branch in measurements.sources.values())):
-        report['warnings'].append('No local repository history is available to fill in missing line counts.')
+    if measurements.calibration['line_sample_size'] < measurements.calibration['sample_size']:
+        if any(branch.has_history for branch in measurements.sources.values()):
+            report['warnings'].append('Local history could not supply all line counts. Some recorded changes '
+                                      'may be missing from the local copy or have no measurable text changes.')
+        else:
+            report['warnings'].append('No local repository history is available to fill in missing line counts.')
     report['baselines'] = []
     branches = set()
     for tid, task in tasks.items():
