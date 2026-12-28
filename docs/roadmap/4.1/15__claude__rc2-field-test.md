@@ -1,0 +1,20 @@
+# 15 — Prova sul campo della 4.0 rc2 e voci da fare dopo (Claude, 28/12/2026)
+
+Voci raccolte durante lo sviluppo della rc2 e nella prova della rc2 su un progetto nuovo (riscrittura di uno strumento di trascrizione, 6 task, autore ChatGPT, reviewer Claude). Vanno all'inizio della 4.1 perché si incontrano nell'uso normale.
+
+## Dall'istanza di sviluppo e dalla prova sul campo
+- (27/12) tests/test_v10a_history.py QueryTests.test_grep: cerca 'T01' e fallisce tra le 01:00 e le 01:59 UTC, perché combacia con gli orari delle sessioni create dal test. Usare un identificativo che non possa comparire in un orario.
+- (27/12) Manca un comando per rilanciare solo la validazione di un task (es. `task revalidate`). Serve quando un test fallisce per cause esterne: oggi un test che dipende dall'ora costa un giro di sviluppo completo sia a V51 sia a P02.
+- (27/12) FATTO nell istanza v4: il gruppo v3x-v9x è stato diviso in v3x e v4x-v9x, con un limite di 60 minuti per gruppo. Da fare anche nell istanza del Planner quando è ferma, e nella configurazione di esempio del repository.
+- (27/12) Cambiare solo `timeout_seconds` di un passo di validazione segna il mandato come cambiato (`mandate_changed`): P05 è stato rimandato allo sviluppo con i controlli già passati, senza review. Un limite di tempo non dovrebbe far parte dell'impronta del mandato. Al massimo dovrebbe richiedere di rifare i controlli, non lo sviluppo.
+- (28/12) Domanda di quarantena del ramo di integrazione (Q-037): la risposta con --lift-quarantine e testo "1. ..." toglie la quarantena ma non registra la nuova punta, quindi la domanda si ripresenta subito (Q-038). Ha funzionato solo `integration accept orch develop/v4`. La risposta "1" con testo esplicativo dovrebbe accettare, oppure il messaggio dovrebbe indicare il comando.
+- (28/12, prova rc2 su un progetto nuovo) `allowed_paths` rifiuta ogni percorso che inizia con un punto (`plan.py`: `p.startswith(('/', '.'))`): un task non può creare `.gitignore`, `.dockerignore`, `.github/...` o `.editorconfig` nella radice. Ripiego usato: `*.gitignore` (che però il Planner tratta come sovrapposto a tutto) e `Dockerfile.dockerignore`. Ammettere i file nascosti espliciti, rifiutando solo `.`/`..`, `.git/` e le parti già vietate dal repository.
+- (28/12) Planner `analyze`: nomi di file citati senza cartella (`cli.py`, `__init__.py`, `BRIEF.md`) risultano "Outside the allowed paths" anche quando un percorso permesso termina con quel nome (`transcriber/cli.py`) o il file è un riferimento (`tasks/BRIEF.md`). Risolvere i nomi brevi contro i percorsi permessi e i riferimenti prima di avvisare.
+- (28/12) `ork start` su un progetto nuovo con una richiesta `plan apply` in coda risponde "Your project has no tasks yet" e non parte: la richiesta in coda si applica solo al prossimo avvio, che però viene rifiutato. Inoltre il messaggio della coda è ancora in italiano ("Richiesta ... in coda: il servizio non è in esecuzione").
+- (28/12) `orkx status` della rc2 stampa ancora l'intestazione in italiano ("Stato", "Processo: attivo", "heartbeat 4 s fa", "In esecuzione") in un prodotto in inglese.
+- (28/12) La procedura guidata crea un reviewer Claude con --permission-mode dontAsk e nessun comando permesso: il reviewer non può rieseguire i test ('negato dai permessi') e non legge i riferimenti del piano in tasks/ dell'istanza (BRIEF.md). Il reviewer predefinito dovrebbe poter eseguire il comando di validazione in sola lettura e ricevere i file di references.
+- (28/12) Aggiungere una dipendenza a un task già avviato non aggiorna il suo clone: W03 è rimasto sulla base senza W02 ed è fallito 3 volte ('No module named transcriber.engine'). La scelta 'start again from the present project' (RESTART) non compare nelle domande poste dall'AI e non c'è un comando per darla (ork task restart di D21). Ripiego: sostituire il task con uno nuovo (W03B). Quando cambiano le dipendenze di un task avviato, il motore dovrebbe unire la nuova base o proporre RESTART.
+
+## Voci non bloccanti delle review della rc2
+
+Raggruppate per tema nelle note di rilascio della rc2 (`docs/V4-RELEASE-NOTES.md`, sezione Known limitations and planned work).
