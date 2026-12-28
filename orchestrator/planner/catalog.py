@@ -6,7 +6,7 @@ from pathlib import Path
 from ..adapters.protocol import strict_json
 from ..core.projects import inside, same_path
 from . import context
-from .evidence import local_folders
+from .evidence import BranchFiles, local_folders
 from .reviewer import DraftError
 
 try:
@@ -141,7 +141,7 @@ def _codex(path):
     return servers
 
 
-def _files(command, root, folders, home):
+def _files(command, root, folders, home, *, include_missing=False):
     for i, arg in enumerate(command):
         if arg == '--mcp-config':
             values = command[i + 1:]
@@ -163,25 +163,30 @@ def _files(command, root, folders, home):
                 yield path
             else:
                 for base in (root, *folders):
-                    if (base / path).is_file():
+                    if include_missing:
+                        yield base / path
+                    elif (base / path).is_file():
                         yield base / path
                         break
 
 
-def server_files(config, folders, home):
+def server_files(config, folders, home, *, include_missing=False):
     for agent in config.agents.values():
         for cmd in (agent['command'], *agent.get('commands', {}).values()):
-            yield from _files(cmd, config.root, folders, home)
+            yield from _files(cmd, config.root, folders, home, include_missing=include_missing)
 
 
 class Catalog:
     def __init__(self, config, locations, manual=None):
         self.entries = {}
+        self.folders = set()
+        self.warnings = []
         self.warned_link = False
         self.disabled = set()
         self.allowed = None
         home = Path.home()
-        folders = list(dict.fromkeys(folder for folder in locations.values() if folder))
+        paths = [src.checkout if isinstance(src, BranchFiles) else src for src in locations.values()]
+        folders = list(dict.fromkeys(path for path in paths if path))
         originals = local_folders(config)
         project_paths = set(folders)
         for rid, branch in locations:
@@ -193,19 +198,20 @@ class Catalog:
         cmd = author.get('commands', {}).get('code') or author['command']
         for folder in folders:
             self._claude(folder / '.claude', 'project')
-            self._claude_servers(_json(folder / '.mcp.json'), 'project')
+            self._claude_servers(_json(folder / '.mcp.json'), 'project', 'project/')
         self._claude(home / '.claude', 'Claude')
         self._plugins(home / '.claude/plugins')
         self._load_skills(home / '.codex/skills', 'Codex')
         for filename in ('.claude.json', '.claude/settings.json', '.claude/.mcp.json', '.claude/mcp.json'):
             settings = _json(home / filename)
-            self._claude_servers(settings, 'Claude')
+            origin = '~/.claude' if '/' in filename else '~/'
+            self._claude_servers(settings, 'Claude', origin)
             projects = settings.get('projects')
             if isinstance(projects, dict):
                 for path, project in projects.items():
                     if isinstance(project, dict) and any(same_path(path, folder) for folder in project_paths):
-                        self._claude_servers(project, 'Claude project')
-        codex = self._servers(_codex(home / '.codex/config.toml'), 'Codex', self.provider != 'claude-code')
+                        self._claude_servers(project, 'Claude project', origin)
+        codex = self._servers(_codex(home / '.codex/config.toml'), 'Codex', self.provider != 'claude-code', '~/.codex')
         if '--ignore-user-config' in cmd:
             self.disabled.update(codex)
         for arg in cmd:
@@ -217,7 +223,7 @@ class Catalog:
             self.allowed = set()
         for path in sorted(self.private_files):
             servers = _json(path).get('mcpServers', {})
-            names = self._servers(servers, 'project agent', path in active)
+            names = self._servers(servers, 'project agent', path in active, 'agent settings')
             if path in active and isinstance(servers, dict):
                 self.disabled.difference_update(names)
                 if self.allowed is not None:
@@ -230,6 +236,25 @@ class Catalog:
         if manual:
             self.private_files.add(manual.absolute())
             self._manual(manual)
+        # A settings file may exist only on the integration branch.
+        branches = [src.folder for src in locations.values() if isinstance(src, BranchFiles)]
+        if branches:
+            self.private_files.update(server_files(config, branches, home, include_missing=True))
+
+    def summary(self):
+        return dict(count=len(self.entries), folders=sorted(self.folders), warnings=self.warnings)
+
+    def show_summary(self):
+        count = len(self.entries)
+        origins = ', '.join(sorted(self.folders)) or 'none'
+        print(f"Catalog  {count} {'tool' if count == 1 else 'tools'}  |  Sources  {origins}")
+        if count <= 1:
+            self.warn('The catalog is almost empty. An empty suggestion list may mean tools are missing. '
+                      'Check your tool folders or add a catalog with --catalog.')
+
+    def warn(self, message):
+        self.warnings.append(message)
+        print(f'Warning  {message}')
 
     def _plugins(self, root):
         registered = _json(root / 'installed_plugins.json').get('plugins')
@@ -242,8 +267,8 @@ class Catalog:
                 if isinstance(location, str) and inside(Path(location), root):
                     self._load_skills(Path(location) / 'skills', 'Claude plugin')
 
-    def _claude_servers(self, settings, source):
-        self._servers(settings.get('mcpServers'), source, self.provider != 'codex')
+    def _claude_servers(self, settings, source, origin):
+        self._servers(settings.get('mcpServers'), source, self.provider != 'codex', origin)
         disabled = settings.get('disabledMcpServers')
         if self.provider != 'codex' and isinstance(disabled, list):
             self.disabled.update(name for name in disabled if valid_name(name))
@@ -254,7 +279,7 @@ class Catalog:
 
     def _warn_link(self):
         if not self.warned_link:
-            print('Warning  Skipped linked skill files or folders. Use --catalog to list them manually.')
+            self.warn('Skipped linked skill files or folders. Use --catalog to list them manually.')
             self.warned_link = True
 
     def _load_skills(self, folder, source, plugins=False):
@@ -271,14 +296,21 @@ class Catalog:
             name = fields.get('name') or fallback
             if valid_name(name):
                 self._add('skill', name, fields.get('description', ''), source)
+                if source.startswith('project '):
+                    self.folders.add('project/.claude/' + folder.name)
+                elif source == 'Claude plugin':
+                    self.folders.add('~/.claude/plugins')
+                else:
+                    self.folders.add('~/' + folder.relative_to(Path.home()).as_posix())
 
-    def _servers(self, servers, source, for_author):
+    def _servers(self, servers, source, for_author, origin):
         names = set()
         if isinstance(servers, dict):
             for name, settings in servers.items():
                 if not valid_name(name) or not isinstance(settings, dict):
                     continue
                 self._add('mcp', name, public_text(settings.get('description')), source)
+                self.folders.add(origin)
                 if not for_author:
                     continue
                 self.configured.add(name)
@@ -315,6 +347,7 @@ class Catalog:
                         or not isinstance(installed, bool) or not isinstance(description, str)):
                     raise ValueError
                 self._add(kind, name, public_text(description) if kind == 'mcp' else description, source, installed)
+                self.folders.add('--catalog')
         except (OSError, ValueError, AttributeError, KeyError, RecursionError) as exc:
             raise DraftError('Check --catalog. Supply a JSON list of tools with type and name.') from exc
 

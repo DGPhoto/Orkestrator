@@ -48,9 +48,11 @@ The reviewer selected by `roles.reviewer` must have an explicit `commands.review
 
 The Planner also accepts the project wizard's review commands. It runs Codex in a read-only session outside the project and disables Claude's tools for the draft. It keeps the working folder, prompt and adapter logs in temporary storage under the output folder. For `analyze --tools` without `--json` it uses the system temporary folder. Use a trusted installation of the reviewer. Checking the command cannot isolate everything the provider program can read or record under your user account.
 
-The reviewer receives the request, repository names, allowed integration branches, a file list and up to 8 KiB of UTF-8 text per cited file. When the Planner finds tools it also shares README text and tool names, types and descriptions as explained under [Tools to consider](#tools-to-consider). The combined input data is limited to 128 KiB. The Planner prefers the local integration copy, then a local repository or exported project folder. These copies may contain uncommitted changes. Without a local copy it cannot include project files or their contents.
+The reviewer receives the request, repository names, allowed integration branches, a file list and up to 8 KiB of UTF-8 text per cited file. The Planner includes the README even when the tool catalog is empty. When available, tool names, types and descriptions are shared as explained under [Tools to consider](#tools-to-consider). The combined input data is limited to 128 KiB.
 
-The Planner skips hidden files, links, ignored files, files outside the repository rules and common credential names. File names cannot identify every secret. Only cite files safe to share and keep sensitive data out of the request.
+For `draft`, `tools` and `split --assist`, the Planner first looks for the instance's integration copy. It can read the README and cited files directly from the saved integration branch even when the files are absent from the working folder. It can also use an existing local repository or exported project folder. A regular folder can contain uncommitted changes. The Planner never downloads files or switches branches. If no local copy is available, a warning names the repository and branch that lack project context. The reviewer can still use the text you supplied.
+
+The Planner skips hidden files, links, ignored files, files outside the repository rules and common credential names. When reading directly from a branch, it checks that branch's ignore rules and skips files larger than 8 MiB before loading their contents. File names cannot identify every secret. Only cite files safe to share and keep sensitive data out of the request.
 
 Check the warnings for shortened input and paths detected in the request for which no excerpt was sent. For example, the Planner omits excerpts from binary files and text it cannot decode as UTF-8. A file name can still appear in the request or the file list. The draft must use individual file paths, include acceptance criteria and keep the project's approval and validation settings. Check that the proposed work covers your request.
 
@@ -136,13 +138,15 @@ To flag missing tools, name them explicitly in the assignment. Use `skill: writi
 
 ### What the reviewer receives
 
-These requests use the [reviewer settings](#reviewer-settings-and-data-shared) and can use your provider quota. For tool suggestions the Planner shares the start of each available README (up to 8 KiB under the same file rules as draft), plan heading fields such as title, description and priorities, the selected assignments and the catalog names, types and descriptions. Keep these texts safe to share. Tool instructions, server commands, environment settings, headers and connection addresses are excluded. The Planner omits server descriptions that look like connection details.
+These requests use the [reviewer settings](#reviewer-settings-and-data-shared) and can use your provider quota. For tool suggestions the Planner shares the start of each available README (up to 8 KiB under the same file rules as draft), plan heading fields such as title, description and priorities, the selected assignments, excerpts of files they cite (up to 8 KiB each under the same rules) and the catalog names, types and descriptions. Keep these texts safe to share. Tool instructions, server commands, environment settings, headers and connection addresses are excluded. The Planner omits server descriptions that look like connection details.
 
 If the Planner recognizes MCP server settings in a README excerpt or plan heading field, it omits that excerpt or field and warns you. This includes JSON and TOML examples. Keep a general project description in a separate heading field if the README contains configuration examples. Tool descriptions containing server settings are omitted. The map also hides fields containing these settings in completed tasks.
 
 Remove server settings from assignments before requesting a review. A split copies the entire plan, so the Planner checks the source plan for server settings before displaying the assignments. It also checks proposed drafts and splits before saving them. If a check fails, keep the settings in their configuration file and refer to the server by name in your plan.
 
 An assignment including its description file must fit in 32 KiB. The Planner may send multiple groups of assignments to keep each input within 128 KiB. It reserves up to 64 KiB for the README excerpts, plan heading and catalog together. It shortens tool descriptions first, keeping all names. If these still do not fit, `draft` and `split --assist` warn you and continue without suggestions. For `tools`, `analyze --tools` and `map --tools`, reduce the catalog or heading and retry. A failed review, timeout or invalid reply stops publication and leaves any previous report in place.
+
+Check **Catalog** before interpreting an empty suggestion list. It shows the number of distinct tools and the folders or settings that supplied them. `~` stands for your home folder. With zero or one tool the Planner warns that the catalog is almost empty. Check the folders below or add a manual catalog. An empty list can reflect limited choices or missing project context. The JSON from `tools` and `analyze --tools` includes `catalog.count`, `catalog.folders` and `catalog.warnings`.
 
 ### Where tools come from
 
@@ -170,9 +174,12 @@ Use `--catalog FILE` with `tools`, `analyze --tools`, `map --tools`, `draft` or 
 The opening summary shows how many tasks remain, how many completed tasks were excluded, how many can start together, the number of conflicting pairs and the most frequent warnings. With `--all` the task count covers the entire plan.
 
 1. **Correct errors first.** A missing or unreadable plan, a dependency cycle or another plan error returns exit code 1. The analysis stops before estimating starts. A readable `project.json` lets the engine check the repositories, branches, roles and validation steps. Without usable settings, the report lists the missing checks.
-2. **Check the first start.** The estimate assumes free slots, available services and all required approvals. It considers approved tasks with no outstanding dependencies in priority order, then by ID. Each must be compatible with every task already chosen. The theoretical count uses this order. The second count caps it at the smaller of `workers.development` and the author's `max_sessions`. Unknown limits appear as `null` in JSON. Tasks still in progress remain in the estimate. The running service makes the final decision using the current state.
-3. **Review conflicts.** Each pair has a reason. The engine considers overlapping allowed paths and shared resources in the same repository. It excludes tasks already ordered by direct or indirect dependencies and tasks without approved status. Pattern overlap is conservative. Narrow the paths when possible. Add a dependency if the order matters.
-4. **Review each task.** Compare its allowed paths with the files named in its description. An outside file may be a reference that the task only reads. Check whether it really needs permission to change that file.
+2. **Check the first start.** The estimate assumes free slots, available services and all required approvals. It gives priority to work in progress, then considers other approved tasks with no outstanding dependencies in priority order, breaking ties by ID. Each must be compatible with every task already chosen. The theoretical count uses this order. The second count caps it at the smaller of `workers.development` and the author's `max_sessions`. Unknown limits appear as `null` in JSON. Tasks still in progress remain in the estimate. The running service makes the final decision using the current state.
+3. **Check the whole schedule.** Each task takes one step, including work in progress. At every step the Planner fills available slots with compatible tasks whose prerequisites are complete. All tasks in that step finish before the next step begins. Without usable settings there is no slot limit. The estimate excludes unapproved tasks and warns about work waiting for them. File counts describe scope and do not estimate duration.
+   - **Steps** counts the groups needed to finish the scheduled work. **Critical path** shows one task per step. A task may wait for a dependency, a conflict to clear or a free slot. When several tasks could explain the delay, the Planner prefers a direct dependency, then a conflict, then the first task occupying a slot.
+   - **Maximum parallelism** is the largest group. **Average parallelism** is the number of scheduled tasks divided by the number of steps. Both are zero when no work can run.
+4. **Review conflicts.** Each pair has a reason and shows the overlapping paths for each task. The engine considers overlapping allowed paths and shared resources in the same repository. It excludes tasks already ordered by direct or indirect dependencies and tasks without approved status. Pattern overlap is conservative. Narrow the paths when possible. Add a dependency if the order matters.
+5. **Review each task.** Compare its allowed paths with the files named in its description. An outside file may be a reference that the task only reads. Check whether it really needs permission to change that file.
 
 For example, consider four approved tasks in the same repository with equal priority and two available slots.
 
@@ -205,7 +212,7 @@ Here, 10 cited files are within the limit and 11 trigger a warning. When compari
 
 ## Use the JSON report
 
-The JSON identifies the selected file in `plan_file` and records the `--all` setting in `include_completed`. A successful analysis includes `excluded_completed` (a count), `baselines` (history and limits by repository and branch), `errors`, general `warnings`, `conflicts`, `first_start` and `tasks`. Each task includes its own warnings, counts, outstanding dependencies and predecessors. The JSON retains the detailed comparison sample when available and the effective thresholds for each task. Conflicts include both a short explanation and the engine's detailed reasons. Without `--tools`, the same inputs, saved states, local files and history produce the same JSON bytes. Reviewer suggestions may vary.
+The JSON identifies the selected file in `plan_file` and records the `--all` setting in `include_completed`. A successful analysis includes `excluded_completed` (a count), `baselines` (history and limits by repository and branch), `errors`, general `warnings`, `conflicts`, `first_start` and `tasks`. Each task includes its own warnings, counts, outstanding dependencies and predecessors. The JSON retains the detailed comparison sample when available and the effective thresholds for each task. Each conflict includes a short explanation, detailed reasons and the overlapping paths by task in `scopes`. The report lists active task IDs in `in_progress`. The `simulation` object contains `schedule` (an ordered list of groups of task IDs), `steps`, `critical_path`, `max_parallelism` and `average_parallelism`. Without `--tools`, the same inputs, saved states, local files and history produce the same JSON bytes. Reviewer suggestions may vary.
 
 Warnings, including conflicts, return exit code 0 for a valid plan. If the requested output cannot be saved, the command warns on standard error and keeps the plan's exit code. Check that the output was saved before using it. An earlier report may still exist.
 
@@ -235,7 +242,7 @@ The Planner tries the local rules first. If they cannot identify separate groups
 
 The request uses the same read-only command checks, temporary workspace and time limit as `draft` and can use your provider quota. Review the [reviewer settings](#reviewer-settings-and-data-shared) before you start.
 
-The reviewer receives the task ID, title, objective, description including any description file, allowed paths and acceptance criteria (up to 32 KiB together). The Planner can add a filtered list of local file names within those paths, up to 128 KiB total. If the catalog has entries, the reviewer also receives the [project and tool context](#tools-to-consider). Other assignments stay private. Keep sensitive data out of the selected assignment.
+The reviewer receives the task ID, title, objective, description including any description file, allowed paths and acceptance criteria (up to 32 KiB together). The Planner can add a filtered list of file names within those paths, excerpts of cited files within them and the README, up to 128 KiB total. The [project and tool context](#tools-to-consider) includes tool descriptions when available. Other assignments stay private. Keep sensitive data out of the selected assignment.
 
 Each part needs a title, instructions, individual files and acceptance criteria. The Planner checks the files against the original paths and project rules. Parts sharing a file must be ordered by a dependency. Each original criterion must appear unchanged in at least one part. Check the assignments and dependencies under **After**.
 
@@ -243,7 +250,11 @@ The reviewer is asked to mark files used for context as read-only. If a part men
 
 For task A, every split needs the IDs A1 and A2. If either is already in the plan, even with different capitalization, the Planner stops before contacting the reviewer. It checks any additional IDs when it validates the proposal. If the plan or the selected task's description file changes during review, the Planner discards the proposal. Check the latest instructions and run the command again.
 
-With `--assist`, the Planner saves a proposal only if the number of conflicting pairs falls or more tasks can start with the available slots. If neither improves, it explains why and exits successfully without saving. A failed review or invalid proposal returns exit code 1. The output folder may remain empty. Nothing is applied automatically.
+With or without `--assist`, the Planner saves a proposal if the remaining work takes **fewer steps**, or if **average parallelism increases with the same number of steps**. A longer schedule is rejected even if the split removes conflicts or lets more tasks start immediately. If the estimate does not improve, the Planner explains why and exits successfully without saving a proposal.
+
+For example, A and B both wait for P, which is already running. A and B both allow `src/*`. With two slots the schedule is P, then A, then B. Splitting A into A1 and A2 with separate files lets them run together after P. B still waits because its paths overlap both parts. Both schedules start with P alone and finish in three steps. Average parallelism rises from 1.00 to 1.33 and maximum parallelism rises from one to two. The Planner accepts the split, explains the two conflicts and suggests narrowing B's `src/*` if possible.
+
+If work starts or finishes during the review, check the latest state and repeat the comparison. A failed review or invalid proposal returns exit code 1. The output folder may remain empty. Nothing is applied automatically.
 
 ### Reproduce the two-slot example
 
@@ -310,6 +321,9 @@ The first command prints both analyses. The second checks the saved proposal ind
 | First start without slot limits | A | A1, A2, B, C |
 | First start with two slots | A | A1, A2 |
 | D waits for | A | A1 and A2 |
+| Steps | 3 | 3 |
+| Maximum parallelism | 2 | 2 |
+| Average parallelism | 1.33 | 1.67 |
 
 Check that A1 keeps the search criterion and A2 keeps the export criterion. Both keep the shortcut instruction and “Checks pass”. Try changing A to a single goal such as “Keep src/a and src/x identical.” with one matching criterion. Run `split` again with a fresh output folder. The report explains why the work stays together.
 

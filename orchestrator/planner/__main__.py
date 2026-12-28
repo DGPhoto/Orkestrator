@@ -64,7 +64,8 @@ def _save(target, text, root, source, config, *, mapping=False):
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def _suggest_tools(args, config, plan, source, rows):
+def _suggest_tools(args, config, plan, source, report):
+    rows = report['tasks']
     standalone = args.command == 'tools'
     if not config:
         raise DraftError('Check project.json and the reviewer settings.')
@@ -84,8 +85,9 @@ def _suggest_tools(args, config, plan, source, rows):
     recommend(config, plan, rows, target.parent if target else None, catalog, locations)
     if target and (not direct_path(target) or catalog.protected(target)):
         raise DraftError('The output path changed during the review. Choose a direct path and try again.')
+    report['catalog'] = catalog.summary()
     if standalone:
-        result = {'plan_file': str(source), 'tasks': [
+        result = {'plan_file': str(source), 'catalog': report['catalog'], 'tasks': [
             {k: row[k] for k in ('id', 'tools_to_consider', 'warnings')} for row in rows]}
         _save(target, json.dumps(result, indent=2) + '\n', config.root, source, config, mapping=True)
         for row in rows:
@@ -162,7 +164,7 @@ def main(argv=None):
             print(render(report))
             return 1
         try:
-            _suggest_tools(args, config, plan, source, report['tasks'])
+            _suggest_tools(args, config, plan, source, report)
             if standalone:
                 return 0
         except DraftError as exc:

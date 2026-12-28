@@ -34,24 +34,29 @@ def project_context(config, locations, catalog, plan=None, *, optional=False):
             print('Warning  Omitted the plan priorities because they contain server settings.')
         elif all(isinstance(p, str) for p in priorities):
             data['plan']['priorities'] = priorities
-    seen = set()
+    catalog.show_summary()
     for (rid, branch), folder in locations.items():
-        if not folder or folder in seen:
+        key = f'{rid}/{branch}'
+        if not folder:
+            catalog.warn(f'No local project copy is available for {key}. '
+                         'The reviewer will receive no README or file excerpts for it.')
             continue
-        seen.add(folder)
         visible = context._visible(folder, config, Perimeter(config.repo(rid)), top_only=True)
         for name in visible:
             if name.lower() in ('readme.md', 'readme', 'readme.txt', 'readme.rst'):
-                path = context.check_path(folder, name)
-                excerpt, shortened = (None, False) if path in catalog.private_files else context._excerpt(path)
-                if excerpt is None:
-                    print(f'Warning  The README was omitted for {rid}/{branch}. '
-                          'Check for server settings or invalid text.')
+                excerpt, shortened = context.excerpt(folder, name, catalog.private_files)
                 if excerpt:
-                    data['readme'][f'{rid}/{branch}'] = excerpt
+                    data['readme'][key] = excerpt
                     if shortened:
                         data['readme_shortened'] = True
                     break
+        if key not in data['readme']:
+            catalog.warn(f'The README was omitted for {key}. Check that it is available, safe to share '
+                         'and saved as UTF-8 text.')
+    if optional and not catalog.entries:
+        data.pop('catalog')
+        if not data['readme']:
+            data.pop('readme')
     for entry in catalog.entries.values():
         data['catalog'].append({k: entry[k] for k in ('type', 'name', 'description')})
     # Preserve all names, shortening long descriptions equally across domains.
@@ -60,7 +65,7 @@ def project_context(config, locations, catalog, plan=None, *, optional=False):
         return data
     length = 120
     while True:
-        for entry in data['catalog']:
+        for entry in data.get('catalog', []):
             entry['description'] = entry['description'][:length]
         if context._size(data) <= limit:
             print('Warning  Tool descriptions were shortened for the reviewer.')
@@ -70,7 +75,8 @@ def project_context(config, locations, catalog, plan=None, *, optional=False):
         length //= 2
     if optional:
         print('Warning  The project context is too large. Continuing without tool suggestions.')
-        return {}
+        readme = {'readme': data.get('readme', {})}
+        return readme if context._size(readme) <= limit else {}
     raise DraftError('The project context is too large. Shorten the catalog or plan header.')
 
 
@@ -171,13 +177,23 @@ def recommend(config, plan, rows, out, catalog, locations, *, optional=False):
     """Attach verified advice to report rows. Publish nothing until every batch succeeds."""
     tasks = tasks_by_id(plan)
     extra = project_context(config, locations, catalog, plan, optional=optional)
-    if not extra:
+    if 'catalog' not in extra:
         return
     assignments = {}
+    inventories = {}
+    budget = context.INPUT_BYTES - context._size({**extra, 'tasks': []})
     for row in rows:
         task = tasks[row['id']]
         data = context.assignment(config, task, catalog.private_files)
         data.update(repository=task['repository'], integration_branch=task['integration_branch'])
+        key = task['repository'], task['integration_branch']
+        folder = locations[key]
+        if folder:
+            if key not in inventories:
+                inventories[key] = set(context._visible(folder, config, Perimeter(config.repo(key[0]))))
+            context.add_excerpts(data, folder, inventories[key], catalog.private_files, budget - 1)
+            if data['truncated']:
+                catalog.warn(f"Some file excerpts for {task['id']} were shortened or omitted.")
         assignments[task['id']] = data
 
     def review(batch):
@@ -185,7 +201,6 @@ def recommend(config, plan, rows, out, catalog, locations, *, optional=False):
         return _selection(reply, batch.keys())
 
     selected = {}
-    budget = context.INPUT_BYTES - context._size({**extra, 'tasks': []})
     batch = {}
     remaining = budget
     for tid, data in assignments.items():

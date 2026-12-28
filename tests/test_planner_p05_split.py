@@ -306,10 +306,21 @@ class AssistedSplit(unittest.TestCase):
         self.tasks.append(task('B', 'src/b.py'))
         save(self.current, self.plan)
         self.parts[1].update(allowed_paths=['src/a.py'], depends_on=['A1'])
+        rejected = self.run_split('--task', 'A', '--assist')
+        self.assertIn('The split adds steps', rejected)
+        self.assertIn('Conflicts (0)', rejected)
+        self.assertFalse((self.out / 'plan.json').exists())
+        # Starting B earlier now also releases C.
+        self.tasks.append(task('C', 'doc/c', depends_on=['B']))
+        save(self.current, self.plan)
         log = self.run_split('--task', 'A', '--assist', saved=True)
         self.assertIn('Conflicts (1)', log)
         self.assertIn('Conflicts (0)', log)
+        self.assertIn('Average parallelism increases', log)
         self.assertEqual(self.proposed()['A2']['depends_on'], ['P', 'A1'])
+        for tid, part in zip(('A1', 'A2'), self.parts):
+            self.assertEqual(self.proposed()[tid]['allowed_paths'], ['src/a.py'])
+            self.assertEqual(self.proposed()[tid]['acceptance_criteria'], part['acceptance_criteria'])
 
     def test_cycle_and_valid_but_unhelpful_split_are_not_saved(self):
         self.parts[1]['depends_on'] = ['A1']
@@ -345,16 +356,27 @@ class AssistedSplit(unittest.TestCase):
         self.during_review = lambda: save(self.current, {**self.plan, 'priorities': ['normal']})
         self.assertIn('source plan changed', self.run_split('--task', 'A', '--assist', expected=1))
 
-    def test_fewer_conflicts_suffice_with_only_one_slot(self):
+    def test_fewer_conflicts_require_a_schedule_improvement(self):
         self.project['workers']['development'] = 1
         save(self.settings, self.project)
         self.tasks.extend([task('B', 'src/other.py'), task('C', 'src/more.py')])
         save(self.current, self.plan)
-        log = self.run_split('--assist', saved=True)
+        log = self.run_split('--assist')
         self.assertIn('Conflicts (2)', log)
         self.assertIn('Conflicts (0)', log)
         self.assertEqual(log.count('Can start now  1 with available slots'), 2)
-        self.assertIn('A1', self.proposed())
+        self.assertIn('The split adds steps', log)
+        self.assertFalse((self.out / 'plan.json').exists())
+        self.project['workers']['development'] = 2
+        save(self.settings, self.project)
+        log = self.run_split('--assist', saved=True)
+        self.assertIn('Average parallelism increases', log)
+        tasks = self.proposed()
+        self.assertIn('A1', tasks)
+        self.assertEqual(tasks['D']['depends_on'], ['A1', 'A2'])
+        for tid, part in zip(('A1', 'A2'), self.parts):
+            self.assertEqual(tasks[tid]['allowed_paths'], part['allowed_paths'])
+            self.assertEqual(tasks[tid]['acceptance_criteria'], part['acceptance_criteria'])
 
     def test_deterministic_split_rechecks_state_in_explicit_plan(self):
         self.parent['description'] = 'Find labels in src/a.py. Export from src/b.py.'

@@ -23,10 +23,13 @@ class LocalGit(Git):
         super().__init__(root, env)
 
     def run(self, cwd, *args):
-        if args[0] not in ('ls-tree', 'log', 'diff'):
+        return self.read_bytes(cwd, *args).decode('utf-8', errors='replace')
+
+    def read_bytes(self, cwd, *args):
+        if args[0] not in ('ls-tree', 'log', 'diff', 'show'):
             raise ValueError('Only local file and history checks are supported.')
         cmd = ['git', *self.safe, '-c', 'log.showSignature=false', args[0]]
-        if args[0] == 'diff':
+        if args[0] in ('diff', 'show'):
             cmd.extend(['--no-ext-diff', '--no-textconv'])
         cmd.extend(args[1:])
         try:
@@ -36,7 +39,47 @@ class LocalGit(Git):
                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise GitError('Local history unavailable.') from exc
-        return result.stdout.decode('utf-8', errors='replace')
+        return result.stdout
+
+
+class BranchFiles:
+    """Read a local integration branch without relying on what is checked out."""
+
+    def __init__(self, root, folder, branch, bare):
+        self.folder = folder
+        self.checkout = None if bare else folder
+        self.git = LocalGit(root)
+        self.ref = f'refs/heads/{branch}'
+        self.files = {}
+        self.links = set()
+        self.directories = set()
+        tree = self.git.read_bytes(folder, 'ls-tree', '-r', '-l', '-z', self.ref, '--')
+        for record in tree.split(b'\0'):
+            meta, sep, raw = record.partition(b'\t')
+            if not sep:
+                continue
+            try:
+                name = raw.decode('utf-8')
+            except UnicodeDecodeError:
+                continue
+            parent = name.rpartition('/')[0]
+            while parent and parent not in self.directories:
+                self.directories.add(parent)
+                parent = parent.rpartition('/')[0]
+            fields = meta.split()
+            if len(fields) == 4 and fields[0] in (b'100644', b'100755') and fields[3].isdigit():
+                self.files[name] = int(fields[3])
+            else:
+                self.links.add(name)
+
+    def read(self, name, limit):
+        # Git returns the whole blob. Check its size before buffering it.
+        if name not in self.files or self.files[name] > limit:
+            return None
+        try:
+            return self.git.read_bytes(self.folder, 'show', f'{self.ref}:{name}', '--')
+        except GitError:
+            return None
 
 
 def local_folders(config):

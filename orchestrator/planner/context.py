@@ -5,11 +5,11 @@ import re
 import stat
 from pathlib import Path, PureWindowsPath
 
-from ..core.gitops import Perimeter
+from ..core.gitops import GitError, Perimeter
 from ..core.projects import same_path
-from ..core.storage import Exclusions, _read_gitignore
+from ..core.storage import Exclusions, GITIGNORE_MAX_BYTES, _read_gitignore
 from ..core.util import canonical_json, safe_name
-from .evidence import cited_files, local_folders
+from .evidence import BranchFiles, cited_files, local_folders
 from .reviewer import DraftError
 
 REQUEST_BYTES = 32 * 1024
@@ -41,6 +41,10 @@ def _regular_file(path):
 
 def check_path(folder, name):
     """Check each existing component, including dangling links and Windows junctions."""
+    if isinstance(folder, BranchFiles):
+        if any(part.as_posix() in folder.links for part in (Path(name), *Path(name).parents)):
+            raise DraftError('A file path crosses a link. Choose a file directly inside the repository.')
+        folder = folder.checkout
     path = folder
     for part in name.split('/'):
         if (part in ('', '.', '..') or part.endswith((' ', '.')) or PureWindowsPath(part).is_reserved()
@@ -52,6 +56,13 @@ def check_path(folder, name):
         if is_link(path):
             raise DraftError('A file path crosses a link. Choose a file directly inside the repository.')
     return path
+
+
+def is_directory(folder, name):
+    """Validate a proposed path even when only the branch inventory is available."""
+    path = check_path(folder, name)
+    return ((isinstance(folder, BranchFiles) and name in folder.directories)
+            or (path is not None and path.is_dir()))
 
 
 _SERVER_SETTINGS = re.compile(
@@ -117,16 +128,57 @@ def copies(config):
                 if not folder.is_dir():
                     continue
                 folder = folder.resolve(strict=True)
-                if folder == root or ((folder / 'HEAD').is_file() and (folder / 'objects').is_dir()):
+                if folder == root:
                     continue
+                bare = (folder / 'HEAD').is_file() and (folder / 'objects').is_dir()
+                if bare or (folder == integration and (folder / '.git').exists()):
+                    try:
+                        yield rid, branch, BranchFiles(root, folder, branch, bare)
+                        break
+                    except GitError:
+                        if bare:
+                            continue
                 yield rid, branch, folder
                 break
             else:
                 yield rid, branch, None
 
 
+def _branch_names(branch, patterns, perimeter, top_only):
+    """Apply ignore files from the same branch, including nested rules."""
+    sources = []
+    excluded = set()
+    rules = Exclusions(patterns)
+    names = branch.files.keys() | branch.links
+    for name in sorted(names, key=lambda n: (n.rpartition('/')[2] != '.gitignore', n)):
+        parts = name.split('/')
+        if top_only and len(parts) != 1:
+            continue
+        if any(p.startswith('.') or _PRIVATE.search(p) for p in parts[:-1]):
+            continue
+        if any('/'.join(parts[:i]) in excluded for i in range(len(parts))):
+            continue
+        if name == '.gitignore' or name.endswith('/.gitignore'):
+            base = name.rpartition('/')[0]
+            if base and rules.excluded(base, True):
+                continue
+            raw = branch.read(name, GITIGNORE_MAX_BYTES)
+            if raw is None or len(raw) > GITIGNORE_MAX_BYTES:
+                excluded.add(base)
+            else:
+                sources.append((base, raw.decode('utf-8', 'replace').splitlines()))
+                rules = Exclusions(patterns, sources=sources)
+            continue
+        if (name in branch.files and not parts[-1].startswith('.') and not _PRIVATE.search(parts[-1])
+                and not rules.excluded(name) and perimeter.allowed(name)):
+            yield name
+
+
 def _visible(folder, config, perimeter, *, top_only=False):
     patterns = (config.data.get('storage') or {}).get('ignore', [])
+    if isinstance(folder, BranchFiles):
+        yield from _branch_names(folder, patterns, perimeter, top_only)
+        return
     exclusions = Exclusions(patterns)
     sources = []
     for directory, dirs, files in os.walk(folder):
@@ -179,10 +231,12 @@ def assignment(config, task, private=()):
 
 def split_inputs(config, task, folder, perimeter, extra=None, private=()):
     data = assignment(config, task, private)
-    data.update(extra or {}, files=[], truncated=False)
+    data.update(extra or {}, files=[], excerpts={}, truncated=False)
     if folder:
+        names = set(_visible(folder, config, perimeter))
+        add_excerpts(data, folder, names, private, INPUT_BYTES)
         remaining = INPUT_BYTES - _size(data)
-        for name in _visible(folder, config, perimeter):
+        for name in sorted(names):
             remaining -= _size(name) + 1
             if remaining < 0:
                 data['truncated'] = True
@@ -191,9 +245,22 @@ def split_inputs(config, task, folder, perimeter, extra=None, private=()):
     return data
 
 
-def _excerpt(path):
-    with path.open('rb') as stream:
-        raw = stream.read(EXCERPT_BYTES + 1)
+def excerpt(folder, name, private):
+    if isinstance(folder, BranchFiles):
+        path = folder.folder / name
+        check_path(None, name)
+    else:
+        path = check_path(folder, name)
+    if settings_file(path) or path in private:
+        return None, False
+    if isinstance(folder, BranchFiles):
+        raw = folder.read(name, 8 * 1024 * 1024)
+        if raw is None:
+            return None, False
+        raw = raw[:EXCERPT_BYTES + 1]
+    else:
+        with path.open('rb') as stream:
+            raw = stream.read(EXCERPT_BYTES + 1)
     if b'\0' in raw:
         return None, False
     truncated = len(raw) > EXCERPT_BYTES
@@ -204,6 +271,29 @@ def _excerpt(path):
         return (None, False) if server_definition(text) else (text, truncated)
     except UnicodeDecodeError:
         return None, False
+
+
+def _include(entry, folder, selected, private, remaining, data):
+    for name in sorted(selected):
+        text, truncated = excerpt(folder, name, private)
+        if text is None:
+            continue
+        cost = _size({name: text})
+        if cost > remaining:
+            data['truncated'] = True
+            break
+        entry['excerpts'][name] = text
+        remaining -= cost
+        if truncated:
+            data['truncated'] = True
+    return remaining
+
+
+def add_excerpts(data, folder, names, private, budget):
+    text = '\n'.join([data['title'], data['objective'], data['description'], *data['acceptance_criteria']])
+    selected = names.intersection(cited_files(text, names, data['allowed_paths']))
+    data.update(excerpts={}, truncated=False)
+    _include(data, folder, selected, private, budget - _size(data), data)
 
 
 def inputs(config, request, locations, extra=None, private=()):
@@ -226,8 +316,8 @@ def inputs(config, request, locations, extra=None, private=()):
         perimeter = Perimeter(config.repo(entry['repository']))
         files = entry['files']
         budget = per_copy
-        for name in cited:
-            check_path(folder, name)
+        for name in sorted(cited):
+            check_path(None if isinstance(folder, BranchFiles) else folder, name)
         selected = set()
         for name in _visible(folder, config, perimeter):
             if name in cited:
@@ -242,19 +332,5 @@ def inputs(config, request, locations, extra=None, private=()):
             budget -= cost
         known = set(files)
         selected.update(known.intersection(cited_files(request, known)))
-        for name in sorted(selected):
-            path = check_path(folder, name)
-            if settings_file(path) or path in private:
-                continue
-            excerpt, truncated = _excerpt(path)
-            if excerpt is None:
-                continue
-            cost = _size({name: excerpt})
-            if cost > remaining:
-                data['truncated'] = True
-                break
-            entry['excerpts'][name] = excerpt
-            remaining -= cost
-            if truncated:
-                data['truncated'] = True
+        remaining = _include(entry, folder, selected, private, remaining, data)
     return data

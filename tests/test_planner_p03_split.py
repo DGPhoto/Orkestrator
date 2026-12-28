@@ -185,7 +185,15 @@ class Split(unittest.TestCase):
         self.assertFalse(self.out.exists())
         (self.instance / 'goals.md').write_text('Add search to src/a and src/index.\nAdd export to src/x.',
                                                 encoding='utf-8')
+        rejected = self.run_split('--task', 'A')
+        self.assertIn('The split adds steps', rejected)
+        self.assertFalse(self.out.exists())
+        # B and C can use the second slot while the children share the catalog.
+        self.tasks[1]['depends_on'] = self.tasks[2]['depends_on'] = ['P']
+        self.tasks.append(task('F', 'doc/f', depends_on=['C']))
+        self.write()
         log = self.run_split('--task', 'A')
+        self.assertIn('Average parallelism increases', log)
         tasks = self.proposed()
         for tid in ('A1', 'A2'):
             for field in ('depends_on', 'shared_resources', 'validation', 'required_roles',
@@ -207,10 +215,26 @@ class Split(unittest.TestCase):
         self.write()
         self.assertIn('Use --task ID', self.run_split())
         self.assertFalse(self.out.exists())
-        self.run_split('--task', 'A')
-        tasks = self.proposed()
+        # A suspended task cannot improve the schedule. Inspect the checked copy.
+        with patch.object(analysis, 'analyze', wraps=analysis.analyze) as analyze:
+            log = self.run_split('--task', 'A')
+        self.assertIn('No improvement', log)
+        self.assertFalse(self.out.exists())
+        tasks = engine.tasks_by_id(analyze.call_args.args[0])
         for tid in ('A1', 'A2'):
             self.assertEqual(tasks[tid]['status'], 'suspended')
+            self.assertEqual(tasks[tid]['approval_required'], [])
+        self.tasks = [self.parent, task('D', 'doc/d', depends_on=['A'])]
+        self.parent.update(status='approved', shared_resources=['catalog'])
+        self.write()
+        self.assertIn('The split adds steps', self.run_split('--task', 'A'))
+        self.assertFalse(self.out.exists())
+        del self.parent['shared_resources']
+        self.write()
+        self.assertIn('Average parallelism increases', self.run_split('--task', 'A'))
+        tasks = self.proposed()
+        for tid in ('A1', 'A2'):
+            self.assertEqual(tasks[tid]['status'], 'approved')
             self.assertEqual(tasks[tid]['approval_required'], [])
 
     def test_rank_by_conflicts_then_citations_and_skip_indivisible(self):
@@ -219,12 +243,20 @@ class Split(unittest.TestCase):
                        task('F', 'text/*', description='Edit text/a and text/b. Review text/c.'),
                        task('G', 'text/g'), task('H', 'text/h')]
         self.write()
+        rejected = self.run_split('--task', 'F')
+        self.assertIn('The split adds steps', rejected)
+        self.assertFalse(self.out.exists())
+        self.tasks.append(task('U', 'doc/u'))
+        self.write()
         log = self.run_split().split('Tasks to check in order')[1]
         self.assertLess(log.index('X  Conflicts'), log.index('F  Conflicts'))
         self.assertLess(log.index('F  Conflicts'), log.index('A  Conflicts'))
         self.assertIn('No split for X', log)
         self.assertIn('Split F into F1, F2', log)
+        self.assertIn('Average parallelism increases', log)
         self.assertIn('A', self.proposed())
+        self.assertEqual(self.proposed()['F1']['allowed_paths'], ['text/a', 'text/b'])
+        self.assertEqual(self.proposed()['F2']['allowed_paths'], ['text/c'])
 
     def test_large_task_uses_analysis_threshold_and_keeps_file_groups(self):
         self.tasks = [self.parent]

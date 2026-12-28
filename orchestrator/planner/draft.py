@@ -66,8 +66,7 @@ def _analyze(config, plan, locations):
         for name in task['allowed_paths']:
             if not perimeter.allowed(name):
                 raise DraftError('Choose files allowed by the project settings.')
-            path = context.check_path(folder, name)
-            if path and path.is_dir():
+            if context.is_directory(folder, name):
                 raise DraftError('List individual files in the allowed paths.')
     return analysis.render(report)
 
@@ -122,7 +121,7 @@ def draft(root, request, out, *, catalog=None):
         if request.absolute() in available.private_files:
             raise DraftError('Choose a request file separate from the tool settings.')
         text = context.read_request(request)
-        extra = tools.project_context(config, locations, available, optional=True) if available.entries else {}
+        extra = tools.project_context(config, locations, available, optional=True)
         inputs = context.inputs(config, text, locations, extra, available.private_files)
         plan = reviewer.propose(config, inputs, out)
         context.check_proposal(plan)
@@ -130,7 +129,7 @@ def draft(root, request, out, *, catalog=None):
         if isinstance(plan, dict) and isinstance(plan.get('tasks'), list):
             for task in plan['tasks']:
                 if isinstance(task, dict):
-                    items = tools.take_suggestions(task, available, task.get('id', ''), requested=bool(extra))
+                    items = tools.take_suggestions(task, available, task.get('id', ''), requested='catalog' in extra)
                     sections.append((task, items))
         report = _analyze(config, plan, locations)
         for task, items in sections:
@@ -160,8 +159,6 @@ def draft(root, request, out, *, catalog=None):
     omitted = [name for name in cited_files(text, known) if name not in sent]
     if omitted:
         print(f"Warning  No excerpt sent for {', '.join(omitted)}. Check the proposed changes to these files.")
-    if any(folder is None for folder in locations.values()):
-        print('Warning  A local project copy was unavailable. Check the proposed file names.')
     print(report)
     print(f'\nDraft saved in {out}. Nothing was applied. Review the draft, then use plan apply to install it.')
     return 0

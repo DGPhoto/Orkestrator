@@ -19,6 +19,7 @@ def suggest_for_children(config, task, folder, out, assignment, proposal, rows, 
     locations = {(task['repository'], task['integration_branch']): folder}
     available = Catalog(config, locations, manual)
     if not available.entries:
+        tools.project_context(config, locations, available, optional=True)
         return
     if context.assignment(config, task, available.private_files)['description'] != assignment:
         raise DraftError(f"The description file for {task['id']} changed. Check the assignment and try again.")
@@ -32,12 +33,12 @@ def goals(config, task, folder, out, assignment, plan, manual):
     scope = Perimeter(config.repo(task['repository']), task['allowed_paths'])
     locations = {(task['repository'], task['integration_branch']): folder}
     available = Catalog(config, locations, manual)
-    extra = tools.project_context(config, locations, available, plan, optional=True) if available.entries else {}
+    extra = tools.project_context(config, locations, available, plan, optional=True)
     inputs = context.split_inputs(config, task, folder, scope, extra, available.private_files)
     if inputs['description'] != assignment:
         raise DraftError(f"The description file for {task['id']} changed. Check the assignment and try again.")
     if inputs['truncated']:
-        print('Warning  The list of file names was shortened for the reviewer.')
+        print('Warning  Some file names or excerpts were shortened for the reviewer.')
     reply = reviewer.propose(config, inputs, out, split=True)
     context.check_proposal(reply)
     if not isinstance(reply, dict) or set(reply) != {'parts'} or not isinstance(reply['parts'], list):
@@ -51,7 +52,7 @@ def goals(config, task, folder, out, assignment, plan, manual):
     sections = {}
     for index, part in enumerate(parts, 1):
         tid = f"{task['id']}{index}"
-        sections[tid] = tools.take_suggestions(part, available, tid, requested=bool(extra))
+        sections[tid] = tools.take_suggestions(part, available, tid, requested='catalog' in extra)
         if not isinstance(part, dict) or set(part) != {
                 'title', 'description', 'allowed_paths', 'acceptance_criteria', 'depends_on'}:
             raise DraftError('Each part needs only a title, description, allowed paths, criteria and dependencies.')
@@ -66,8 +67,7 @@ def goals(config, task, folder, out, assignment, plan, manual):
         if not set(part['depends_on']) <= ids:
             raise DraftError('The reviewer may only add dependencies between the new parts.')
         for name in part['allowed_paths']:
-            path = context.check_path(folder, name)
-            if path and path.is_dir():
+            if context.is_directory(folder, name):
                 raise DraftError('Name individual files for each part instead of directories.')
             if not scope.allowed(name):
                 raise DraftError('A proposed file is outside the original allowed paths or project rules.')

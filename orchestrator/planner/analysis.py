@@ -7,7 +7,7 @@ from statistics import median
 from ..adapters.protocol import strict_json
 from ..core import plan as engine
 from ..core.gitops import Perimeter
-from ..core.state import DONE
+from ..core.state import DONE, FIXING, RUNNING_STATUS, SUSPENDED
 from ..core.util import read_json, safe_name
 from .context import server_definition, settings_file
 from .evidence import cited_files, evidence
@@ -51,8 +51,14 @@ def completed(state):
     return state.get('status') == DONE or (isinstance(merged, str) and bool(merged.strip()))
 
 
+def started(state):
+    return (state.get('started') or state.get('job') is not None or state.get('integration_journal')
+            or state.get('status') in RUNNING_STATUS.values() or state.get('status') == FIXING)
+
+
 def _work_plan(plan, root, report, remaining_only, with_details):
     """Read each saved state once, retaining only the fields needed by the map."""
+    report['in_progress'] = []
     if not remaining_only and not with_details:
         return plan
     if with_details:
@@ -71,6 +77,8 @@ def _work_plan(plan, root, report, remaining_only, with_details):
             report['warnings'].append(f'Cannot verify {safe_name(tid)}.json in state/tasks. Keeping {tid} in the analysis.')
         elif completed(state):
             done.add(tid)
+        elif started(state) and (state.get('status') != SUSPENDED or state.get('job') is not None):
+            report['in_progress'].append(tid)
     if not done:
         return plan
     tasks = [{**task, 'depends_on': [d for d in task.get('depends_on', []) if d not in done]}
@@ -78,21 +86,70 @@ def _work_plan(plan, root, report, remaining_only, with_details):
     return {**plan, 'tasks': tasks}
 
 
-def _first_start(plan, tasks, predecessors, conflicts, config):
-    roots = [t for tid, t in tasks.items() if not predecessors[tid] and t.get('status', 'approved') == 'approved']
+def _parallel(ready, conflicts, limit=None):
     selected = []
-    for task in sorted(roots, key=lambda t: (engine.priority_rank(plan, t), t['id'])):
-        tid = task['id']
+    for tid in ready:
         if all(frozenset((tid, other)) not in conflicts for other in selected):
             selected.append(tid)
-    workers = sessions = limited = None
+            if len(selected) == limit:
+                break
+    return selected
+
+
+def _critical_path(schedule, tasks, conflicts):
+    """Trace one binding constraint per step, preferring actual dependencies."""
+    if not schedule:
+        return []
+    path = [schedule[-1][0]]
+    for previous in reversed(schedule[:-1]):
+        tid = path[-1]
+        deps = tasks[tid].get('depends_on', [])
+        # Otherwise a conflicting peer or a full set of slots delayed this task.
+        blocker = next((p for p in previous if p in deps), None)
+        if blocker is None:
+            blocker = next((p for p in previous if frozenset((tid, p)) in conflicts), previous[0])
+        path.append(blocker)
+    return path[::-1]
+
+
+def _simulate(plan, tasks, conflicts, config, report):
+    running = set(report['in_progress'])
+    pending = sorted((tid for tid, t in tasks.items() if t.get('status', 'approved') == 'approved'),
+                     key=lambda tid: (tid not in running, engine.priority_rank(plan, tasks[tid]), tid))
+    deps = {tid: set(tasks[tid].get('depends_on', [])) for tid in pending}
+    workers = sessions = limit = None
     if config:
         workers = int(config.data['workers']['development'])
         sessions = int(config.agents[config.role_agent('author')]['max_sessions'])
-        limited = selected[:min(workers, sessions)]
-    return {'theoretical': selected, 'theoretical_count': len(selected),
-            'workers': workers, 'max_sessions': sessions, 'limited': limited,
-            'limited_count': len(limited) if limited is not None else None}
+        limit = min(workers, sessions)
+
+    selected = _parallel((tid for tid in pending if not deps[tid]), conflicts)
+    limited = selected[:limit] if config else None
+    report['first_start'] = {'theoretical': selected, 'theoretical_count': len(selected),
+                             'workers': workers, 'max_sessions': sessions, 'limited': limited,
+                             'limited_count': len(limited) if limited is not None else None}
+    # Each task occupies a slot for one step. No size estimate in time units is available.
+    wave = selected[:limit]
+    schedule = []
+    done = set()
+    while wave:
+        schedule.append(wave)
+        done.update(wave)
+        pending = [tid for tid in pending if tid not in done]
+        wave = _parallel((tid for tid in pending if deps[tid] <= done), conflicts, limit)
+    if pending:
+        report['warnings'].append('These tasks need unapproved work and are excluded from the estimate  '
+                                  + ', '.join(pending))
+    report['simulation'] = dict(schedule=schedule, steps=len(schedule),
+                                max_parallelism=max(map(len, schedule), default=0),
+                                average_parallelism=len(done) / len(schedule) if schedule else 0,
+                                critical_path=_critical_path(schedule, tasks, conflicts))
+
+
+def _conflict(a, b, reasons):
+    overlaps = [(x, y) for x in a['allowed_paths'] for y in b['allowed_paths'] if engine.patterns_overlap(x, y)]
+    scopes = {task['id']: sorted({pair[i] for pair in overlaps}) for i, task in enumerate((a, b))}
+    return dict(tasks=[a['id'], b['id']], reason=engine.conflict_text(a, b), reasons=reasons, scopes=scopes)
 
 
 def _description_file(root, task):
@@ -208,10 +265,8 @@ def analyze(plan, root, config=None, *, remaining_only=False, max_cited=None, sc
     report['excluded_completed'] = len(plan['tasks']) - len(tasks)
     predecessors = engine.ancestors(work)
     conflicts = engine.concurrent_conflicts(work)
-    report['conflicts'] = [
-        {'tasks': [a, b], 'reason': engine.conflict_text(tasks[a], tasks[b]), 'reasons': reasons}
-        for a, b, reasons in conflicts.values()]
-    report['first_start'] = _first_start(plan, tasks, predecessors, conflicts, config)
+    report['conflicts'] = [_conflict(tasks[a], tasks[b], reasons) for a, b, reasons in conflicts.values()]
+    _simulate(work, tasks, conflicts, config, report)
     # Completed tasks still identify past commits on the integration branch.
     sources = evidence(root, plan, config) if tasks else {}
     report['baselines'] = []
@@ -261,12 +316,16 @@ def render(report):
         lines.append('Correct the plan and run the analysis again.')
         return '\n'.join(lines)
     start = report['first_start']
+    sim = report['simulation']
     label = 'Tasks in plan' if report.get('include_completed') else 'Tasks remaining'
     lines += [f"{label}  {len(report['tasks'])}  |  {report['excluded_completed']} completed excluded",
               f"Can start now  {count(start['limited_count'])} with available slots"
               f"  |  {start['theoretical_count']} without slot limits",
               f"Conflicting pairs  {len(report['conflicts'])}",
-              f"Main warnings  {main_warnings(report)}"]
+              f"Main warnings  {main_warnings(report)}",
+              f"Steps  {sim['steps']}  |  Maximum parallelism  {sim['max_parallelism']}"
+              f"  |  Average parallelism  {sim['average_parallelism']:.2f}",
+              "Critical path  " + (' -> '.join(sim['critical_path']) or 'none')]
     lines.extend(f'Warning  {w}' for w in report['warnings'])
     for baseline in report['baselines']:
         history = 'No past changes found'
@@ -284,6 +343,9 @@ def render(report):
     lines += ['', f"Conflicts ({len(report['conflicts'])})"]
     for pair in report['conflicts']:
         lines.append(f"  Warning  {' and '.join(pair['tasks'])} cannot run together because {pair['reason']}.")
+        for tid, paths in pair['scopes'].items():
+            if paths:
+                lines.append(f"    {tid} allows {listed(paths)}.")
     if report['conflicts']:
         lines.append('  Narrow the paths or order the tasks if they must share a resource.')
     for row in report['tasks']:

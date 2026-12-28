@@ -9,7 +9,6 @@ from pathlib import Path
 
 from ..core import plan as engine
 from ..core.config import ConfigError, load_config
-from ..core.state import FIXING, RUNNING_STATUS
 from . import analysis, assist, context, tools
 from .draft import _destination, _rename_noreplace
 from .evidence import cited_files
@@ -26,8 +25,7 @@ def _blocked(root, tid):
         return f'Cannot verify the saved state of {tid}. Check its file in state/tasks.'
     if analysis.completed(state):
         return f'{tid} is already complete.'
-    if (state.get('started') or state.get('job') is not None or state.get('integration_journal')
-            or state.get('status') in RUNNING_STATUS.values() or state.get('status') == FIXING):
+    if analysis.started(state):
         return f'{tid} has already started. Its allowed paths cannot be narrowed.'
     return None
 
@@ -100,8 +98,9 @@ def _goals(task, row, text, folder):
     if len(files) < 2:
         raise NoGroups('Identify separate goals and the files each needs in the task description.')
     for name in sorted(files):
-        path = context.check_path(folder, name)
-        if path and path.is_dir():
+        if isinstance(folder, context.BranchFiles) and name in folder.links:
+            raise NoGroups('Choose individual files instead of links.')
+        if context.is_directory(folder, name):
             raise NoGroups('Name individual files for each goal instead of directories.')
 
     parts = _instructions(text, files)
@@ -176,11 +175,17 @@ def _analyze(plan, config, path, include_completed):
     return report
 
 
+def _check_work(before, remaining, in_progress):
+    if {row['id'] for row in before['tasks']} != remaining:
+        raise DraftError('Completed tasks changed during the check. Check the task IDs and try again.')
+    if before['in_progress'] != in_progress:
+        raise DraftError('Work in progress changed during the check. Review the current tasks and try again.')
+
+
 def _check_parts(before, after, proposal, tid, ids, reviewed):
     # A completion during a review must not count as a benefit of the split.
-    expected = {row['id'] for row in before['tasks']} - {tid}
-    if {row['id'] for row in after['tasks']} != expected | set(ids):
-        raise DraftError('Completed tasks changed during the check. Check the task IDs and try again.')
+    remaining = {row['id'] for row in before['tasks']} - {tid}
+    _check_work(after, remaining | set(ids), before['in_progress'])
     if reviewed:
         return assist.check_parts(proposal, ids, after['tasks'])
     for row in after['tasks']:
@@ -188,6 +193,34 @@ def _check_parts(before, after, proposal, tid, ids, reviewed):
             continue
         if row['outside_scope'] or row['cited_files'] != row['allowed_paths']:
             raise DraftError(f'Cannot split {tid}. Check the files named in each instruction.')
+
+
+def _improves(before, after, ids):
+    if after['conflicts']:
+        delta = len(after['conflicts']) - len(before['conflicts'])
+        print(f'\nConflicts remain. Change in conflicting pairs {delta:+d}.')
+        peers = {}
+        for pair in after['conflicts']:
+            if any(tid in ids for tid in pair['tasks']):
+                for tid, paths in pair['scopes'].items():
+                    if tid not in ids and paths:
+                        peers.setdefault(tid, set()).update(paths)
+        for tid, paths in peers.items():
+            print(f"Narrow the allowed paths of {tid} ({', '.join(sorted(paths))}) if possible.")
+    if after['first_start']['limited_count'] <= before['first_start']['limited_count']:
+        print('The estimated number of starts with available slots does not increase.')
+    old, new = before['simulation'], after['simulation']
+    if new['steps'] < old['steps']:
+        print('The remaining work takes fewer steps.')
+        return True
+    if new['steps'] == old['steps'] and new['average_parallelism'] > old['average_parallelism']:
+        print('Average parallelism increases with the same number of steps.')
+        return True
+    if new['steps'] > old['steps']:
+        print('No improvement. The split adds steps to the critical path.')
+    else:
+        print('No improvement. The split saves no steps and average parallelism does not increase.')
+    return False
 
 
 def _suggest(plan, selected, config, source, out, include_completed, assisted, catalog):
@@ -253,18 +286,12 @@ def _suggest(plan, selected, config, source, out, include_completed, assisted, c
                                         proposal, children, catalog)
         print(f"\nSplit {tid} into {', '.join(ids)}.")
         _show('After', proposal, after, ids, references=references)
-        if after['conflicts']:
-            print('\nConflicts remain. Check the pairs above before using the proposal.')
-        if after['first_start']['limited_count'] <= before['first_start']['limited_count']:
-            print('The estimated number of starts with available slots does not increase.')
-            if assisted and len(after['conflicts']) >= len(before['conflicts']):
-                print('No improvement in conflicts or starts with available slots.')
-                return None
-        return proposal, text
+        if _improves(before, after, ids):
+            return proposal, text, before
     return None
 
 
-def _recheck(root, source, path, plan, proposal, assignment):
+def _recheck(root, source, path, plan, proposal, assignment, before):
     """Check the source again immediately before publication, especially after a slow review."""
     if analysis.load_plan(root, source) != (path, plan):
         raise DraftError('The source plan changed. Check the current plan and try again.')
@@ -281,6 +308,11 @@ def _recheck(root, source, path, plan, proposal, assignment):
         reason = _blocked(root, tid)
         if reason:
             raise DraftError(reason)
+    if not before['include_completed']:
+        # Tool suggestions for a local split can take time after the second analysis.
+        current = {'warnings': []}
+        work = analysis._work_plan(plan, root, current, remaining_only=True, with_details=False)
+        _check_work(before, set(engine.tasks_by_id(work)), current['in_progress'])
 
 
 def split(root, selected, out, *, source=None, include_completed=False, assist=False, catalog=None):
@@ -296,13 +328,13 @@ def split(root, selected, out, *, source=None, include_completed=False, assist=F
         if result is None:
             print('No proposal saved. The original plan is unchanged.')
             return 0
-        proposal, assignment = result
+        proposal, assignment, before = result
         out = _destination(config, out)
         out.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=out) as tmp:
             staged = Path(tmp) / 'plan.json'
             staged.write_bytes(engine.plan_text(proposal).encode('utf-8'))
-            _recheck(config.root, source, path, plan, proposal, assignment)
+            _recheck(config.root, source, path, plan, proposal, assignment, before)
             _rename_noreplace(staged, out / 'plan.json')
     except DraftError as exc:
         print(f'Error  {exc}\nNo proposal saved.', file=sys.stderr)
