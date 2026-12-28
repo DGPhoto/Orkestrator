@@ -145,6 +145,24 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
     del progetto; "attaccarsi" non avvia un secondo motore sullo stesso progetto; uscire dal menu non ferma il
     progetto, a meno di sceglierlo esplicitamente.
 
+- **D24.** Supporto agli **agenti AI che girano in locale** (richiesta esterna, 28/12). Già oggi il motore accetta
+  qualsiasi programma da riga di comando come agente: per esempio Codex CLI con un modello locale
+  (`codex exec --oss` con Ollama o LM Studio, adattatore `codex`) o un altro programma di sviluppo con un modello
+  locale (adattatore `command`). Manca la parte che lo rende semplice e sicuro:
+  - **Guida e configurazione d'esempio** per gli agenti locali, con i limiti onesti: i modelli piccoli (7–14
+    miliardi di parametri) vanno bene per task piccoli e ben definiti; per un uso serio servono modelli da circa 30
+    miliardi in su (GPU da 24 GB o più, o un server interno compatibile con l'interfaccia OpenAI); come reviewer si
+    consiglia comunque un modello forte.
+  - **Procedura guidata e `doctor`:** scelta di un agente locale, controllo che il server del modello risponda e che
+    il programma sappia modificare file e produrre il messaggio finale, con una prova breve su un clone temporaneo.
+  - **Capacità dichiarate dell'agente:** dimensione del contesto, uso di strumenti, modifica di file, sola lettura
+    per la review. Il motore le usa per non assegnare a un modello piccolo un task troppo grande (in coerenza con il
+    contratto delle capacità di R03 e con i pesi del Planner).
+  - Note di Claude: un agente locale non ha quota, quindi nessuna attesa del limite d'uso, ma ha un tempo massimo
+    come gli altri; le regole restano uguali (nessuna auto-approvazione, perimetri, controlli); il codice non esce
+    dalla macchina, ma va detto che i log restano locali e che il server del modello deve ascoltare solo in locale
+    o su una rete fidata.
+
 ## Decisioni dell'operatore sulla 4.2 (25/12/2026)
 
 - **D10.** Proposta **R26** (lavoratori su altre macchine via SSH, `06__claude__proposal.md`) aggiunta alla 4.2, da
@@ -174,7 +192,8 @@ La 4.0 non riceve altre funzioni: solo correzioni bloccanti. Tutto quello che se
   R24 pilota (Python incluso) e R25 minimo (controllo delle risorse), come da D9.
 - **B — integrazione più rapida:** R04 a gruppi, R13, R14, R16, riserva statica di R21; C61, C62, C64.
 - **C — configurazione sicura:** R06, R07, R03 (contratto delle capacità, anche per il planner esterno).
-- **D — operatività:** R08, R10, R12, R15, R09, resto di R11, menu sempre aperto come punto di controllo (D23) e
+- **D — operatività:** R08, R10, R12, R15, R09, resto di R11, menu sempre aperto come punto di controllo (D23), agenti locali
+  (D24) e
   voci C59–C75 classificate 4.1.
 - **Prodotto separato:** Project Planner (R01, R02), in parallelo, con rilascio proprio.
 - **4.2:** R21 dinamico, R22, R23, R26 (lavoratori remoti, D10).
