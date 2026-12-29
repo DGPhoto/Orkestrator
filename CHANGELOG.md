@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.0.0-rc2.1 (hotfix)
+
+Coding authors now receive instructions to run only the tests for their task and the modules they change.
+Each test command has a 10-minute limit. Orkestrator runs the full suite after the author finishes.
+Existing projects keep their saved Coding mode. See [the hotfix notes](docs/V4-RC2.1.md).
+
 ## 4.0.0-rc2 (release candidate)
 
 Several projects at the same time, a live view of the work, control over the quota of the AI subscriptions, and work
