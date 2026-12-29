@@ -209,9 +209,11 @@ class ResumeTests(Base):
 
 class QueryTests(Base):
     def make(self):
+        # Record ~/inst so grep cannot match the suite's UTC stamp in the temporary path.
+        self.home = self.instance.parent
         self.s1 = self.open({'coders': 1})
         self.rec(self.s1, 'task_added', task='T01', title='Login page')
-        history.close_session(self.instance, self.s1, clock=self.clock)
+        history.close_session(self.instance, self.s1, clock=self.clock, tz=PLUS1, home=self.home)
         self.clock.t += 9.5 * 3600                     # 23:30 UTC = 00:30 the next day at +01:00
         self.rec(None, 'command', argv=['settings', '--coders', '2'])
         self.s2 = self.open({'coders': 2})
