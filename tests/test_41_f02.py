@@ -6,7 +6,7 @@ from test_v03_support import ROOT, FakeProc, V03Case
 from orchestrator import cli
 from orchestrator.core import service
 from orchestrator.core.util import FakeClock, read_json, write_json
-from orchestrator.ui import commands
+from orchestrator.ui import commands, menu
 
 
 class QueuedFirstPlan(V03Case):
@@ -172,6 +172,166 @@ class QueuedFirstPlan(V03Case):
         self.assertEqual(request.read_bytes(), before)
         self.assertFalse((self.state / 'plan/current.json').exists())
         self.assertFalse((self.processed / request.name).exists())
+
+    def test_corrected_plan_after_refused_start_keeps_both_original_requests(self):
+        bad = self.queue({'schema_version': 1, 'tasks': [{'id': 'A1'}]})
+        original = bad.read_bytes()
+        self.assertEqual(self.start_project(), 1, self.text)
+        self.assertEqual(bad.read_bytes(), original)
+        self.assertFalse((self.processed / bad.name).exists())
+        rejected = read_json(bad)
+        good = self.queue()
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assert_installed_once(good)
+        record = read_json(self.processed / bad.name)
+        self.assertEqual(record['request'], rejected)
+        self.assertFalse(record['result']['ok'])
+        self.assertIn('required field', record['result']['error'])
+        self.assertFalse(bad.exists())
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assert_installed_once(good)
+        self.assertEqual(read_json(self.processed / bad.name), record)
+
+    def test_empty_and_malformed_requests_do_not_hide_a_valid_plan(self):
+        empty = self.queue({'schema_version': 1, 'tasks': []})
+        malformed = self.queue({'schema_version': 1, 'tasks': [None]})
+        good = self.queue()
+        self.assertEqual(commands.tasks_to_approve(self.instance), 1)
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assertNotIn(commands.NO_TASKS, self.text)
+        self.assert_installed_once(good)
+        for request in (empty, malformed):
+            self.assertFalse(cli.processed_result(self.instance, request.stem)['ok'])
+            self.assertFalse(request.exists())
+        self.assertIn('invalid format', cli.processed_result(self.instance, malformed.stem)['error'])
+
+    def test_journal_failure_does_not_skip_to_the_next_plan(self):
+        bad = self.queue({'schema_version': 1, 'tasks': []})
+        first = self.queue()
+        updated = read_json(ROOT / 'examples' / 'generic' / 'plan.json')
+        updated['tasks'][0]['title'] = 'Updated'
+        second = self.queue(updated)  # Also eligible for revision one if the first install were skipped.
+        before = {p.name: p.read_bytes() for p in self.inbox.glob('*.json')}
+        with patch.object(service.Service, '_complete_plan_journal', side_effect=ValueError('bad record')) as complete:
+            self.assertEqual(self.start_project(), 1, self.text)
+        complete.assert_called_once()
+        self.assertEqual({p.name: p.read_bytes() for p in self.inbox.glob('*.json')}, before)
+        self.assertFalse(list(self.processed.glob('*.json')))
+        self.assertEqual(read_json(self.state / 'plan/journal.json')['new_sha'], cli.plan_hash(self.plan))
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assertFalse(cli.processed_result(self.instance, bad.stem)['ok'])
+        self.assertEqual(cli.processed_result(self.instance, first.stem)['message'], 'revision 1')
+        self.assertEqual(cli.processed_result(self.instance, second.stem)['message'], 'revision 2')
+        self.assertEqual(read_json(self.state / 'plan/current.json'), updated)
+
+    def test_only_empty_request_explains_how_to_send_a_correction(self):
+        empty = self.queue({'schema_version': 1, 'tasks': []})
+        original = empty.read_bytes()
+        self.assertEqual(self.start_project(), 1, self.text)
+        self.assertEqual(empty.read_bytes(), original)
+        self.assertFalse((self.processed / empty.name).exists())
+        message = commands.start_refusal(self.text.splitlines())
+        self.assertIn('plan apply', message)
+        self.assertIn('ork start', message)
+
+    def test_approval_before_plan_cannot_start_a_future_task(self):
+        project = self.instance / 'project.json'
+        write_json(project, {**read_json(project), 'autonomy': 'supervised'})
+        approval = {'id': 'START', 'task': 'A1', 'stage': 'start'}
+        early = cli.post(self.instance, 'approve', 'human', approval)
+        request = self.queue()
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assert_installed_once(request)
+        self.assertFalse(cli.processed_result(self.instance, early)['ok'])
+        self.assertEqual(read_json(self.state / 'approvals.json', {}), {})
+        pending, = menu.pending_approvals(self.instance)
+        self.assertEqual((pending['task'], pending['id'], pending['rev']), ('A1', 'START', 1))
+        later = cli.post(self.instance, 'approve', 'human', approval)
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assertTrue(cli.processed_result(self.instance, later)['ok'])
+        self.assertEqual(menu.pending_approvals(self.instance), [])
+
+    def test_interrupted_install_does_not_retarget_earlier_commands_on_retry(self):
+        project = self.instance / 'project.json'
+        write_json(project, {**read_json(project), 'autonomy': 'supervised'})
+        stale = self.queue(expected_sha=cli.plan_hash(self.plan))
+        early = cli.post(self.instance, 'approve', 'human', {'id': 'START', 'task': 'A1'})
+        scope = cli.post(self.instance, 'scope-add', 'human',
+                         {'task': 'A1', 'paths': ['extra/*'], 'reason': 'More files'})
+        pause = cli.post(self.instance, 'pause', 'human', {})
+        good = self.queue()
+        before = {p.name: p.read_bytes() for p in self.inbox.glob('*.json')}
+        with patch.object(service.Service, 'release_agents', side_effect=OSError('disk unavailable')):
+            self.assertEqual(self.start_project(), 1, self.text)
+        self.assertEqual({p.name: p.read_bytes() for p in self.inbox.glob('*.json')}, before)
+        self.assertFalse(list(self.processed.glob('*.json')))
+        self.assertEqual(read_json(self.state / 'service.json')['plan']['rev'], 1)
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assert_installed_once(good)
+        for rid in (stale.stem, early, scope):
+            self.assertFalse(cli.processed_result(self.instance, rid)['ok'])
+        self.assertIn('expected', cli.processed_result(self.instance, stale.stem)['error'])
+        self.assertEqual(read_json(self.state / 'approvals.json', {}), {})
+        self.assertTrue(cli.processed_result(self.instance, pause)['ok'])
+        self.assertTrue(read_json(self.state / 'service.json')['paused'])
+
+    def test_old_marker_after_crash_protects_first_revision_from_earlier_scope_change(self):
+        scope = cli.post(self.instance, 'scope-add', 'human',
+                         {'task': 'A1', 'paths': ['extra/*'], 'reason': 'More files'})
+        request = self.queue()
+        with patch.object(service.Service, 'release_agents', side_effect=OSError('disk unavailable')):
+            self.assertEqual(self.start_project(), 1, self.text)
+        saved = read_json(self.state / 'service.json')
+        saved['first_plan_request'] = {'name': request.name, 'sig': read_json(request)['sig']}
+        write_json(self.state / 'service.json', saved)
+        later = cli.post(self.instance, 'priority-set', 'human',
+                         {'task': 'A1', 'priority': 'P2', 'reason': 'Change order'})
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assertFalse(cli.processed_result(self.instance, scope)['ok'])
+        self.assertEqual(cli.processed_result(self.instance, request.stem)['message'], 'revision 1')
+        self.assertEqual(cli.processed_result(self.instance, later)['message'], 'revision 2')
+        task, = read_json(self.state / 'plan/current.json')['tasks']
+        self.assertEqual(task['allowed_paths'], self.plan['tasks'][0]['allowed_paths'])
+        self.assertEqual(task['priority'], 'P2')
+
+    def test_damaged_request_after_install_cannot_revive_an_earlier_approval(self):
+        project = self.instance / 'project.json'
+        write_json(project, {**read_json(project), 'autonomy': 'supervised'})
+        early = cli.post(self.instance, 'approve', 'human', {'id': 'START', 'task': 'A1'})
+        request = self.queue()
+        with patch.object(service.Service, 'release_agents', side_effect=OSError('disk unavailable')):
+            self.assertEqual(self.start_project(), 1, self.text)
+        changed = read_json(request)
+        changed['args']['reason'] = 'Changed after signing'
+        write_json(request, changed)
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assertFalse(cli.processed_result(self.instance, request.stem)['ok'])
+        self.assertFalse(cli.processed_result(self.instance, early)['ok'])
+        self.assertEqual(read_json(self.state / 'approvals.json', {}), {})
+        self.assertEqual(read_json(self.state / 'service.json')['plan']['rev'], 1)
+        pending, = menu.pending_approvals(self.instance)
+        self.assertEqual((pending['task'], pending['id']), ('A1', 'START'))
+
+    def test_plan_arriving_during_lock_acquisition_is_seen(self):
+        acquire = service.Service.acquire
+
+        def acquire_and_queue(engine):
+            acquire(engine)
+            self.queue()
+
+        def stop_before_control(engine):
+            engine.pipeline.git_logs.close()
+            engine.release()
+            return 0
+
+        with patch.object(service.Service, 'acquire', acquire_and_queue), \
+                patch.object(service.Service, 'run_forever', stop_before_control), \
+                redirect_stdout(self.out):
+            code = cli.main(['--instance', str(self.instance), 'start', '--approve-plan'])
+        self.assertEqual(code, 0, self.text)
+        request, = self.inbox.glob('*.json')
+        self.assertEqual(self.start_project(), 0, self.text)
+        self.assert_installed_once(request)
 
     def test_apply_file_while_stopped_and_show_ready_task(self):
         source = self.root / 'incoming.json'

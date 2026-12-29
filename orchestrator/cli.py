@@ -361,78 +361,134 @@ def forget_ended_parent(instance):
         pass
 
 
-def queued_plan(instance, marker=None):
-    """First signed plan in engine order, or the exact request saved during installation."""
+def signed_requests(instance, commands):
+    """Read a queue snapshot in the same filename order as Service.process_control."""
     for path in sorted((instance / 'control' / 'inbox').glob('*.json')):
-        if marker is not None and path.name != marker.get('name'):
-            continue
         try:
             req = json.loads(path.read_text(encoding='utf-8'))
-            if (isinstance(req, dict) and req.get('cmd') == 'plan-apply'
-                    and isinstance(req.get('args'), dict) and controlauth.verify(instance, req)
-                    and (marker is None or marker.get('sig') == req['sig'])):
-                return path.name, req
+            if (isinstance(req, dict) and req.get('cmd') in commands
+                    and isinstance(req.get('args'), dict) and controlauth.verify(instance, req)):
+                yield path.name, req
         except (FileNotFoundError, ValueError, TypeError, RecursionError):
+            continue  # The regular queue processor handles unsigned or damaged requests.
+
+
+# These commands need a task or revision. A pause, stop or other independent
+# command still goes through process_control, in its original position.
+_PLAN_COMMANDS = ('plan-apply', 'approve', 'scope-add', 'priority-set', 'task-suspend',
+                  'task-reactivate', 'task-redevelop', 'task-deliver', 'task-complete-manual',
+                  'review-again')
+_BEFORE_PLAN = 'This request came before the first plan. Check the task and send it again.'
+
+
+def _try_first_plan(svc, name, req, refused):
+    """Use the normal command checks. Only a rejected request allows trying the next plan."""
+    from .core.service import RoleDenied
+    install = svc.install_plan
+    installing = False
+
+    def install_first(new_plan, who, reason):
+        nonlocal installing
+        installing = True
+        # The command passed the engine's checks. Persist its identity before
+        # the journal, including earlier decisions that must survive a restart.
+        marker = {'name': name, 'sig': req['sig']}
+        if refused:
+            marker['refused'] = refused
+        svc.svc['first_plan_request'] = marker
+        svc.save_svc()
+        install(new_plan, who, reason)
+
+    svc.install_plan = install_first
+    try:
+        return svc.handle(req), False
+    except (RoleDenied, *STRUCTURE_ERRORS) as ex:
+        if installing:
+            raise  # Never try another plan over a partially written installation.
+        if isinstance(ex, RoleDenied):
+            return {'ok': False, 'error': str(ex)}, True
+        return {'ok': False, 'error': 'The plan has an invalid format. Check the task fields.'}, False
+    finally:
+        del svc.install_plan
+
+
+def _restore_first_receipts(svc, meta, marker):
+    """A crash can separate installation from the first control pass."""
+    if not (meta and meta.get('rev') == 1 and isinstance(marker, dict)
+            and isinstance(marker.get('name'), str)):
+        return
+
+    refused = marker.get('refused', {})
+    earlier = {}
+    for name, req in signed_requests(svc.instance, _PLAN_COMMANDS):
+        if name < marker['name']:
+            earlier[name] = req
             continue
-    return None
+        # A later request for the same content is a different intent.
+        if (name == marker['name'] and req['sig'] == marker.get('sig') and req['cmd'] == 'plan-apply'
+                and plan_hash(req['args']['plan']) == meta['sha']):
+            result = {'ok': True, 'message': 'revision 1', 'processed': meta['installed']}
+            svc._carried_out[name] = (req, result, False)
+        break
+
+    # Earlier decisions survive even if the accepted request was damaged.
+    # Older markers have no decisions, so rely on the matching pending plan.
+    for name, req in earlier.items():
+        if req['sig'] in refused or marker['name'] in svc._carried_out:
+            error, denied = refused.get(req['sig'], (_BEFORE_PLAN, False))
+            rejection = {'ok': False, 'error': error, 'processed': meta['installed']}
+            svc._carried_out[name] = (req, rejection, denied)
 
 
-def _startup_service(instance, approve):
-    from .core.service import RoleDenied, Service, StartupRefused
-    if not any((instance / 'control' / 'inbox').glob('*.json')):
-        return Service(instance)
+def _recover_first_plan(svc, approve):
+    """Run after journal recovery under the project lock. Leave the inbox untouched."""
+    from .core.service import StartupRefused
+    meta = svc.svc.get('plan')
+    if meta or svc.plan is not None:
+        return _restore_first_receipts(svc, meta, svc.svc.get('first_plan_request'))
+    if not approve:
+        return
 
-    class QueuedPlanService(Service):
-        """Extend locked startup recovery without changing how running jobs receive requests."""
-        first_request = None
-
-        def recover(self):
-            super().recover()
-            meta = self.svc.get('plan')
-            if meta or self.plan is not None:
-                marker = self.svc.get('first_plan_request')
-                if isinstance(marker, dict) and meta and meta.get('rev') == 1:
-                    self.restore_receipt(marker, meta)
-                return
-            if approve:
-                pending = queued_plan(instance)
-                if pending:
-                    self.first_plan(*pending)
-
-        def first_plan(self, name, req):
-            disk = read_json(instance / 'plan.json', {'tasks': []})
+    earlier = {}
+    refused = {}
+    disk = last_error = None
+    for name, req in signed_requests(svc.instance, _PLAN_COMMANDS):
+        if req['cmd'] == 'plan-apply':
+            if disk is None:
+                disk = read_json(svc.instance / 'plan.json', {'tasks': []})
             if not isinstance(disk, dict) or (disk.get('tasks') != [] and disk != req['args'].get('plan')):
-                return  # a distinct local plan still goes first
-            self.first_request = {'name': name, 'sig': req['sig']}
-            try:
-                result = self.handle(req)
-            except (RoleDenied, *STRUCTURE_ERRORS) as ex:
-                raise StartupRefused(f'The queued plan could not be installed: {ex}') from ex
-            if not result.get('ok'):
-                raise StartupRefused(f"The queued plan could not be installed: {result.get('error')}")
-            # process_control records the result in queue order only after start succeeds.
-            result['processed'] = iso(self.clock.now())
-            self._carried_out[name] = (req, result, False)
+                return  # A distinct local plan still goes first.
+            result, denied = _try_first_plan(svc, name, req, refused)
+            if result.get('deferred'):
+                raise StartupRefused('The queued plan could not be installed: a task is still running')
+            if result['ok']:
+                # Only process_control writes receipts, after start succeeds.
+                svc._carried_out.update(earlier)
+                svc._carried_out[name] = (req, dict(result, processed=iso(svc.clock.now())), False)
+                return
+            last_error = result['error']
+        else:
+            result, denied = {'ok': False, 'error': _BEFORE_PLAN}, False
+        refused[req['sig']] = (result['error'], denied)
+        earlier[name] = (req, dict(result, processed=iso(svc.clock.now())), denied)
+    if last_error:
+        raise StartupRefused(f'The queued plan could not be installed: {last_error}')
 
-        def install_plan(self, new_plan, who, reason):
-            if self.plan is None and self.first_request:
-                # The command passed the engine's checks. Persist its identity before
-                # the journal so even an interrupted first revision can be recognized.
-                self.svc['first_plan_request'] = self.first_request
-                self.save_svc()
-            super().install_plan(new_plan, who, reason)
 
-        def restore_receipt(self, marker, meta):
-            # A crash can separate installation (including journal replay) from the
-            # first control pass. A later request for the same plan is a new intent.
-            pending = queued_plan(instance, marker)
-            if pending:
-                name, req = pending
-                if plan_hash(req['args']['plan']) == meta['sha']:
-                    result = {'ok': True, 'message': 'revision 1', 'processed': meta['installed']}
-                    self._carried_out[name] = (req, result, False)
+@contextmanager
+def _queued_start(svc, approve):
+    """Extend just this start's locked recovery, even when the queue was empty before the lock."""
+    recover = svc.recover
 
-    return QueuedPlanService(instance)
+    def recover_with_queue():
+        recover()
+        _recover_first_plan(svc, approve)
+
+    svc.recover = recover_with_queue
+    try:
+        yield
+    finally:
+        del svc.recover
 
 
 def _engine(a, instance, p):
@@ -443,9 +499,9 @@ def _engine(a, instance, p):
             return code
         from .supervisor import supervise  # not an installation that updates itself
         return supervise(instance, a.approve_plan and a.who)
-    from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, StartupRefused
+    from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, Service, StartupRefused
     try:
-        svc = _startup_service(instance, a.approve_plan)
+        svc = Service(instance)
     except (ConfigError, *STRUCTURE_ERRORS) as ex:
         print(f'Settings or saved state not readable: {ex}', file=sys.stderr)
         return EXIT_CONFIG
@@ -457,8 +513,9 @@ def _engine(a, instance, p):
             p.error('--recover-only cannot install a plan')
         if not a.parent_token:
             forget_ended_parent(instance)
-        svc.start(a.who if a.approve_plan else None, recover_only=a.recover_only,
-                  managed_token=a.managed_token)
+        with _queued_start(svc, a.approve_plan):
+            svc.start(a.who if a.approve_plan else None, recover_only=a.recover_only,
+                      managed_token=a.managed_token)
     except InstanceBusy as ex:
         print(ex, file=sys.stderr)
         return EXIT_BUSY

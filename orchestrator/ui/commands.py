@@ -637,12 +637,20 @@ def tasks_to_approve(instance):
         return None
     tasks = _read(instance / 'plan.json', {}).get('tasks')
     if not tasks:
-        from ..cli import queued_plan
-        pending = queued_plan(instance)
-        if pending:
-            plan = pending[1]['args'].get('plan')
-            if isinstance(plan, dict) and isinstance(plan.get('tasks'), list):
+        from ..cli import signed_requests
+        from ..core.plan import validate_plan
+        queued = False
+        for _, req in signed_requests(instance, ('plan-apply',)):
+            queued = True
+            try:
+                plan = req['args']['plan']
+                errors, _ = validate_plan(plan)
+            except STRUCTURE_ERRORS:
+                continue
+            if not errors:
                 return len(plan['tasks'])
+        if queued:
+            return None  # Let the engine explain the refusal instead of suggesting a new task.
     return len(tasks) if isinstance(tasks, list) else None
 
 
@@ -665,8 +673,8 @@ def plan_errors(errors):
 # Italian ones were written before 4.0 and can still be in the logs (V40).
 # Any other reason is shown only if it is clearly English; else the message points to the technical log (V38).
 START_REFUSALS = (
-    ('The queued plan could not be installed', 'The queued plan could not be installed. '
-     'It is still queued. Check the activity log with: ork log'),
+    ('The queued plan could not be installed', 'The plan is still queued. Check the plan and your permissions. '
+     'Send a corrected plan with plan apply, then run ork start again.'),
     *((start, f'{PLAN_FILE} has problems. Correct it, then start again.')
       for start in ('The plan is not valid', 'Piano non valido')),
     *((start, 'The saved copy of the approved plan does not match. Do not delete the state '
