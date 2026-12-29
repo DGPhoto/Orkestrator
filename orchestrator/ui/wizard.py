@@ -36,6 +36,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -570,7 +571,9 @@ def agent_config(cli, role, sessions, templates=True):
     """Settings of one AI assistant. A review is always read-only; the assistant that only reviews has no
     command that can change files. ``templates``: with instructions in files of the project."""
     write, read = AGENT_COMMANDS[cli]
-    agent = {'adapter': ADAPTERS[cli], 'command': list(write if role == 'author' else read),
+    # Keep the shared command read-only even for planning. Only task reviews get
+    # their references and a permission specific to the current check.
+    agent = {'adapter': ADAPTERS[cli], 'review_access': True, 'command': list(write if role == 'author' else read),
              'commands': {'review': list(read)}}
     agent['capabilities'] = ['code', 'review']
     agent['max_sessions'] = sessions
@@ -578,6 +581,23 @@ def agent_config(cli, role, sessions, templates=True):
         agent['instructions'] = ({'code': TEMPLATES['author']} if role == 'author'
                                  else {'review': TEMPLATES['reviewer']})
     return agent
+
+
+def review_check_command(agent, script):
+    """Grant one exact invocation to the standard reviewer. Never interpolate validation arguments in a rule."""
+    base = AGENT_COMMANDS['claude'][1]
+    if (agent.get('adapter') != ADAPTERS['claude'] or agent.get('input') != 'stdin'
+            or agent.get('commands', {}).get('review') != base):
+        return None
+    # The provider's Bash tool uses forward slashes also on Windows. Do not let a path
+    # introduce a wildcard, a second tool, or a placeholder expanded later by the adapter.
+    paths = [Path(sys.executable).as_posix(), script.absolute().as_posix()]
+    if any(not re.fullmatch(r'[\w ./+:@~-]+', path) for path in paths):
+        return None
+    check = shlex.join([paths[0], '-I', '-B', paths[1]])
+    # Ignore broader tool grants from the checkout and the user's own settings.
+    return [base[0], '--restricted', '--strict-mcp-config', '--tools', 'Read,Grep,Glob,Bash',
+            '--allowedTools', f'Bash({check})', *base[1:]], check
 
 
 # Usage limits of a new project (V15).
