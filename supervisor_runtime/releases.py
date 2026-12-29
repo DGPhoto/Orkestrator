@@ -7,7 +7,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-_TAG = re.compile(r'^engine/(\d+)\.(\d+)\.(\d+)(?:-rc(\d+))?$')
+_TAG = re.compile(r'^engine/(\d+)\.(\d+)\.(\d+)(?:-rc(\d+)(?:\.(\d+))?)?$')
 
 
 class NotReady(Exception):
@@ -22,8 +22,8 @@ def version_key(tag):
     m = _TAG.fullmatch(tag) if isinstance(tag, str) else None
     if not m:
         raise ValueError('unsupported engine tag: ' + str(tag))
-    a, b, c, rc = m.groups()
-    return int(a), int(b), int(c), rc is None, int(rc or 0)
+    a, b, c, rc, hotfix = m.groups()
+    return int(a), int(b), int(c), rc is None, int(rc or 0), int(hotfix or 0)
 
 
 def newer(record, current):
@@ -31,7 +31,7 @@ def newer(record, current):
 
 
 # Update channels: "stable" offers only final releases (engine/X.Y.Z),
-# "preview" also offers release candidates (engine/X.Y.Z-rcN).
+# "preview" also offers release candidates (engine/X.Y.Z-rcN) and their hotfixes (-rcN.M).
 CHANNELS = ('stable', 'preview')
 _SHA = re.compile(r'[0-9a-f]{40,64}')
 
