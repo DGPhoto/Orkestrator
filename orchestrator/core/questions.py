@@ -414,6 +414,10 @@ def resolve(q, text):
         return text, None
     raw = (text or '').strip()
     number = re.fullmatch(r'(\d{1,9})[.):]?', raw)
+    if not number and q.get('kind') == 'quarantine':
+        # A branch choice may be followed by an explanation. Require a separate
+        # word so that e.g. "1.2" or "10" cannot select the first option.
+        number = re.match(r'([12])[.):]?\s+\S', raw)
     if raw in options:
         index = options.index(raw)
     elif number and 1 <= int(number.group(1)) <= len(options):
@@ -503,13 +507,27 @@ class Questions:
 
     def ask(self, *, task, recipient, problem, context='', alternatives=None, recommendation='',
             consequences='', blocked=None, kind='decision', phase=None, branch=None, sha=None, category='technical',
-            topic=None, values=None, choices=None):
+            topic=None, values=None, choices=None, quarantine=None):
         """Restituisce (domanda, nuova). Nessun duplicato per problemi invariati.
 
         ``problem`` è il testo tecnico del motore; ``topic`` e ``values`` scelgono il testo per l'utente (TOPICS)."""
         fp = fingerprint(task, kind, problem)
         for q in self.items(OPEN):
-            if q.get('fingerprint') == fp:
+            if quarantine:
+                # The normal fingerprint deliberately ignores revision numbers.
+                if q.get('quarantine') != quarantine:
+                    continue
+                blocked = list(dict.fromkeys(q.get('blocked_tasks', []) + (blocked or [])))
+                if q.get('sha') != sha:
+                    # Save the replacement and the withdrawal together.
+                    q.update(status=WITHDRAWN, decision='The branch changed again. Check the new question.',
+                             answered_at=iso(self.clock.now()))
+                    continue
+                if blocked != q.get('blocked_tasks'):
+                    q['blocked_tasks'] = blocked
+                    self.save()
+                return q, False
+            elif q.get('fingerprint') == fp:
                 return q, False
         q = {'id': f"Q-{self.data['next']:03d}", 'created': iso(self.clock.now()), 'project': self.project,
              'task': task, 'recipient': recipient, 'category': category, 'kind': kind, 'problem': problem[:6000],
@@ -517,6 +535,8 @@ class Questions:
              'consequences': consequences[:2000], 'blocked_tasks': blocked or ([task] if task else []),
              'phase': phase, 'branch': branch, 'sha': sha, 'status': OPEN, 'answer': None, 'answered_by': None,
              'answered_at': None, 'decision': None, 'fingerprint': fp}
+        if quarantine:
+            q['quarantine'] = quarantine
         if kind not in OWN_TEXT:
             q.update(compose(kind, problem, context, alternatives, recommendation, consequences, topic, values,
                              choices))
