@@ -361,6 +361,80 @@ def forget_ended_parent(instance):
         pass
 
 
+def queued_plan(instance, marker=None):
+    """First signed plan in engine order, or the exact request saved during installation."""
+    for path in sorted((instance / 'control' / 'inbox').glob('*.json')):
+        if marker is not None and path.name != marker.get('name'):
+            continue
+        try:
+            req = json.loads(path.read_text(encoding='utf-8'))
+            if (isinstance(req, dict) and req.get('cmd') == 'plan-apply'
+                    and isinstance(req.get('args'), dict) and controlauth.verify(instance, req)
+                    and (marker is None or marker.get('sig') == req['sig'])):
+                return path.name, req
+        except (FileNotFoundError, ValueError, TypeError, RecursionError):
+            continue
+    return None
+
+
+def _startup_service(instance, approve):
+    from .core.service import RoleDenied, Service, StartupRefused
+    if not any((instance / 'control' / 'inbox').glob('*.json')):
+        return Service(instance)
+
+    class QueuedPlanService(Service):
+        """Extend locked startup recovery without changing how running jobs receive requests."""
+        first_request = None
+
+        def recover(self):
+            super().recover()
+            meta = self.svc.get('plan')
+            if meta or self.plan is not None:
+                marker = self.svc.get('first_plan_request')
+                if isinstance(marker, dict) and meta and meta.get('rev') == 1:
+                    self.restore_receipt(marker, meta)
+                return
+            if approve:
+                pending = queued_plan(instance)
+                if pending:
+                    self.first_plan(*pending)
+
+        def first_plan(self, name, req):
+            disk = read_json(instance / 'plan.json', {'tasks': []})
+            if not isinstance(disk, dict) or (disk.get('tasks') != [] and disk != req['args'].get('plan')):
+                return  # a distinct local plan still goes first
+            self.first_request = {'name': name, 'sig': req['sig']}
+            try:
+                result = self.handle(req)
+            except (RoleDenied, *STRUCTURE_ERRORS) as ex:
+                raise StartupRefused(f'The queued plan could not be installed: {ex}') from ex
+            if not result.get('ok'):
+                raise StartupRefused(f"The queued plan could not be installed: {result.get('error')}")
+            # process_control records the result in queue order only after start succeeds.
+            result['processed'] = iso(self.clock.now())
+            self._carried_out[name] = (req, result, False)
+
+        def install_plan(self, new_plan, who, reason):
+            if self.plan is None and self.first_request:
+                # The command passed the engine's checks. Persist its identity before
+                # the journal so even an interrupted first revision can be recognized.
+                self.svc['first_plan_request'] = self.first_request
+                self.save_svc()
+            super().install_plan(new_plan, who, reason)
+
+        def restore_receipt(self, marker, meta):
+            # A crash can separate installation (including journal replay) from the
+            # first control pass. A later request for the same plan is a new intent.
+            pending = queued_plan(instance, marker)
+            if pending:
+                name, req = pending
+                if plan_hash(req['args']['plan']) == meta['sha']:
+                    result = {'ok': True, 'message': 'revision 1', 'processed': meta['installed']}
+                    self._carried_out[name] = (req, result, False)
+
+    return QueuedPlanService(instance)
+
+
 def _engine(a, instance, p):
     if a.cmd == 'supervise':
         from .ui.updates import supervise_managed
@@ -369,9 +443,9 @@ def _engine(a, instance, p):
             return code
         from .supervisor import supervise  # not an installation that updates itself
         return supervise(instance, a.approve_plan and a.who)
-    from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, Service, StartupRefused
+    from .core.service import EXIT_BUSY, EXIT_CONFIG, EXIT_CRASH, InstanceBusy, StartupRefused
     try:
-        svc = Service(instance)
+        svc = _startup_service(instance, a.approve_plan)
     except (ConfigError, *STRUCTURE_ERRORS) as ex:
         print(f'Settings or saved state not readable: {ex}', file=sys.stderr)
         return EXIT_CONFIG
