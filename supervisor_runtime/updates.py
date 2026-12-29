@@ -46,7 +46,7 @@ TRIAL_SECONDS = PROBATION_SECONDS
 PHASES = ('IDLE', 'PENDING', 'TRIAL', 'ROLLBACK')
 WAIT = 'wait'                 # answer of a health check: the trial has not begun yet, the deadline moves
 UNTRIED = 'untried'           # the same, and nothing is trying it now: it waits for a project that works
-_VERSION_DIR = re.compile(r'^\d+\.\d+\.\d+(?:-rc\d+)?-[0-9a-f]{40,64}$')
+_VERSION_DIR = re.compile(r'^\d+\.\d+\.\d+(?:-rc\d+(?:\.\d+)?)?-[0-9a-f]{40,64}$')
 
 
 # ---------------------------------------------------------------- messages

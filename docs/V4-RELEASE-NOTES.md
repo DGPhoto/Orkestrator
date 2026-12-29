@@ -1,8 +1,15 @@
-# Orkestrator 4.0 rc2 — release notes
+# Orkestrator 4.0 rc2.1 — release notes
 
-Version `4.0.0-rc2`, a release candidate: try it on projects of which you have a copy.
+Version `4.0.0-rc2.1` is a release candidate. Try it on projects you have backed up.
 
 Orkestrator is the new name of the product since 4.0. Your projects, their files and your settings stay where they are.
+
+## Hotfix in rc2.1
+
+Orkestrator asks the coding author to run only the tests for the task and the modules it changes, with at most
+10 minutes per command. Orkestrator runs the full suite afterwards. Your saved Coding mode stays unchanged.
+To update from rc2, use the [rc2.1 installer instructions](V4-RC2.1.md). The updater included in rc2
+does not recognise this version number.
 
 ## What is new in rc2
 
@@ -40,18 +47,18 @@ emails stay off until you turn them on.
 **In a new folder: the rc1 installation stays, so you can go back.**
 
 1. Stop every project: `ork stop`. Make a backup copy of the project settings.
-2. Download rc2, extract it and start the installer with another folder, for example
+2. Download rc2.1, extract it and start the installer with another folder, for example
    `python3 install.py --target "FOLDER"` (`py install.py --target "FOLDER"` on Windows).
-3. Open a new terminal window. `ork version` must show `4.0.0-rc2`; if it does not, start `ork` from the new folder.
+3. Open a new terminal window. `ork version` must show `4.0.0-rc2.1`. If it does not, start `ork` from the new folder.
 4. `ork doctor`, then `ork start`.
 
 Do not delete the folder of rc1 and do not remove its installation while you may need it: the files of your rc1 projects
 can also be there, in `instances`. When you have decided to stay with rc2, `ork projects --move` moves them to your data
 folder.
 
-**Over the present installation.** Start the installer and accept the suggested folder: rc1 is replaced, the projects
-stay. `ork update` does it too, but only on the preview channel (`ork settings --update-channel preview`), because the
-stable channel takes only finished versions.
+**Over the present installation.** Start the installer and accept the suggested folder. It replaces rc1 and keeps
+your projects. For future release candidates, choose the preview channel with `ork settings --update-channel preview`.
+The stable channel takes only finished versions.
 
 **Going back to rc1.** Stop every project, then use the `ork` program in the folder of rc1. Never let the two versions
 work on the same project at the same time. Before that, undo in the project what rc1 does not know:

@@ -13,7 +13,7 @@ import orchestrator
 from supervisor_runtime.releases import version_key
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '4.0.0-rc2'
+VERSION = '4.0.0-rc2.1'
 GUIDES = ('docs/guide/QUICKSTART-EN.md', 'docs/guide/GUIDA-RAPIDA-IT.md')
 SKIPPED = {'.git', '__pycache__', 'instances', 'node_modules', '.venv', 'venv', '.idea', '.vscode'}
 
@@ -51,7 +51,7 @@ class Version(unittest.TestCase):
         self.assertIn(f'Version `{orchestrator.__version__}`', read('docs/V4-RELEASE-NOTES.md'))
 
     def test_readme_and_guides_never_show_another_version_as_this_one(self):
-        shown = re.compile(r'(?:\*\*Version:|Orkestrator|Orchestrator) v?(\d+\.\d+\.\d+(?:-rc\d+)?)')
+        shown = re.compile(r'(?:\*\*Version:|Orkestrator|Orchestrator) v?(\d+\.\d+\.\d+(?:-rc\d+(?:\.\d+)?)?)')
         for name in ('README.md', *GUIDES):
             self.assertLessEqual(set(shown.findall(read(name))), {orchestrator.__version__}, name)
         short = VERSION.split('.0-')[0]
@@ -90,7 +90,7 @@ class Notes(unittest.TestCase):
         notes = read('docs/V4-RELEASE-NOTES.md')
         self.assertNotIn('## Coming in 4.0 rc2', notes)
         [new] = re.findall(r'^## What is new in rc2\n(.*?)(?=^## )', notes, re.M | re.S)
-        rc2 = read('CHANGELOG.md').split('\n## 4.0.0-rc2', 1)[1].split('\n## 4.0.0-rc1', 1)[0]
+        rc2 = read('CHANGELOG.md').split('\n## 4.0.0-rc2 ', 1)[1].split('\n## 4.0.0-rc1', 1)[0]
         for words in ('--resume', 'ork progress', 'ork report', 'Several projects at the same time', 'Second review',
                       'ork agents', 'Quota balancing'):
             self.assertIn(words, flat(new))

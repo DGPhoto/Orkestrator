@@ -72,7 +72,8 @@ class ModeEnv(Env):
         """The instructions of a project made with the wizard of rc1."""
         folder = self.instance / 'templates'
         folder.mkdir(exist_ok=True)
-        (folder / 'author.md').write_text(wizard.CODER_TEMPLATE, encoding='utf-8')
+        author = wizard.CODER_TEMPLATE.removesuffix(modes.AUTHOR_TEST_RULE)     # rc1 did not write this rule
+        (folder / 'author.md').write_text(author, encoding='utf-8')
         (folder / 'reviewer.md').write_text(wizard.REVIEWER_TEMPLATE, encoding='utf-8')
         data['agents']['alpha']['instructions'] = {'code': 'templates/author.md'}
         data['agents']['beta']['instructions'] = {'review': 'templates/reviewer.md'}
@@ -115,7 +116,9 @@ class Coding(ModeEnv):
                 self.assertTrue(modes.standard(role, text), (folder.name, role))
         self.assertEqual(digest(DEFAULT_CODER_TEMPLATE), RC1['1.0']['author'])
         self.assertEqual(digest(DEFAULT_REVIEWER_TEMPLATE), RC1['1.0']['reviewer'])
-        self.assertEqual(digest(wizard.CODER_TEMPLATE), RC1['1.1']['author'])
+        # Since rc2.1 the wizard adds one rule after the text of the mode, which stays the one of rc1.
+        self.assertTrue(wizard.CODER_TEMPLATE.endswith(modes.AUTHOR_TEST_RULE))
+        self.assertEqual(digest(wizard.CODER_TEMPLATE.removesuffix(modes.AUTHOR_TEST_RULE)), RC1['1.1']['author'])
         self.assertEqual(digest(wizard.REVIEWER_TEMPLATE), RC1['1.1']['reviewer'])
 
     def test_same_prompts_without_a_mode_and_with_coding(self):
@@ -1015,7 +1018,7 @@ class DamagedInstallation(WizardCase):
         self.assertIn('the file author.md is missing', self.text)
         self.assertEqual(self.project().data['mode'], CODING_1_0)
         self.assertEqual((self.engine_instances / 'my-app' / 'templates' / 'author.md').read_text(encoding='utf-8'),
-                         DEFAULT_CODER_TEMPLATE)
+                         DEFAULT_CODER_TEMPLATE + modes.AUTHOR_TEST_RULE)
         (self.included / 'coding-1.0' / 'author.md').unlink()
         self.assertEqual(self.new('--name', 'Other', '--storage', 'local', '--yes'), 2)
         self.assertIn('There is no mode "coding" that can be used. Choose one of: writing', self.text)
@@ -1065,7 +1068,7 @@ class NewProject(WizardCase):
         self.assertEqual(self.new(*self.ARGS, '--mode', 'coding:1.0'), 0, self.text)
         self.assertEqual(self.project().data['mode'], CODING_1_0)
         self.assertEqual((self.engine_instances / 'my-app' / 'templates' / 'author.md').read_text(encoding='utf-8'),
-                         DEFAULT_CODER_TEMPLATE)
+                         DEFAULT_CODER_TEMPLATE + modes.AUTHOR_TEST_RULE)
         for wanted in ('coding:9.0', 'coding:'):
             self.assertEqual(self.new('--name', 'Other', *self.ARGS[2:], '--mode', wanted), 2)
             self.assertIn('Choose one of: coding:1.1, coding:1.0.', self.text)
