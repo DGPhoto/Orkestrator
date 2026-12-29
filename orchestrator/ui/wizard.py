@@ -100,12 +100,16 @@ SYNTAX_CHECK = ('import ast, pathlib, sys\n'
                 'sys.exit(bad)\n')
 
 
+def project_template(mode, role):
+    """Keep the saved Coding mode intact when adding instructions to the project copy."""
+    return mode.texts[role] + (modes.AUTHOR_TEST_RULE if role == 'author' else '')
+
+
 def __getattr__(name):
-    """The instructions written in templates/ are the ones of the mode Coding (V51). They are read only when asked for:
-    every command loads this module, and must work also if a file of a mode is damaged."""
+    """Read Coding only on demand so every command can start even if a mode is damaged."""
     role = canonical_role(name.removesuffix('_TEMPLATE').lower())
     if name.isupper() and name.endswith('_TEMPLATE') and role in TEMPLATES:
-        return modes.coding().texts[role]
+        return project_template(modes.coding(), role)
     raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
@@ -1645,7 +1649,7 @@ class Wizard:
 
     def texts(self):
         mode = self.answers['mode']
-        return {**({TEMPLATES[role]: mode.texts[role] for role in TEMPLATES} if mode.name == modes.DEFAULT else {}),
+        return {**({TEMPLATES[role]: project_template(mode, role) for role in TEMPLATES} if mode.name == modes.DEFAULT else {}),
                 'plan.json': json.dumps({'schema_version': 1, 'tasks': []}, indent=2) + '\n',
                 'project.json': json.dumps(build_project(self.answers), indent=2, ensure_ascii=False) + '\n'}
 
