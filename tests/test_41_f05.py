@@ -1,22 +1,25 @@
 """Wizard reviews use a real adapter with a fake provider and a local Python check."""
 import json
 import os
+import runpy
 import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from helpers import FakeClock, read_json, write_json
+from test_v31_windows_commands import WindowsModel
 from orchestrator import adapters
 from orchestrator.core import modes
 from orchestrator.core.config import ProjectConfig
-from orchestrator.core.pipeline import Interrupted, Pipeline
+from orchestrator.core.pipeline import Interrupted, Pipeline, review_program
 from orchestrator.core.plan import validate_plan
-from orchestrator.core.procs import ProcResult
+from orchestrator.core.procs import ProcResult, cmd_command
 from orchestrator.planner import context, reviewer
 from orchestrator.ui import wizard
 
@@ -26,6 +29,11 @@ class WizardReview(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name) / 'local project'
+        self.home = Path(tmp.name) / 'home'
+        environment = patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home))
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop('CLAUDE_CONFIG_DIR', None)
         self.repo = self.root / 'worktrees/T1/repo'
         self.repo.mkdir(parents=True)
         self.tasks = self.root / 'tasks'
@@ -191,6 +199,21 @@ class WizardReview(unittest.TestCase):
         self.dispatch(self.run_grant)
         self.assertEqual((self.repo / 'label.txt').read_text(), 'blue')
 
+    def test_reviewer_temp_directory_cannot_move_the_copy_into_the_candidate(self):
+        script = self.root / 'check.py'
+        with ExitStack() as cleanup, patch.object(sys, 'path', sys.path.copy()), \
+                patch('orchestrator.core.testsuite._snapshot') as snapshot, \
+                patch('subprocess.run', return_value=SimpleNamespace(returncode=0)):
+            self.pipeline.review_check(self.task, self.adapter, self.repo, script, '', cleanup)
+            with patch.object(tempfile, 'tempdir', str(self.repo)), self.assertRaises(SystemExit):
+                runpy.run_path(str(script))
+            self.assertFalse(snapshot.call_args.args[1].resolve().is_relative_to(self.repo.resolve()))
+        with ExitStack() as cleanup, patch.object(tempfile, 'tempdir', str(self.repo)):
+            adapter, prompt = self.pipeline.review_check(self.task, self.adapter, self.repo, script, '', cleanup)
+            self.assertNotIn('--allowedTools', adapter.cfg['commands']['review'])
+            self.assertIn('temporary folder is inside the project', prompt)
+            self.assertFalse(script.exists())
+
     def test_only_one_selected_command_and_no_pre_steps(self):
         other = dict(name='other', command=['unused-program'])
         self.project['validation'].update(pre_steps=[other])
@@ -232,3 +255,187 @@ class WizardReview(unittest.TestCase):
         self.assertIsNone(wizard.review_check_command(agent, self.root / 'check.py'))
         prompt = self.pipeline.review_prompt(self.task, self.state, self.agent, 'codex')
         self.assertIn('Second note.', prompt)
+
+    def test_only_restrictions_survive_mixed_settings(self):
+        write_json(self.home / '.claude/settings.json',
+                   {'permissions': {'deny': ['Read(./private.txt)'], 'allow': ['Bash(*)']},
+                    'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'extra'}]}]},
+                    'mcpServers': {'other': {'command': 'extra'}}})
+        write_json(self.repo / '.claude/settings.json',
+                   {'permissions': {'deny': ['Read(/internal/**)'], 'allow': ['Write']}})
+        write_json(self.repo / '.claude/settings.local.json',
+                   {'permissions': {'ask': ['Read(.env)'], 'allow': ['Bash(extra)']}})
+        self.dispatch()
+        self.assertIn('--restricted', self.argv)
+        self.assertIn('--strict-mcp-config', self.argv)
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], 'Read,Grep,Glob')
+        denied = self.argv[self.argv.index('--disallowedTools') + 1:self.argv.index('-p')]
+        self.assertEqual(set(denied), {'Edit,Write,NotebookEdit', 'mcp__*', 'Bash',
+                                       'Read(./private.txt)', 'Read(/internal/**)', 'Read(.env)'})
+        self.assertNotIn('--allowedTools', self.argv)
+        self.assertNotIn('--settings', self.argv)
+        self.assertNotIn('--mcp-config', self.argv)
+        self.assertNotIn('extra', ' '.join(self.argv))
+        self.assertNotIn('private.txt', self.prompt)
+        self.assertIn('Second note.', self.prompt)
+
+    def test_shell_restriction_in_alternate_user_settings_cannot_be_bypassed_by_wrapper(self):
+        folder = self.home / 'custom'
+        write_json(folder / 'settings.json', {'permissions': {'deny': ['Bash(python *)']}})
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(folder)):
+            self.dispatch()
+        self.assertNotIn('--allowedTools', self.argv)
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], 'Read,Grep,Glob')
+        self.assertIn('existing validation results', self.prompt)
+
+    def test_windows_settings_location_is_case_insensitive_and_must_be_unambiguous(self):
+        folder = self.home / 'custom'
+        write_json(folder / 'settings.json', {'permissions': {'deny': ['Read(private.txt)']}})
+        env = {'USERPROFILE': str(self.home), 'Claude_Config_Dir': str(folder)}
+        with patch.object(sys, 'platform', 'win32'):
+            self.assertEqual(wizard.review_denials(self.repo, env), ['Bash', 'Read(private.txt)'])
+            env['CLAUDE_CONFIG_DIR'] = str(self.home)
+            self.assertIsNone(wizard.review_denials(self.repo, env))
+
+    def test_ambiguous_or_unreadable_policy_never_reopens_local_grants(self):
+        folder = self.repo / '.claude'
+        folder.mkdir()
+        path = folder / 'settings.json'
+        for value in ('{', '{"permissions":{"deny":"Read"}}',
+                      '{"permissions":{"deny":["Read"]},"permissions":{}}',
+                      '{"hooks":{"PreToolUse":[{"matcher":"Read"}]}}',
+                      json.dumps({'permissions': {'deny': ['Read(' + 'a' * 4096 + ')']}}),
+                      json.dumps({'padding': 'a' * context.INPUT_BYTES}),
+                      '{"permissions":{"deny":["Read(!public)"]}}'):
+            with self.subTest(value=value[:50]):
+                path.write_text(value, encoding='utf-8')
+                self.dispatch()
+                self.assertIn('--restricted', self.argv)
+                self.assertEqual(self.argv[self.argv.index('--tools') + 1], '')
+                self.assertNotIn('--allowedTools', self.argv)
+        path.unlink()
+        os.link(self.tasks / 'notes.txt', path)
+        self.dispatch()
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], '')
+
+    def test_file_denial_alone_prevents_indirect_reads_through_the_check(self):
+        write_json(self.repo / '.claude/settings.json',
+                   {'permissions': {'deny': ['Read(./private.txt)'], 'allow': ['Bash(*)']}})
+        self.dispatch()
+        self.assertIn('Read(./private.txt)', self.argv)
+        self.assertNotIn('--allowedTools', self.argv)
+        self.assertNotIn('Bash(*)', ' '.join(self.argv))
+        self.assertNotIn('Bash', self.argv[self.argv.index('--tools') + 1])
+
+    def test_local_grants_alone_do_not_expand_the_exact_rule(self):
+        write_json(self.repo / '.claude/settings.local.json',
+                   {'permissions': {'allow': ['Bash(*)', 'Write', 'Read(//**)']}})
+        self.dispatch(self.run_grant)
+        self.assertIn('--restricted', self.argv)
+        self.assertNotIn('--settings', self.argv)
+        self.assertIn('mcp__*', self.argv)
+        self.assertNotIn('Bash(*)', ' '.join(self.argv))
+
+    def test_user_source_anchor_and_linked_checkout_cannot_be_reinterpreted(self):
+        settings = self.home / '.claude/settings.json'
+        write_json(settings, {'permissions': {'deny': ['Read(/protected)']}})
+        self.dispatch()
+        self.assertNotIn('--allowedTools', self.argv)
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], '')
+        settings.unlink()
+        (self.repo / '.git').write_text('gitdir: ../other', encoding='utf-8')
+        self.dispatch()
+        self.assertNotIn('--allowedTools', self.argv)
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], '')
+
+    def test_candidate_program_and_parent_paths_are_never_external_commands(self):
+        shadow = self.repo / 'verify.exe'
+        shadow.touch()
+        with patch('shutil.which', return_value=str(shadow)):
+            self.assertIsNone(review_program(['verify'], self.repo))
+            self.assertIsNone(review_program([str(shadow)], self.repo))
+            self.assertIsNone(review_program(['../verify'], self.repo))
+
+    def test_check_interpreter_cannot_be_looked_up_in_the_checkout(self):
+        for interpreter in ('python', '', None):
+            with self.subTest(interpreter=interpreter), patch.object(sys, 'executable', interpreter):
+                self.assertIsNone(wizard.review_check_command(self.agent, self.root / 'check.py'))
+
+    def test_windows_current_directory_cannot_replace_the_engine_program(self):
+        script = self.root / 'check.py'
+        for suffix in ('.exe', '.cmd', '.bat'):
+            trusted = self.root / ('verify' + suffix)
+            shadow = self.repo / trusted.name
+            trusted.touch()
+            shadow.touch()
+            arguments = ['one two', 'a&b']
+            self.cfg.data['validation']['steps'][0]['command'] = ['verify', *arguments]
+            in_reviewer = False
+
+            def windows_lookup(name):
+                self.assertEqual(name, 'verify')
+                return str(shadow if in_reviewer else trusted)
+
+            with self.subTest(suffix=suffix), ExitStack() as cleanup, \
+                    patch.object(sys, 'platform', 'win32'), patch.object(sys, 'path', sys.path.copy()), \
+                    patch('shutil.which', side_effect=windows_lookup) as lookup, \
+                    patch('subprocess.run', return_value=SimpleNamespace(returncode=0)) as run:
+                self.pipeline.review_check(self.task, self.adapter, self.repo, script, '', cleanup)
+                in_reviewer = True
+                with patch.dict(os.environ, SystemRoot=r'C:\Untrusted'), self.assertRaises(SystemExit) as result:
+                    runpy.run_path(str(script))
+                self.assertEqual(result.exception.code, 0)
+                expected = [str(trusted), *arguments]
+                if suffix != '.exe':
+                    expected = cmd_command(expected).raw_line()
+                self.assertEqual(run.call_args.args[0], expected)
+                lookup.assert_called_once_with('verify')
+
+    def test_windows_program_with_a_version_in_its_name_can_resolve_to_a_command_file(self):
+        program = self.root / 'verify.v1'
+        shim = self.root / 'verify.v1.cmd'
+        shim.touch()
+        args = ['two words', 'a&b', '%PATH%']
+        with patch.object(sys, 'platform', 'win32'), patch('shutil.which', return_value=str(shim)) as lookup:
+            line = review_program([str(program), *args], self.repo)
+        lookup.assert_called_once_with(str(program))
+        self.assertEqual(WindowsModel.run(line), (str(shim), args))
+
+    def test_explicit_relative_program_is_bound_to_the_copy(self):
+        script = self.root / 'check.py'
+        self.cfg.data['validation']['steps'][0]['command'] = ['./bin/verify.exe', 'check']
+        (self.repo / 'bin').mkdir()
+        (self.repo / 'bin/verify.exe').touch()
+        with ExitStack() as cleanup, patch.object(sys, 'path', sys.path.copy()), \
+                patch('shutil.which', side_effect=lambda name: name), \
+                patch('subprocess.run', return_value=SimpleNamespace(returncode=0)) as run:
+            self.pipeline.review_check(self.task, self.adapter, self.repo, script, '', cleanup)
+            with self.assertRaises(SystemExit):
+                runpy.run_path(str(script))
+            work = run.call_args.kwargs['cwd']
+            self.assertNotEqual(work, self.repo)
+            self.assertEqual(run.call_args.args[0], [str((work / 'bin/verify.exe').resolve()), 'check'])
+
+    def test_unavailable_program_or_unsafe_path_is_visible_without_grant(self):
+        for program, script in [('missing', 'check.py'), (sys.executable, 'bad,check.py')]:
+            with self.subTest(program=program), ExitStack() as cleanup, patch('shutil.which', return_value=None):
+                self.cfg.data['validation']['steps'][0]['command'] = [program]
+                adapter, prompt = self.pipeline.review_check(
+                    self.task, self.adapter, self.repo, self.root / script, '', cleanup)
+                self.assertNotIn('--allowedTools', adapter.cfg['commands']['review'])
+                self.assertIn('existing validation results', prompt)
+                self.assertFalse((self.root / script).exists())
+                warning = self.pipeline.ctx.log.warn.call_args
+                self.assertIn('existing validation results', warning.kwargs['summary'])
+                self.assertIn(warning.kwargs['summary'], prompt)
+
+    def test_wizard_warns_about_unsupported_reviewer_versions(self):
+        for version, warning in [('2.1.247 (Claude Code)', True), ('unknown', True), ('2.1.248', False),
+                                 ('2.2.0', False)]:
+            with self.subTest(version=version):
+                setup = wizard.Wizard(SimpleNamespace(name='sample'), Mock())
+                setup.answers['mode'] = modes.coding()
+                setup.reserves = setup.sharing = setup.second_review = Mock()
+                setup.step_agents({'claude': dict(version=version, works=True, signed_in=None)})
+                warnings = [call.args[0] for call in setup.ctx.write.call_args_list if call.args[1] == 'WARN']
+                self.assertEqual(any('2.1.248' in message for message in warnings), warning)

@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import ExitStack
@@ -210,24 +211,58 @@ def review_references(root, names):
             'A null entry means the file could not be shared.\n' + json.dumps(texts, ensure_ascii=False))
 
 
-def run_review_check(repo, command, timeout, env_cfg):
+def review_program(command, repo):
+    """Pin external names in the engine's search context. Only an explicit path may use the copy."""
+    from .procs import cmd_command
+
+    name = command[0]
+    program = Path(name)
+    if not program.is_absolute():
+        if program.drive or program.root or '..' in program.parts:
+            return None
+        if '/' in name or (sys.platform == 'win32' and '\\' in name):
+            return list(command)
+    try:
+        # Windows can append an executable extension even to a name like "check.v1".
+        if not program.is_absolute() or (sys.platform == 'win32' and
+                                         program.suffix.lower() not in ('.exe', '.com', '.cmd', '.bat')):
+            found = shutil.which(name)
+            if not found:
+                return None
+            program = Path(found).absolute()
+        if (not program.is_file() or program.is_relative_to(repo.absolute())
+                or program.resolve(strict=True).is_relative_to(repo.resolve())):
+            return None
+        argv = [str(program), *command[1:]]
+        if sys.platform == 'win32' and program.suffix.lower() in ('.cmd', '.bat'):
+            # Bind the system command processor here too, before the reviewer gets its environment.
+            return cmd_command(argv).raw_line()
+        return argv
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def run_review_check(repo, command, timeout, env_cfg, temp_root):
     """Run the fixed argv in a private copy without the agent's private variables."""
     from .eventlog import SENSITIVE_ENV
     from .procs import CmdCommand, resolve_command
     from .testsuite import _snapshot
 
     env = {k: v for k, v in build_env(env_cfg).items() if not SENSITIVE_ENV.search(k)}
-    with tempfile.TemporaryDirectory(prefix='review-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='review-', dir=temp_root) as tmp:
         work = Path(tmp) / 'work'
         _snapshot(repo, work)
         env.update(PWD=str(work), TMPDIR=tmp, TMP=tmp, TEMP=tmp)
-        argv = list(command)
-        if not Path(argv[0]).is_absolute() and ('/' in argv[0] or '\\' in argv[0]):
-            program = (work / argv[0]).resolve()
+        # A Windows command file already has a fully quoted line. Never look up an external
+        # program again here: on Windows this process can see the candidate first on PATH.
+        args = command
+        if isinstance(args, list) and not Path(args[0]).is_absolute():
+            if '/' not in args[0] and '\\' not in args[0]:
+                raise ValueError('The check program must have an explicit path.')
+            program = (work / args[0]).resolve()
             if not program.is_relative_to(work.resolve()):
                 raise ValueError('The check program is outside the review copy.')
-            argv[0] = str(program)
-        args = resolve_command(argv)
+            args = resolve_command([str(program), *args[1:]])
         return subprocess.run(args.raw_line() if isinstance(args, CmdCommand) else args, cwd=work, env=env,
                               stdin=subprocess.DEVNULL, timeout=timeout).returncode
 
@@ -873,28 +908,53 @@ class Pipeline:
                           task=tid, event='task_restarted')
 
     def review_check(self, task, adapter, repo, script, prompt, cleanup):
-        from ..ui.wizard import review_check_command
+        from ..ui.wizard import restricted_review, review_check_command, review_denials, standard_reviewer
 
+        if not standard_reviewer(adapter.cfg):
+            return adapter, prompt
+        denied = review_denials(repo, build_env(adapter.env_cfg, adapter.id))
+        # The service caches adapters across concurrent jobs and roles.
+        adapter = copy.copy(adapter)
+        adapter.cfg = {**adapter.cfg, 'commands': adapter.cfg['commands'].copy()}
+
+        def unavailable(reason):
+            adapter.cfg['commands']['review'] = restricted_review(denied)
+            message = f'{reason} Use the existing validation results.'
+            self.ctx.log.warn('REVIEW', message, task=task['id'], agent=adapter.id, event='mode_note', summary=message)
+            return adapter, prompt + '\n\n' + message
+
+        if denied is None:
+            return unavailable('The reviewer cannot safely apply local permissions. File and command tools are off.')
+        if denied:
+            return unavailable('Local restrictions prevent the reviewer from running commands.')
         validation = self.cfg.data['validation']
         names = task.get('validation')
         steps = [s for s in validation['steps'] if names in (None, 'default') or s['name'] in names]
+        if len(steps) != 1 or steps[0].get('type', 'command') != 'command':
+            return unavailable('The reviewer can only repeat a single check command.')
         grant = review_check_command(adapter.cfg, script)
-        if not grant or len(steps) != 1 or steps[0].get('type', 'command') != 'command':
-            return adapter, prompt
-        args, check = grant
+        if not grant:
+            return unavailable('The reviewer cannot safely use the interpreter or script path.')
         step = steps[0]
+        command = review_program(step['command'], repo)
+        if command is None:
+            return unavailable('The reviewer could not find a safe path to the check program.')
+        # A reviewer may have a different TEMP, or fall back to its current directory.
+        # Never create the snapshot inside the checkout being copied.
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        if temp_root.is_relative_to(repo.resolve()):
+            return unavailable('The temporary folder is inside the project.')
+        args, check = grant
         timeout = step.get('timeout_seconds', validation['timeout_seconds'])
         # A fixed argv outside the checkout also handles multi-line checks and literal wildcards.
         # Only the configuration of environment variables goes here, never their values.
-        params = (str(repo.absolute()), step['command'], timeout, self.cfg.data['env'])
+        params = (str(repo.absolute()), command, timeout, self.cfg.data['env'], str(temp_root))
         with script.open('x', encoding='utf-8') as stream:
             cleanup.callback(script.unlink, missing_ok=True)
             stream.write(f'import sys\nsys.path.insert(0, {str(Path(__file__).resolve().parents[2])!r})\n'
                          'from orchestrator.core.pipeline import run_review_check\n'
                          f'raise SystemExit(run_review_check(*{params!r}))\n')
-        # The service caches adapters across concurrent jobs and roles.
-        adapter = copy.copy(adapter)
-        adapter.cfg = {**adapter.cfg, 'commands': {**adapter.cfg['commands'], 'review': args}}
+        adapter.cfg['commands']['review'] = args
         return adapter, prompt + '\n\nTo repeat the configured check on a temporary copy, run this exact command.\n' + check
 
     def run_agent(self, agent_id, mode, prompt, workdir, job_dir, tid, cancel, task=None):

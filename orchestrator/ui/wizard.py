@@ -583,11 +583,107 @@ def agent_config(cli, role, sessions, templates=True):
     return agent
 
 
+def standard_reviewer(agent):
+    return (agent.get('adapter') == ADAPTERS['claude'] and agent.get('input') == 'stdin'
+            and agent.get('commands', {}).get('review') == AGENT_COMMANDS['claude'][1])
+
+
+def _review_settings(path):
+    """Read only a bounded, ordinary settings file. A missing file contributes no rules."""
+    from ..adapters.protocol import strict_json
+    from ..planner import context
+
+    if context.is_link(path.parent) or context.is_link(path):
+        raise ValueError('Linked settings')
+    try:
+        if not context._regular_file(path):
+            raise ValueError('Not a settings file')
+    except FileNotFoundError:
+        return {}
+    raw = modes._read_regular(path, limit=context.INPUT_BYTES)
+    if len(raw) > context.INPUT_BYTES:
+        raise ValueError('Settings too large')
+    data = strict_json(raw.decode('utf-8-sig'))
+    if not isinstance(data, dict) or not isinstance(data.get('permissions', {}), dict):
+        raise ValueError('Invalid permissions')
+    return data
+
+
+def review_denials(repo, env):
+    """Local restrictions for a restricted session. None means no tools can safely be enabled."""
+    from ..planner import context
+
+    if sys.platform == 'win32':
+        # build_env can add mixed-case keys to a plain dict. Do not guess which value
+        # a Windows process will see if two spellings specify different locations.
+        locations = {}
+        for key, value in env.items():
+            name = key.upper()
+            if name in ('USERPROFILE', 'CLAUDE_CONFIG_DIR') and locations.setdefault(name, value) != value:
+                return None
+        env = locations
+    home = env.get('USERPROFILE' if sys.platform == 'win32' else 'HOME')
+    config = env.get('CLAUDE_CONFIG_DIR')
+    if not home or not Path(home).is_absolute() or (config is not None and not Path(config).is_absolute()):
+        return None
+    user = Path(config) if config else Path(home) / '.claude'
+    project = repo / '.claude'
+    denied = set()
+    try:
+        # A linked Git worktree can also inherit local settings from a different checkout.
+        if context.is_link(repo / '.git') or (repo / '.git').is_file():
+            return None
+        for path in (user / 'settings.json', project / 'settings.json', project / 'settings.local.json'):
+            data = _review_settings(path)
+            # A subprocess cannot enforce file-tool rules or restrictions on the command inside
+            # the wrapper. Never enable Bash when these controls would be lost.
+            hooks = data.get('hooks', {})
+            if not isinstance(hooks, dict) or hooks.get('PreToolUse'):
+                # Such a hook could veto a file read. Do not execute it or bypass it.
+                return None
+            if 'sandbox' in data or hooks:
+                denied.add('Bash')
+            for key in ('deny', 'ask'):
+                rules = data.get('permissions', {}).get(key, [])
+                if not isinstance(rules, list):
+                    return None
+                for rule in rules:
+                    if not isinstance(rule, str):
+                        return None
+                    denied.add('Bash')
+                    if rule.partition('(')[0] in ('Bash', 'PowerShell', 'Edit', 'Write', 'NotebookEdit'):
+                        continue
+                    # Only carry simple rules whose CLI anchor and spelling are unchanged.
+                    # Never combine negated patterns across sources or pass arbitrary flags.
+                    if rule in ('Grep', 'Glob'):
+                        denied.add(rule)
+                    elif (re.fullmatch(r'Read\([\w./*?~@+-]+\)', rule)
+                          and not (path.parent == user and re.match(r'Read\(/(?!/)', rule))):
+                        denied.add(rule)
+                    else:
+                        return None
+    except (OSError, ValueError, RecursionError, modes.ModeProblem):
+        return None
+    # Leave space for the provider flags and schema even through a Windows command shim.
+    return sorted(denied) if sum(len(rule) + 3 for rule in denied) <= 4096 else None
+
+
+def restricted_review(denied, check=None):
+    """Keep local grants, hooks and servers out even when no check can be offered."""
+    base = AGENT_COMMANDS['claude'][1]
+    tools = 'Read,Grep,Glob' if denied is not None else ''
+    allow = []
+    if check and denied == []:
+        tools += ',Bash'
+        allow = ['--allowedTools', f'Bash({check})']
+    # Separate CLI arguments preserve each scoped rule. The following -p ends the list.
+    return [base[0], '--restricted', '--strict-mcp-config', '--tools', tools, *allow,
+            *base[1:3], 'mcp__*', *(denied or []), *base[3:]]
+
+
 def review_check_command(agent, script):
     """Grant one exact invocation to the standard reviewer. Never interpolate validation arguments in a rule."""
-    base = AGENT_COMMANDS['claude'][1]
-    if (agent.get('adapter') != ADAPTERS['claude'] or agent.get('input') != 'stdin'
-            or agent.get('commands', {}).get('review') != base):
+    if not standard_reviewer(agent) or not sys.executable or not Path(sys.executable).is_absolute():
         return None
     # The provider's Bash tool uses forward slashes also on Windows. Do not let a path
     # introduce a wildcard, a second tool, or a placeholder expanded later by the adapter.
@@ -595,9 +691,7 @@ def review_check_command(agent, script):
     if any(not re.fullmatch(r'[\w ./+:@~-]+', path) for path in paths):
         return None
     check = shlex.join([paths[0], '-I', '-B', paths[1]])
-    # Ignore broader tool grants from the checkout and the user's own settings.
-    return [base[0], '--restricted', '--strict-mcp-config', '--tools', 'Read,Grep,Glob,Bash',
-            '--allowedTools', f'Bash({check})', *base[1:]], check
+    return restricted_review([], check), check
 
 
 # Usage limits of a new project (V15).
@@ -1363,6 +1457,11 @@ class Wizard:
         self.reserves(found)
         self.sharing()
         self.second_review(found)
+        if 'claude' in found:
+            version = re.search(r'\bv?(\d+)\.(\d+)\.(\d+)\b', agents['claude'].get('version', ''))
+            if not version or tuple(map(int, version.groups())) < (2, 1, 248):
+                self.say('Reviews with Claude Code need version 2.1.248 or later. '
+                         'Check your version and update it before starting a review.', 'WARN')
 
     def reserves(self, found):
         """Who takes over at a usage limit, and the limits (V15): only from the options, the rest is told."""
