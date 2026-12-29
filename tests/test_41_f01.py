@@ -9,6 +9,7 @@ from unittest.mock import patch
 from orchestrator.core.gitops import Git, IntegrityError, Perimeter
 from orchestrator.core.plan import (PlanError, patterns_overlap, plan_hash, plan_text,
                                     validate_plan, with_scope_added)
+from orchestrator.core.service import Service
 
 
 def plan_for(*paths):
@@ -106,3 +107,37 @@ class HiddenPaths(unittest.TestCase):
                     patch.object(git, 'working_changes', return_value=([], ['.config/file'])):
                 with self.assertRaises(IntegrityError):
                     git.changed(root, scope)
+
+
+class RootFileRules(unittest.TestCase):
+    def setUp(self):
+        self.repo = {'integration_branches': {'dev': {}}, 'root_files_allowed': ['.gitignore'],
+                     'forbidden': {'parts': ['.internal'], 'prefixes': ['src/private/']}}
+        self.config = SimpleNamespace(repo=lambda rid: self.repo,
+                                      data={'validation': {'steps': [{'name': 'check'}]}})
+
+    def test_folder_pairs_allow_contents_but_not_same_named_root_files(self):
+        paths = ['src', 'src/*', '.config/*', '.config', '.gitignore']
+        self.assertEqual(validate_plan(plan_for(*paths), self.config), ([], []))
+        scope = Perimeter(self.repo, paths)
+        for name in ('src/module.py', '.config/settings.json', '.gitignore'):
+            self.assertTrue(scope.allowed(name), name)
+        for name in ('src', '.config', 'src/private/file', '.config/.internal/file'):
+            self.assertFalse(scope.allowed(name), name)
+
+    def test_folder_exception_requires_its_own_pattern_and_respects_forbidden_paths(self):
+        for paths in (['README.md'], ['src', 'src2/*'], ['.config', '*'], ['.internal', '.internal/*']):
+            with self.subTest(paths=paths):
+                errors, _ = validate_plan(plan_for(*paths), self.config)
+                self.assertTrue(any(repr(paths[0]) in error for error in errors), errors)
+
+    def test_installed_rc2_menu_plan_passes_startup_verification_unchanged(self):
+        saved = plan_for('src', 'src/*')
+        meta = {'rev': 1, 'sha': plan_hash(saved)}
+        disk = json.loads(plan_text(saved))
+        records = {'plan/current.json': disk,
+                   'plan/revisions/0001.json': {'new_rev': 1, 'new_sha': meta['sha'], 'plan': saved}}
+        store = SimpleNamespace(get=records.get, service=lambda: {'plan': meta})
+        service = SimpleNamespace(svc={'plan': meta}, plan=saved, config=self.config, store=store)
+        Service.verify_installed_plan(service)
+        self.assertEqual(plan_hash(disk), meta['sha'])

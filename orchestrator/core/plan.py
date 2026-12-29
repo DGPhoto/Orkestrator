@@ -140,10 +140,10 @@ def _literal_prefix(pattern):
     return ''.join(out)
 
 
-def _repository_allows_scope(repo, pattern):
-    # fnmatch lets a wildcard span folders. Only concrete root files need to be
-    # on the root list here. Each actual match is checked against the full rules.
-    if '/' not in pattern and _literal_prefix(pattern) != pattern:
+def _repository_allows_scope(repo, pattern, folders):
+    # A bare name paired with "name/*" can denote a folder, and fnmatch globs
+    # can span folders. Check the full root list on actual file changes.
+    if '/' not in pattern and (pattern in folders or _literal_prefix(pattern) != pattern):
         repo = {**repo, 'root_files_allowed': None}
     return Perimeter(repo).allowed(pattern)
 
@@ -317,11 +317,14 @@ def validate_plan(plan, config=None, workers=1, previous=None, done=()):
             for svc in t.get('required_roles', []):
                 if canonical_role(svc) not in config.data.get('roles', {}):
                     errors.append(f'{tid}: role not configured {svc}')
+        # The menu saves a folder as two entries. Their order does not matter.
+        folders = {p[:-2] for p in paths if isinstance(p, str) and p.endswith('/*')}
         for p in paths:
             if not _valid_scope_path(p):
                 errors.append(f'{tid}: path not valid {p!r}')
-            elif repo is not None and not _repository_allows_scope(repo, p):
-                errors.append(f'{tid}: path not allowed by the project {p!r}')
+            elif repo is not None and not _repository_allows_scope(repo, p, folders):
+                errors.append(f'{tid}: path not allowed by the project {p!r}. '
+                              'Choose another path or check the project settings.')
     if config is not None:
         # V52: the engine writes on these branches, so none of them can be the source of outside work.
         for t in filter(external.is_external, tasks):
