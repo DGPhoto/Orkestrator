@@ -568,6 +568,10 @@ AGENT_COMMANDS = {
                 '--permission-mode', 'dontAsk', READ_STDIN]),
 }
 ADAPTERS = {'codex': 'codex', 'claude': 'claude-code'}
+# What the engine adds to the command of a task review (F05, pipeline.review_access): reading, the test commands of the
+# project and the folder of the plan files. Not in the command above: the planner accepts only the plain one.
+REVIEW_ARGS = {'claude': ['--allowedTools', 'Read', 'Grep', 'Glob', 'Bash(git diff:*)', 'Bash({test_command}:*)',
+                          '--add-dir', '{tasks_dir}']}
 
 
 def agent_config(cli, role, sessions, templates=True):
@@ -578,6 +582,8 @@ def agent_config(cli, role, sessions, templates=True):
              'commands': {'review': list(read)}}
     agent['capabilities'] = ['code', 'review']
     agent['max_sessions'] = sessions
+    if cli in REVIEW_ARGS:
+        agent['review_args'] = list(REVIEW_ARGS[cli])
     if templates:
         agent['instructions'] = ({'code': TEMPLATES['author']} if role == 'author'
                                  else {'review': TEMPLATES['reviewer']})
