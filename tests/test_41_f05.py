@@ -3,6 +3,7 @@
 The review runs through the real pipeline and the real adapter; only the start of the program is replaced.
 ``permitted`` is a small model of the documented rules of Claude Code: a deny rule wins, then an allow rule, then
 what needs no permission (reading in the working folders, git diff); with dontAsk everything else is refused.
+A rule that is only the name of a reading tool allows every folder, not just the working ones.
 """
 import json
 import os
@@ -52,16 +53,20 @@ def permitted(argv, tool, what, cwd, denied=()):
         name, _, inside = rule.rstrip(')').partition('(')
         if name != tool or not inside:
             return name == tool
+        if tool == 'Read':      # only the form used here: a folder of the home, Read(~/folder/**)
+            folder = Path.home() / inside.removeprefix('~/').removesuffix('/**')
+            return Path(what).resolve().is_relative_to(folder.resolve())
         prefix = inside.removesuffix(':*')
         return what == prefix or inside.endswith(':*') and what.startswith(prefix + ' ')
 
     if any(map(match, [*values(argv, '--disallowedTools').split(','), *denied])):
         return False
-    if tool in ('Read', 'Grep', 'Glob'):    # stricter than an allow rule without a path: only the folders count
+    if any(map(match, allowed(argv))):
+        return True
+    if tool in ('Read', 'Grep', 'Glob'):
         folders = [Path(cwd), *([Path(values(argv, '--add-dir'))] if '--add-dir' in argv else [])]
         return any(Path(what).resolve().is_relative_to(f.resolve()) for f in folders)
-    return tool == 'Bash' and (what.startswith('git diff ')
-                               or any(map(match, allowed(argv))))
+    return tool == 'Bash' and what.startswith('git diff ')
 
 
 class WizardReview(unittest.TestCase):
@@ -173,7 +178,7 @@ class WizardReview(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('Ran 1 test', done.stderr)
 
-    def test_everything_else_stays_denied(self):
+    def test_changes_and_other_commands_stay_denied(self):
         self.run_review()
         for tool in ('Edit', 'Write', 'NotebookEdit'):
             for path in (self.repo / 'label.txt', self.brief):
@@ -182,9 +187,21 @@ class WizardReview(unittest.TestCase):
                         'python3 -m unittestx', 'python3 -m pip install x', 'rm label.txt', 'curl example.org'):
             with self.subTest(command):
                 self.assertFalse(permitted(self.argv, 'Bash', command, self.repo))
-        for path in (self.root / 'project.json', self.root / 'state/service.json', self.home / 'notes.txt'):
-            self.assertFalse(permitted(self.argv, 'Read', path, self.repo))
         self.assertEqual(values(self.argv, '--permission-mode'), 'dontAsk')
+
+    def test_reading_is_not_limited_to_the_project_unless_the_person_denies_it(self):
+        key, deny = self.home / '.ssh/id_example', ['Read(~/.ssh/**)']
+        outside = (self.root / 'project.json', self.root / 'state/service.json', self.home / 'notes.txt', key)
+        self.run_review()
+        for path in outside:
+            for tool in ('Read', 'Grep', 'Glob'):
+                self.assertTrue(permitted(self.argv, tool, path, self.repo))
+        self.assertFalse(permitted(self.argv, 'Read', key, self.repo, denied=deny))
+        self.assertTrue(permitted(self.argv, 'Read', self.brief, self.repo, denied=deny))
+        self.as_rc2()
+        self.run_review()
+        for path in outside:
+            self.assertFalse(permitted(self.argv, 'Read', path, self.repo))
 
     def test_a_rule_of_the_person_wins(self):
         self.run_review()
