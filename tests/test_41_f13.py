@@ -180,10 +180,20 @@ class ShortFileNames(unittest.TestCase):
             'agents': {'writer': {'command': ['fake']}, 'reader': {'command': ['fake']}},
             'validation': {'steps': [{'name': 'check', 'command': ['fake']}]}
         }, self.root)
-        row = self.report('Edit cli.py and version.py.', ['private/cli.py', 'src/version.py'], config=config)
+        # Plan checks refuse a forbidden allowed path, so only a reference can resolve to one.
+        row = self.report('Read cli.py and edit version.py.', ['src/version.py'], config=config,
+                          references=['private/cli.py'])
         self.assertEqual(row['cited_files'], ['private/cli.py', 'src/version.py'])
         self.assertEqual(row['outside_scope'], ['private/cli.py'])
+        self.assertNotIn('cited_references', row)
         self.assertEqual(row['allowed_count'], 1)
+        with self.assertRaisesRegex(AssertionError, "path not allowed by the project 'private/cli.py'"):
+            self.report('Edit cli.py.', ['private/cli.py'], config=config)
+
+    def test_short_names_resolve_to_hidden_files_and_folders(self):
+        paths = ['.github/workflows/ci.yml', 'web/.gitignore']
+        row = self.report('Edit ci.yml and .gitignore.', paths)
+        self.assertEqual((row['cited_files'], row['outside_scope']), (paths, []))
 
     def test_reference_cannot_disambiguate_or_hide_an_unlisted_path(self):
         row = self.report('See BRIEF.md, other/BRIEF.md and extra.md.', ['docs/BRIEF.md'],
