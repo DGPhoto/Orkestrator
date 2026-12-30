@@ -13,7 +13,7 @@ from pathlib import Path
 from ..core import progress_report as pr
 from . import projects, sessions, term
 
-DEFAULT_INTERVAL = 5
+DEFAULT_INTERVAL = 30
 MAX_INTERVAL = 3600
 FORMATS = {'md': pr.render_markdown, 'html': pr.render_html}
 # Where dates are not written day/month/year.
