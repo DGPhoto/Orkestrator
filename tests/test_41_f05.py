@@ -12,13 +12,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from helpers import FakeClock, read_json, write_json
+from helpers import FakeClock, git, read_json, write_json
 from test_v31_windows_commands import WindowsModel
 from orchestrator import adapters
 from orchestrator.core import modes
 from orchestrator.core.config import ProjectConfig
 from orchestrator.core.gitops import git_config_fingerprint
-from orchestrator.core.pipeline import Interrupted, Pipeline, TaskBlocked, review_program
+from orchestrator.core.pipeline import (Interrupted, Pipeline, ReviewAccess, TaskBlocked, read_restriction,
+                                        review_program)
 from orchestrator.core.plan import validate_plan
 from orchestrator.core.procs import ProcResult, cmd_command
 from orchestrator.core.state import STEP_INTEGRATE, STEP_REVIEW
@@ -65,9 +66,9 @@ class WizardReview(unittest.TestCase):
         self.plan = read_json(self.root / 'plan.json')
         self.task = self.plan['tasks'][0]
         self.state = dict(id='T1', base='b' * 40, candidate='c' * 40, counters={'interrupted': 0})
-        history = patch('orchestrator.planner.evidence.LocalGit.read_bytes')
-        self.history = history.start()
-        self.addCleanup(history.stop)
+        self.simulated = patch('orchestrator.planner.evidence.LocalGit.read_bytes')
+        self.history = self.simulated.start()
+        self.addCleanup(self.simulated.stop)
         self.changes = b'label.txt\0'
         self.diff = b'diff --git a/label.txt b/label.txt\n@@ -1 +1 @@\n-red\n+blue\n'
         self.history.side_effect = lambda *args: self.changes if '--name-only' in args else self.diff
@@ -227,19 +228,179 @@ class WizardReview(unittest.TestCase):
         self.assertNotIn('protocol_recovery', self.state)
         self.assertNotIn('+blue', self.prompt)
 
-    def test_incomplete_or_sensitive_comparison_is_never_shared_or_approved(self):
+    def comparison(self):
+        """The list of changed files that the prompt gives to a reviewer without commands."""
+        line = next(line for line in self.prompt.splitlines() if line.startswith('[{"file"'))
+        return {entry['file']: entry for entry in json.loads(line)}
+
+    def change(self, name, *lines, header=''):
+        self.changes += name.encode() + b'\0'
+        self.diff += (f'diff --git a/{name} b/{name}\n{header}' + ''.join(line + '\n' for line in lines)).encode()
+
+    def test_incomplete_comparison_is_never_shared_or_approved(self):
         write_json(self.home / '.claude/settings.json', {'permissions': {'deny': ['Bash']}})
-        for diff in (b'', b'Binary files a/label.txt and b/label.txt differ\n', b'+\xff',
-                     b'+password=placeholder', b'+oversize' + b'x' * context.INPUT_BYTES):
-            with self.subTest(diff=diff[:25]):
-                self.diff = diff
-                with self.assertRaisesRegex(TaskBlocked, 'cannot inspect'):
+        for changes, diff in ((self.changes, b''), (b'', b''), (b'label.txt', self.diff), (b'bad\xff\0', self.diff),
+                              (b'x' * context.INPUT_BYTES + b'\0', self.diff)):
+            with self.subTest(changes=changes[:20], diff=diff[:20]):
+                self.changes, self.diff = changes, diff
+                with self.assertRaisesRegex(TaskBlocked, 'cannot inspect.*list of change'):
                     self.approve()
                 self.assertEqual(self.state['step'], STEP_REVIEW)
-                self.assertNotIn('placeholder', self.prompt)
-                self.assertNotIn('oversize', self.prompt)
-                self.assertNotIn('Binary files', self.prompt)
-                self.assertNotIn('--allowedTools', self.argv)
+                self.assertNotIn('+blue', self.prompt)
+
+    def test_text_left_out_of_the_prompt_can_be_opened_and_does_not_stop_the_review(self):
+        write_json(self.home / '.claude/settings.json', {'permissions': {'deny': ['Bash']}})
+        self.change('.gitignore', '@@ -1 +1,2 @@', ' build', '+dist')
+        self.change('app.py', '@@ -3 +3 @@ def private_context():', '-old = 1', '+token = get_token()')
+        self.change('password_reset.py', '@@ -7,2 +7,3 @@ def private_context():', '+sensitive name')
+        self.change('servers.toml', '@@ -0,0 +1 @@', '+[mcp_servers.other]', header='new file mode 100644\n')
+        self.change('big.txt', '@@ -1 +1 @@', '+oversize' + 'x' * context.INPUT_BYTES)
+        self.change('logo.png', 'Binary files a/logo.png and b/logo.png differ')
+        self.change('old.txt', '@@ -1 +0,0 @@', '-gone', header='deleted file mode 100644\n')
+        self.diff += b'+\xff\n'
+        self.approve()
+        self.assertEqual(self.state['step'], STEP_INTEGRATE)
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], 'Read,Grep,Glob')
+        files = self.comparison()
+        self.assertEqual(list(files), ['label.txt', '.gitignore', 'app.py', 'password_reset.py', 'servers.toml',
+                                       'big.txt', 'logo.png', 'old.txt'])
+        self.assertIn('+dist', files['.gitignore']['diff'])
+        self.assertIn('+token = ***', files['app.py']['diff'])
+        self.assertIn('-old = 1', files['app.py']['diff'])
+        self.assertEqual(files['password_reset.py'], {'file': 'password_reset.py', 'change': 'changed',
+                                                      'not_shown': 'may contain private data', 'lines': ['-7,2 +7,3']})
+        self.assertEqual(files['servers.toml']['change'], 'added')
+        self.assertNotIn('diff', files['servers.toml'])
+        self.assertEqual(files['big.txt']['not_shown'], 'too large')
+        self.assertIn('Binary files', files['logo.png']['diff'])
+        self.assertEqual(files['old.txt']['change'], 'deleted')
+        self.assertIn('-gone', files['old.txt']['diff'])
+        for text in ('get_token', 'sensitive name', 'mcp_servers', 'oversize'):
+            self.assertNotIn(text, self.prompt)
+        self.assertIn('open the file with Read', self.prompt)
+
+    def test_common_local_settings_reach_integration(self):
+        def hook(**events):
+            return {'hooks': {event: [{'matcher': matcher, 'hooks': [{'type': 'command', 'command': 'extra'}]}]
+                              for event, matcher in events.items()}}
+
+        self.change('.gitignore', '@@ -1 +1,2 @@', ' build', '+dist')
+        self.change('app.py', '@@ -3 +3 @@', '+token = get_token()')
+        full, search = 'Read,Grep,Glob,Bash', 'Read,Grep,Glob'
+        push = {'permissions': {'deny': ['Bash(git push *)']}}
+        for settings, tools, check in (
+                (hook(PreToolUse='Edit|Write'), full, True), (hook(PreToolUse='mcp__.*'), full, True),
+                (hook(Stop=''), full, True), (hook(Notification='', SessionStart='startup'), full, True),
+                (hook(PostToolUse='Edit|MultiEdit|Write'), full, True),
+                (push, full, False), ({'permissions': {'ask': ['Bash(git push:*)', 'Bash(rm:*)']}}, full, False),
+                ({**push, **hook(Stop='')}, full, False),
+                (hook(PreToolUse='Bash'), search, False), (hook(PreToolUse='Edit|Bash'), search, False),
+                (hook(PostToolUse='*'), search, False), ({'sandbox': {'enabled': True}}, search, False),
+                ({'permissions': {'deny': ['Bash(git *)']}}, search, False),
+                ({'permissions': {'deny': ['Read(~/.ssh/**)', 'Read(//etc/**)', 'Read(./.env)']}}, search, False)):
+            with self.subTest(settings=settings):
+                write_json(self.home / '.claude/settings.json', settings)
+                self.history.reset_mock()
+                self.approve()
+                self.assertEqual(self.state['step'], STEP_INTEGRATE)
+                self.assertEqual(self.argv[self.argv.index('--tools') + 1], tools)
+                self.assertEqual('--allowedTools' in self.argv, check)
+                self.assertNotIn('extra', ' '.join(self.argv))
+                self.assertIn('Second note.', self.prompt)
+                if tools == full:
+                    self.history.assert_not_called()
+                else:
+                    self.assertEqual(list(self.comparison()), ['label.txt', '.gitignore', 'app.py'])
+                for rule in settings.get('permissions', {}).get('ask', []) + push['permissions']['deny'] * (
+                        settings.get('permissions') == push['permissions']):
+                    self.assertIn(rule, self.argv[self.argv.index('--disallowedTools'):self.argv.index('-p')])
+
+    def test_hooks_that_can_concern_reading_still_close_the_review(self):
+        for matcher in ('Read', 'Edit|Read', '*', '', '.*', 'Edit.*', '^(?!Bash)', 'Unknown', None, 3):
+            with self.subTest(matcher=matcher):
+                write_json(self.repo / '.claude/settings.json', {'hooks': {'PreToolUse': [{'matcher': matcher}]}})
+                with self.assertRaisesRegex(TaskBlocked, r'A hook in the project \.claude/settings\.json'):
+                    self.approve()
+                self.assertEqual(self.argv[self.argv.index('--tools') + 1], '')
+        write_json(self.repo / '.claude/settings.json', {'hooks': {'PreToolUse': [{}]}})
+        with self.assertRaisesRegex(TaskBlocked, 'cannot inspect'):
+            self.approve()
+
+    def test_shell_rules_keep_commands_only_when_diff_is_certainly_available(self):
+        def tools(rule):
+            write_json(self.repo / '.claude/settings.json', {'permissions': {'deny': [rule]}})
+            return wizard.review_denials(self.repo, {'HOME': str(self.home), 'USERPROFILE': str(self.home)})
+
+        for rule in ('Bash(git push *)', 'Bash(git push:*)', 'Bash(git push)', 'Bash(git commit*)', 'Bash(rm -rf *)',
+                     'Bash(curl:*)', 'Bash(npm run deploy)'):
+            self.assertEqual(tools(rule), [rule])
+        for rule in ('Bash', 'Bash(*)', 'Bash(:*)', 'Bash(git)', 'Bash(git:*)', 'Bash(git *)', 'Bash(git diff *)',
+                     'Bash(git d*)', 'Bash(g*)', 'Bash(* push)', 'Bash(git -C * push)', 'Bash(git * main)',
+                     'Bash(git p*sh)', 'Bash(rm "a,b")', 'Bash(rm {workdir})', 'Bash(a),Read(b)', 'PowerShell(git push *)'):
+            self.assertEqual(tools(rule), ['Bash'], rule)
+        write_json(self.repo / '.claude/settings.json',
+                   {'permissions': {'deny': [f'Bash(tool{n} *)' for n in range(500)]}})
+        self.assertEqual(wizard.review_denials(self.repo, {'HOME': str(self.home), 'USERPROFILE': str(self.home)}),
+                         ['Bash'])
+
+    def test_block_names_the_setting_but_not_its_contents(self):
+        write_json(self.repo / '.claude/settings.local.json',
+                   {'permissions': {'deny': ['WebFetch', 'Read(./private/**)']}})
+        self.change('private/plan.txt', '@@ -1 +1 @@', '+protected material')
+        with self.assertRaises(TaskBlocked) as block:
+            self.approve()
+        reason = block.exception.reason
+        self.assertIn('entry 2 of "deny" in the project .claude/settings.local.json', reason)
+        self.assertNotIn('private', reason)
+        self.assertNotIn('protected', reason + self.prompt)
+
+    def test_rules_for_other_folders_do_not_cover_the_project_but_links_to_it_do(self):
+        def covered(*rules):
+            return read_restriction('src/label.txt', rules, self.repo, self.home)
+
+        root = self.repo.resolve().as_posix()
+        self.assertIsNone(covered('Read(~/.ssh/**)', 'Read(~/other/*.txt)', 'Read(.env)', 'Read(**/*.key)', 'Bash'))
+        for rule in ('Read(~/**)', 'Read(~other/**)', 'Read(../**)', 'Read(SRC/*)', 'Read(**/label.tx?)', 'Read(**)'):
+            self.assertEqual(covered(rule), rule)
+        if os.name != 'nt':
+            self.assertEqual(covered(f'Read(/{root}/src/**)'), f'Read(/{root}/src/**)')
+            self.assertIsNone(covered('Read(//etc/**)'))
+            self.home.mkdir(exist_ok=True)
+            (self.home / 'shortcut').symlink_to(self.repo, target_is_directory=True)
+            self.assertEqual(covered('Read(~/shortcut/**)'), 'Read(~/shortcut/**)')
+        with patch.object(sys, 'platform', 'win32'):
+            self.assertEqual(covered('Read(//server/share/**)'), 'Read(//server/share/**)')
+
+    def test_comparison_of_a_real_history_lists_every_file(self):
+        self.simulated.stop()
+        self.addCleanup(self.simulated.start)
+        repo = self.root / 'history'
+        repo.mkdir()
+        git(repo, 'init', '-q')
+        # Personal display settings must not change how the patch is read.
+        git(repo, 'config', 'diff.noprefix', 'true')
+        (repo / 'keep.txt').write_text('one\n', encoding='utf-8')
+        (repo / 'moved.txt').write_text('diff --git a/x b/x\nsame\n', encoding='utf-8')
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-qm', 'first')
+        base = git(repo, 'rev-parse', 'HEAD').strip()
+        (repo / 'keep.txt').write_text('two\n', encoding='utf-8')
+        (repo / 'moved.txt').rename(repo / 'perché [id].txt')
+        (repo / 'logo.bin').write_bytes(b'\0\1')
+        (repo / '.gitignore').write_text('build\n', encoding='utf-8')
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-qm', 'second')
+        candidate = git(repo, 'rev-parse', 'HEAD').strip()
+        files, cause = ReviewAccess(base, candidate).permitted_diff(repo, ['Bash'], self.home, {})
+        self.assertEqual(cause, '')
+        found = {entry['file']: entry for entry in files}
+        self.assertEqual({name: entry['change'] for name, entry in found.items()},
+                         {'.gitignore': 'added', 'keep.txt': 'changed', 'logo.bin': 'added', 'moved.txt': 'deleted',
+                          'perché [id].txt': 'added'})
+        self.assertIn('-one\n+two', found['keep.txt']['diff'])
+        self.assertIn('-same', found['moved.txt']['diff'])
+        self.assertIn('+same', found['perché [id].txt']['diff'])
+        self.assertIn('Binary files', found['logo.bin']['diff'])
 
     def test_post_merge_review_cannot_record_a_blind_approval(self):
         write_json(self.home / '.claude/settings.json', {'permissions': {'deny': ['Read']}})
@@ -434,7 +595,9 @@ class WizardReview(unittest.TestCase):
         with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(folder)):
             self.dispatch()
         self.assertNotIn('--allowedTools', self.argv)
-        self.assertEqual(self.argv[self.argv.index('--tools') + 1], 'Read,Grep,Glob')
+        # The rule itself reaches the provider. Only read-only commands remain without approval.
+        self.assertIn('Bash(python *)', self.argv[self.argv.index('--disallowedTools'):self.argv.index('-p')])
+        self.assertEqual(self.argv[self.argv.index('--permission-mode') + 1], 'dontAsk')
         self.assertIn('existing validation results', self.prompt)
 
     def test_windows_settings_location_is_case_insensitive_and_must_be_unambiguous(self):

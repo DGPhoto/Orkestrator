@@ -609,10 +609,16 @@ def _review_settings(path):
     return data
 
 
-def review_denials(repo, env):
-    """Local restrictions for a restricted session. None means no tools can safely be enabled."""
-    from ..planner import context
+# Tools that a review session never has. Rules and hooks limited to them change nothing.
+_EXCLUDED_TOOLS = re.compile(r'(?:WebFetch|WebSearch|Edit|MultiEdit|Write|NotebookEdit|TodoWrite|Agent|Task|Skill'
+                             r'|ToolSearch|mcp__[\w*.-]+)')
+# Hooks for these events cannot refuse a tool or change its result.
+_PASSIVE_HOOKS = frozenset(('SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'StopFailure', 'SubagentStart',
+                            'SubagentStop', 'Notification', 'PreCompact', 'PostCompact'))
 
+
+def review_home(env):
+    """Home and settings folder of the reviewer's environment, or None if they are not clear."""
     if sys.platform == 'win32':
         # build_env can add mixed-case keys to a plain dict. Do not guess which value
         # a Windows process will see if two spellings specify different locations.
@@ -626,51 +632,136 @@ def review_denials(repo, env):
     config = env.get('CLAUDE_CONFIG_DIR')
     if not home or not Path(home).is_absolute() or (config is not None and not Path(config).is_absolute()):
         return None
-    user = Path(config) if config else Path(home) / '.claude'
-    project = repo / '.claude'
+    return Path(home), Path(config) if config else Path(home) / '.claude'
+
+
+def _hook_denials(hooks):
+    """Tools to remove because a local hook could refuse them. None means that reading is affected."""
+    if not isinstance(hooks, dict):
+        return None
     denied = set()
+    for event, entries in hooks.items():
+        if event in _PASSIVE_HOOKS:
+            continue
+        if not isinstance(entries, list):
+            return None
+        for entry in entries:
+            matcher = entry.get('matcher', '') if isinstance(entry, dict) else None
+            if not isinstance(matcher, str):
+                return None
+            # Only a list of known names is certain. An empty matcher or another pattern can include Read.
+            tools = {name for name in matcher.split('|') if not _EXCLUDED_TOOLS.fullmatch(name)}
+            if tools <= {'Bash', 'PowerShell', 'Grep', 'Glob'}:
+                denied |= tools & {'Grep', 'Glob'}
+                if tools:
+                    denied.add('Bash')
+            elif event == 'PreToolUse':
+                return None
+            else:
+                denied.add('Bash')
+    return denied
+
+
+def _keeps_diff(rule):
+    """True for a simple Bash rule that the CLI can enforce and that certainly leaves git diff available."""
+    match = re.fullmatch(r'Bash\(([\w./@+=*:~-]+(?: [\w./@+=*:~-]+)*)\)', rule)
+    if not match:
+        return False
+
+    def covers(word, name):
+        prefix = word.rstrip('*')
+        return '*' in prefix or (name.startswith(prefix) if prefix != word else name == word)
+
+    # "git push:*" is the older spelling of a prefix.
+    words = re.sub(r':\*$', '*', match[1]).split(' ')
+    if not covers(words[0], 'git'):
+        return True
+    return words[0] == 'git' and len(words) > 1 and not words[1].startswith('-') and not covers(words[1], 'diff')
+
+
+def review_denials(repo, env, causes=None):
+    """Local restrictions for a restricted session. None means no tools can safely be enabled.
+
+    ``causes`` receives where each restriction comes from (None: why nothing can be enabled),
+    without the text of the rule, which can name private files."""
+    from ..planner import context
+
+    causes = {} if causes is None else causes
+
+    def closed(cause):
+        causes[None] = cause
+        return None
+
+    folders = review_home(env)
+    if not folders:
+        return closed('The home or settings folder of Claude Code is missing or not clear.')
+    user = folders[1]
+    denied = set()
+
+    def deny(rule, cause):
+        denied.add(rule)
+        causes.setdefault(rule, cause)
+
+    label = 'the project folder'
     try:
         # A linked Git worktree can also inherit local settings from a different checkout.
         if context.is_link(repo / '.git') or (repo / '.git').is_file():
-            return None
-        for path in (user / 'settings.json', project / 'settings.json', project / 'settings.local.json'):
+            return closed('The project folder is a linked Git worktree.')
+        for path, label in ((user / 'settings.json', 'your Claude Code user settings.json'),
+                            (repo / '.claude/settings.json', 'the project .claude/settings.json'),
+                            (repo / '.claude/settings.local.json', 'the project .claude/settings.local.json')):
             data = _review_settings(path)
             # A subprocess cannot enforce file-tool rules or restrictions on the command inside
-            # the wrapper. Never enable Bash when these controls would be lost.
-            hooks = data.get('hooks', {})
-            if not isinstance(hooks, dict) or hooks.get('PreToolUse'):
+            # the wrapper. Never enable the check when these controls would be lost.
+            hooks = _hook_denials(data.get('hooks', {}))
+            if hooks is None:
                 # Such a hook could veto a file read. Do not execute it or bypass it.
-                return None
-            if 'sandbox' in data or hooks:
-                denied.add('Bash')
+                return closed(f'A hook in {label} can apply to reading files.')
+            for tool in sorted(hooks):
+                deny(tool, f'The cause is a hook in {label}.')
+            if 'sandbox' in data:
+                deny('Bash', f'The cause is the sandbox setting in {label}.')
             for key in ('deny', 'ask'):
                 rules = data.get('permissions', {}).get(key, [])
                 if not isinstance(rules, list):
-                    return None
-                for rule in rules:
+                    return closed(f'The "{key}" permissions in {label} are not valid.')
+                for number, rule in enumerate(rules, 1):
+                    entry = f'entry {number} of "{key}" in {label}'
                     if not isinstance(rule, str):
-                        return None
+                        return closed(f'The cause is {entry}, which is not valid.')
                     # These tools are already absent from --tools. A restriction on
                     # one of them changes neither file access nor the check command.
-                    if re.fullmatch(r'(?:WebFetch|WebSearch|Edit|Write|NotebookEdit|Agent|Task|Skill|ToolSearch'
-                                    r'|mcp__[\w*.-]+)(?:\([^()\r\n]*\))?', rule):
+                    name = rule.partition('(')[0]
+                    if _EXCLUDED_TOOLS.fullmatch(name) and re.fullmatch(r'(?:\([^()\r\n]*\))?', rule[len(name):]):
                         continue
-                    denied.add('Bash')
-                    if rule.partition('(')[0] in ('Bash', 'PowerShell'):
+                    cause = f'The cause is {entry}.'
+                    if _keeps_diff(rule):
+                        deny(rule, cause)
+                        continue
+                    deny('Bash', cause)
+                    if name in ('Bash', 'PowerShell'):
                         continue
                     # Only carry simple rules whose CLI anchor and spelling are unchanged.
                     # Never combine negated patterns across sources or pass arbitrary flags.
-                    if rule in ('Grep', 'Glob'):
-                        denied.add(rule)
-                    elif (re.fullmatch(r'Read\([\w./*?~@+-]+\)', rule)
-                          and not (path.parent == user and re.match(r'Read\(/(?!/)', rule))):
-                        denied.add(rule)
+                    if rule in ('Grep', 'Glob') or (
+                            re.fullmatch(r'Read\([\w./*?~@+-]+\)', rule)
+                            and not (path.parent == user and re.match(r'Read\(/(?!/)', rule))):
+                        deny(rule, cause)
                     else:
-                        return None
+                        return closed(f'The cause is {entry}, which blocks reading or cannot be applied safely.')
     except (OSError, ValueError, RecursionError, modes.ModeProblem):
-        return None
+        return closed(f'The engine could not safely read the settings in {label}.')
+
     # Leave space for the provider flags and schema even through a Windows command shim.
-    return sorted(denied) if sum(len(rule) + 3 for rule in denied) <= 4096 else None
+    def fits():
+        return sum(len(rule) + 3 for rule in denied) <= 4096
+
+    shell = {rule for rule in denied if rule.startswith('Bash(')}
+    if shell and not fits():
+        deny('Bash', 'There are too many local restrictions to pass to the reviewer.')
+    if 'Bash' in denied:
+        denied -= shell
+    return sorted(denied) if fits() else closed('There are too many read restrictions to pass to the reviewer.')
 
 
 def restricted_review(denied, check=None):
@@ -678,11 +769,11 @@ def restricted_review(denied, check=None):
     base = AGENT_COMMANDS['claude'][1]
     tools = 'Read,Grep,Glob' if denied is not None else ''
     allow = []
-    if denied == []:
+    if denied is not None and 'Bash' not in denied:
         # dontAsk keeps the provider's read-only commands (including git diff)
         # available even when the validation step cannot be repeated.
         tools += ',Bash'
-        if check:
+        if check and not denied:
             allow = ['--allowedTools', f'Bash({check})']
     # Separate CLI arguments preserve each scoped rule. The following -p ends the list.
     return [base[0], '--restricted', '--strict-mcp-config', '--tools', tools, *allow,
