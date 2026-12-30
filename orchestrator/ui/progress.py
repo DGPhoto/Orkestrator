@@ -110,7 +110,9 @@ def screen(ctx, folders, every=False, width=None, height=None):
     if height and shared:
         shared = shared[:max(0, height - 4)]        # the tasks come first in a very low window
         height -= len(shared)
-    text = pr.render_screen(model, pr.use_color(ctx.stdout, ctx.env), width, height)
+    # Once in a window: only the titles are shortened, so that nothing else is lost (F16).
+    titles = ctx.window_size()[0] if width is None and term.can_redraw(ctx.stdout, ctx.env) else None
+    text = pr.render_screen(model, pr.use_color(ctx.stdout, ctx.env), width, height, titles)
     return text + ''.join(pr._cut(line, width) + '\n' for line in shared)
 
 
