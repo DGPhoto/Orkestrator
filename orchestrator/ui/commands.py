@@ -1712,7 +1712,8 @@ Work done outside Orkestrator, by people or other tools (docs/V4-V52.md):
                       (--show: show the versions already taken and the last review)
 How the whole project is going (docs/V4-V13.md):
   ork progress        Every task, the questions and the limits on one screen, with the time still needed
-                      (--watch: keep it updated, for a second window; --interval N: every N seconds)
+                      (--watch: keep it updated, for a second window;
+                      --interval N: every N seconds, without it: every 30 seconds)
   ork start --progress-window
                       Open that view in a new window when the work starts
   ork report          Save a report of the plan, point by point (--format md|html, --out FILE, --open)
@@ -1770,7 +1771,7 @@ EXAMPLES = {
     'settings': 'ork settings --autonomy balanced --authors 2 --validation "python -m pytest"',
     'history': 'ork history --last 3 --grep approved', 'email': 'ork email test',
     'projects': 'ork projects --remove my-app',
-    'progress': 'ork progress --watch --interval 10', 'report': 'ork report --format html --open',
+    'progress': 'ork progress --watch', 'report': 'ork report --format html --open',
     'agents': 'ork agents set --author claude --reviewer codex', 'review': 'ork review again T1 --with claude',
 }
 
@@ -2016,7 +2017,7 @@ def parser():
     every(add('status'), 'show every project in one line')
     sp = add('progress')
     sp.add_argument('--watch', action='store_true', help='keep it updated until Ctrl+C, for example in a second window')
-    sp.add_argument('--interval', type=int, metavar='N', help='with --watch: update every N seconds (without it: 5)')
+    sp.add_argument('--interval', type=int, metavar='N', help='with --watch: update every N seconds (without it: 30)')
     every(sp, 'every project, one after the other')
     sp = add('report')
     sp.add_argument('--format', choices=('md', 'html'),
