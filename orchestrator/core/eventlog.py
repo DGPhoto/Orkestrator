@@ -172,6 +172,10 @@ class EventLog:
         record = {'ts': iso(now), 'level': level, 'project': self.project, 'component': component,
                   'task': task, 'agent': agent, 'event': event or component.lower(),
                   'message': message, 'pid': os.getpid(), 'seq': self.seq}
+        # Preserve subsecond task boundaries without changing the audit timestamp or
+        # sampling the clock again. Delivery measurements are computed on read.
+        if task or event == 'plan_installed':
+            record['ts_epoch'] = now
         if data:
             record['data'] = data
         record = _redact_obj(record)

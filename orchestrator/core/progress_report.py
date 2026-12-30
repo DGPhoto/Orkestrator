@@ -28,6 +28,7 @@ from .history import _safe_text as hide_secrets    # the common filter: names, h
 from .plan import AUTONOMY_LEVELS, autonomy_role, priority_rank, task_approvals
 from .quota_watch import state_lines, waiting_until
 from .state import TASK_STATES
+from .telemetry import epoch as _epoch, measure
 
 SCHEMA = 1
 HEARTBEAT_FRESH_SECONDS = 180     # a heartbeat older than this means the engine is not running
@@ -81,6 +82,7 @@ class _Reader:
     def __init__(self, root):
         self.root = Path(root)
         self.problems = []
+        self.damaged_log = False
 
     def json(self, rel, default, what, required=False):
         path = self.root / rel
@@ -159,11 +161,14 @@ class _Reader:
                             continue
                         if isinstance(r, dict):
                             out.append(r)
+                        else:
+                            damaged = True
             except FileNotFoundError:
                 continue
             except OSError:
                 damaged = True
         if damaged:
+            self.damaged_log = True
             self.problems.append('Part of the activity history could not be read, so some times may be missing.')
         return out
 
@@ -181,26 +186,6 @@ def _word(value):
 def _now(clock):
     value = clock.now() if hasattr(clock, 'now') else clock()
     return float(value)
-
-
-def _epoch(value):
-    """Epoch seconds of a persisted time (ISO text, with or without zone = UTC, or a number), or None."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if value == value and abs(value) < 1e11 else None
-    if isinstance(value, str) and value.strip():
-        try:
-            t = dt.datetime.fromisoformat(value.strip().replace('Z', '+00:00'))
-        except ValueError:
-            return None
-        if t.tzinfo is None:
-            t = t.replace(tzinfo=dt.timezone.utc)
-        try:
-            return t.timestamp()
-        except (OverflowError, OSError, ValueError):
-            return None
-    return None
 
 
 def local_time(value, tz=None):
@@ -683,7 +668,7 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
     ``home``: folder shown as ``~`` (default: the user's home).
     ``summary``: add the bar, the estimate of the end (dates written with ``date_format``) and a few lines for the
     top of the report. ``settings(instance, data)``: the project settings in use now (a session can change them, V10).
-    ``times`` False: leave out the time worked, which needs the whole log (for a view that refreshes itself).
+    ``times`` False: leave out the time worked and critical path, which need the whole log (for a refreshing view).
     """
     root = Path(instance)
     now = _now(clock)
@@ -757,7 +742,8 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
     open_q = [q for q in questions if q.get('status') == 'open']
     running = {tid for tid, s in states.items() if isinstance(s, dict) and isinstance(s.get('job'), dict)}
     engine = _engine(r, svc, heartbeat, now, engine_state)
-    first, worked, partial = _work_times(r.events() if times else [], now, running,
+    events = r.events() if times else []
+    first, worked, partial = _work_times(events, now, running,
                                          engine['state'] in ('running', 'paused'), heartbeat)
 
     done_ids = {tid for tid, s in states.items() if isinstance(s, dict) and s.get('status') == 'DONE'}
@@ -883,6 +869,16 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
              'progress': progress, 'tasks': out_tasks,
              'waiting': {'questions': waiting_q, 'approvals': waiting_a},
              'quotas': quotas, 'next_up': next_up, 'problems': [clean(p, one_line=True) for p in r.problems]}
+    if times and tasks:
+        timing = measure(tasks, events, recorded=recorded, damaged=r.damaged_log)
+        labels = {t['id']: out['id'] for t, out in zip(tasks, out_tasks)}
+        timing['critical_path'] = [labels[tid] for tid in timing['critical_path']]
+        for row in timing['tasks']:
+            row['id'] = labels[row['id']]
+        counters = svc.get('counters')
+        cost = counters.get('cost_usd') if isinstance(counters, dict) else None
+        timing['project_cost_usd'] = cost if type(cost) in (float, int) and 0 <= cost <= sys.float_info.max else None
+        model['telemetry'] = timing
     if summary:
         model['summary'] = _summary(model, states, svc, services, now, r, worked if times else None, partial,
                                     lambda seconds, working: eta_text(seconds, now, tz, date_format, working))
@@ -980,6 +976,51 @@ def use_color(stream=None, env=None):
     return True
 
 
+def _timing_lines(project):
+    timing = project.get('telemetry')
+    if not timing:
+        return []
+    path = timing['critical_path']
+    if not path:
+        if project['progress']['done'] or any(row.get('integrated_at') is not None for row in timing['tasks']):
+            return ['Critical path unavailable. Timing records are incomplete.']
+        if any(row['seconds'] for row in timing['tasks']):
+            return ['The critical path can be measured after the first merge.']
+        return []
+
+    def elapsed(value):
+        return f"{value:.3f}".rstrip('0').rstrip('.') + ' s'
+
+    labels = {'queue': 'in queue', 'operator': 'waiting for you', 'quota': 'usage limit',
+              'service': 'service unavailable', 'setup': 'preparation', 'acquisition': 'collecting outside work',
+              'development': 'development', 'validation': 'checks', 'publishing': 'publishing',
+              'review': 'review', 'integration': 'merging'}
+    lines = [f"Critical path{' (incomplete)' if not timing['complete'] else ''} · "
+             f"{' → '.join(path)} · {elapsed(timing['duration_seconds'])}"]
+    parts = [f"{label} {elapsed(timing['seconds'][key])}" for key, label in labels.items()
+             if key in timing['seconds']]
+    if timing['unattributed_seconds'] > 0.0005:
+        parts.append(f"time with no recorded activity details {elapsed(timing['unattributed_seconds'])}")
+    if parts:
+        lines.append(' · '.join(parts))
+    repeats = timing['repeats']
+    if repeats or timing['base_changes']:
+        lines.append(f"Recorded repeated work · {elapsed(timing['repeat_seconds'])} · "
+                     f"Extra rounds of checks · {repeats.get('validation', 0)} · "
+                     f"Extra reviews · {repeats.get('review', 0)}")
+    if timing['base_changes']:
+        lines.append(f"Project updates while merging · {timing['base_changes']} · "
+                     f"Checks and reviews repeated after updates · {elapsed(timing['base_repeat_seconds'])}")
+    lines += [f"Measured deliveries · {timing['deliveries']} · Median time to merge · {elapsed(timing['median_seconds'])}"
+              f" · 90th percentile · {elapsed(timing['p90_seconds'])}",
+              f"Recorded manual actions per delivery · {timing['manual_interventions_per_delivery']:.2f}",
+              f"Reviews requesting changes after merging · {timing['audit_changes_requested']} · "
+              f"Defects reported after merging · {timing['post_integration_defects'] or 'unknown'}"]
+    if timing['project_cost_usd'] is not None:
+        lines.append(f"Recorded project cost · USD {timing['project_cost_usd']:.2f}")
+    return lines
+
+
 def render_terminal(model, color=None, stream=None, env=None):
     """Lines for the terminal. ``color``: True/False, or None to decide from ``stream`` and ``NO_COLOR``."""
     if color is None:
@@ -1002,6 +1043,7 @@ def render_terminal(model, color=None, stream=None, env=None):
         out.append(f"Plan: {g['done']} of {g['total']} tasks done ({g['percent']}%)"
                    f" · {g['in_progress']} in progress · {g['waiting_for_you']} waiting for you"
                    f" · {g['blocked']} blocked · {g['not_started']} not started")
+        out.extend(_timing_lines(p))
         for prob in p['problems']:
             out.append(paint(f'Note: {prob}', 'WARN'))
         w = p['waiting']
@@ -1181,7 +1223,8 @@ def render_markdown(model):
                 f"- Orkestrator: **{md(e['text'])}** — {md(e['reason'])}",
                 f"- Plan: **{g['done']} of {g['total']}** tasks done ({g['percent']}%) · {g['in_progress']} in progress · "
                 f"{g['waiting_for_you']} waiting for you · {g['blocked']} blocked · {g['not_started']} not started",
-                *(f'- {md(x)}' for x in (top['lines'] if top else ())), '']
+                *(f'- {md(x)}' for x in (top['lines'] if top else ())),
+                *(f'- {md(x)}' for x in _timing_lines(p)), '']
         if p['problems']:
             out += [f'{level}# Notes', '']
             out += [f'- {md(x)}' for x in p['problems']] + ['']
@@ -1287,6 +1330,9 @@ def render_html(model):
                    + ('<ul>' + ''.join(f'<li>{e(x)}</li>' for x in top['lines']) + '</ul>' if top else
                       f"<div class=\"bar\" role=\"img\" aria-label=\"{g['percent']}% done\">"
                       f"<span style=\"width:{g['percent']}%\"></span></div>"))
+        timing = _timing_lines(p)
+        if timing:
+            out.append('<ul>' + ''.join(f'<li>{e(x)}</li>' for x in timing) + '</ul>')
         if p['problems']:
             out.append(f'<{sub}>Notes</{sub}><ul>' + ''.join(f'<li class="WARN">{e(x)}</li>' for x in p['problems']) + '</ul>')
         w = p['waiting']
