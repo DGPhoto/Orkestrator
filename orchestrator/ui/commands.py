@@ -1307,9 +1307,10 @@ def approvals_line(approvals):
 
 def limit_problems(instance, ctx):
     """[(sentence, level)] for the AI services of a project that cannot be used now."""
+    from ..core.progress_report import _limited
     problems = []
     for sid, s in sorted(_read(instance / 'state' / 'services.json', {}).items()):
-        if not isinstance(s, dict) or s.get('status') in (None, 'AVAILABLE'):
+        if not _limited(s, ctx.now()):      # available, or a limit whose time has passed (F16)
             continue
         if s['status'] in ('WAITING_QUOTA', 'WAITING_RATE_LIMIT', 'TEMPORARILY_UNAVAILABLE'):
             text = 'subscription limit reached' if s['status'] == 'WAITING_QUOTA' else 'temporarily unavailable'

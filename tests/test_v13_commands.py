@@ -28,7 +28,7 @@ class Case(MenuCase):
 class Progress(Case):
     def test_one_screen_without_colours_in_a_pipe(self):
         self.assertEqual(self.ork('progress'), 0)
-        for text in ('Project: Demo library', '1/11 tasks', 'ETA ', 'Orkestrator: stopped', 'T02  Login page: writing code',
+        for text in ('Project: Demo library', '1/11 tasks', 'ETA ', 'Orkestrator: stopped', 'T02  P2  Login page: writing code',
                      'AI limits: codex: subscription limit reached, available again at 2027-01-15 10:00 +00:00'):
             self.assertIn(text, self.text)
         self.assertNotIn('\033', self.text)
@@ -141,7 +141,7 @@ class Menu(Case):
 
     def test_progress_once_and_updated_until_enter(self):
         self.assertEqual(self.session('p', '', '0'), 0)
-        self.assertEqual(self.text.count('T02  Login page'), 1)
+        self.assertEqual(self.text.count('T02  P2  Login page'), 1)
         waits = []
 
         def wait_enter(seconds):

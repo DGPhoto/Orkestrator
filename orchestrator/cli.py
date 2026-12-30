@@ -42,6 +42,7 @@ from .core.config import STRUCTURE_ERRORS, ConfigError, IdentityError, load_conf
 from .core.eventlog import format_event, match, read_events
 from .core.external import done_tasks
 from .core.plan import plan_hash, validate_plan
+from .core.questions import block_reason, english_reason, upgrade
 from .core import controlauth
 from .core.util import acquire_stable, iso, is_locked, pid_alive, read_json, stamp, write_json
 from .ui.commands import Stop
@@ -164,22 +165,28 @@ def engine_active(instance):
     return is_locked(instance / 'instance.lock') or is_locked(instance / 'supervisor.lock')
 
 
+def _saved_questions(instance):
+    """The questions as they are in the file: those of version 3 still have their own words."""
+    items = read_json(instance / 'questions' / 'questions.json', {}).get('items')
+    return [q for q in items or [] if isinstance(q, dict)]
+
+
 def cmd_status(instance):
     svc = read_json(instance / 'state' / 'service.json', {})
     hb = read_json(instance / 'state' / 'heartbeat.json', {})
     age = time.time() - hb.get('epoch', 0) if hb else None
     running = service_running(instance)
     print(f"Project: {svc.get('project_name', '-')} · plan revision {(svc.get('plan') or {}).get('rev', '-')}")
-    print(f"Status: {svc.get('status', '-')}" + (f" – {svc.get('status_reason')}" if svc.get('status_reason') else ''))
+    print(f"Status: {svc.get('status', '-')}" + (f" – {english_reason(svc['status_reason'])}" if svc.get('status_reason') else ''))
     print(f"Process: {'running' if running else 'not running'} (pid {svc.get('pid', '-')}), heartbeat " + (f'{int(age)} s ago' if age is not None else 'missing'))
     if svc.get('config_reload_pending'):
-        print(svc['config_reload_pending']['message'])
+        print(english_reason(svc['config_reload_pending']['message']))
     if svc.get('paused'):
         print(f"Paused by {svc.get('paused_by')}")
     if svc.get('safe_mode'):
-        print(f"PROTECTED MODE: {svc['safe_mode'].get('reason')}")
+        print(f"PROTECTED MODE: {english_reason(svc['safe_mode'].get('reason'))}")
     for k, v in (svc.get('quarantined') or {}).items():
-        print(f'Quarantine {k}: {v.get("reason")}')
+        print(f'Quarantine {k}: {english_reason(v.get("reason"))}')
     print('Running: ' + (', '.join(hb.get('jobs') or []) or 'no step'))
     from .adapters.provider_limits import describe, read_limits
     try:
@@ -202,14 +209,21 @@ def cmd_status(instance):
     from .core.state import Store
     tasks = Store(instance).tasks()
     plan = read_json(instance / 'state' / 'plan' / 'current.json', {'tasks': []})
+    asked = {}
+    if any(s.get('blocked') for s in tasks.values()):
+        try:
+            asked = {q.get('id'): q for q in _saved_questions(instance)}
+        except (OSError, ValueError, AttributeError):
+            pass  # the status never depends on the file of the questions
     for t in plan.get('tasks', []):
         s = tasks.get(t['id'], {})
         st = s.get('status') or ('PENDING' if t.get('status', 'approved') == 'approved' else t.get('status', '').upper())
         extra = ''
         if s.get('blocked'):
-            extra = f" · {s['blocked'].get('question')}: {s['blocked'].get('reason', '')[:100]}"
+            qid = s['blocked'].get('question')
+            extra = f" · {qid}: {block_reason(s['blocked'], asked.get(qid))[:100]}"
         elif s.get('waiting_reason'):
-            extra = f" · {s['waiting_reason']}"
+            extra = f" · {english_reason(s['waiting_reason'])}"
         print(f"  {t['id']:<8} {t.get('priority', ''):<3} {st:<20} {s.get('step') or '':<9} {(s.get('expected_head') or '')[:12]:<12} {t['title'][:50]}{extra}")
     return 0
 
@@ -238,8 +252,7 @@ def cmd_logs(instance, a):
 
 
 def cmd_questions(instance, show_all):
-    data = read_json(instance / 'questions' / 'questions.json', {'items': []})
-    items = data['items'] if show_all else [q for q in data['items'] if q['status'] == 'open']
+    items = [upgrade(q) for q in _saved_questions(instance) if show_all or q['status'] == 'open']
     if not items:
         print('No questions' if show_all else 'No open questions')
     for q in items:
@@ -259,7 +272,7 @@ def cmd_services(instance):
     for sid, s in sorted(data.items()):
         nxt = f" · next attempt {iso(s['next_attempt'])}" if s.get('next_attempt') else ''
         until = f" · declared reset {iso(s['until'])}" if s.get('until') else ''
-        print(f"{sid:<24} {s['status']:<24}{nxt}{until}" + (f" · {s['reason'][:120]}" if s.get('reason') else ''))
+        print(f"{sid:<24} {s['status']:<24}{nxt}{until}" + (f" · {english_reason(s['reason'])[:120]}" if s.get('reason') else ''))
     return 0
 
 

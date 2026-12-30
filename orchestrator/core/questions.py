@@ -285,20 +285,73 @@ DEFAULTS = {'who': 'The AI assistant', 'n': 'several', 'branch': 'of this task',
 STEP_WORDS = {'develop': 'while the AI was working on it', 'publish': 'during the automatic checks',
               'review': 'during the review', 'integrate': 'during the merge into the project'}
 
-# Questions saved by an earlier version have no topic: it is recognised from the engine's text.
-EARLIER = (
-    (r"(?P<n>\d+) errori consecutivi dell'agente", 'agent_errors'),
-    (r'Agente interrotto (?P<n>\d+) volte', 'stalled'),
-    (r'per (?P<n>\d+) giri consecutivi', 'no_change'),
-    (r'^Protocollo \w+: (?P<n>\d+) risposte', 'protocol_error'),
-    (r'^Conflitto di integrazione con (?P<branch>\S+)', 'integration_conflict'),
-    (r'^Approvazioni necessarie', 'approval'),
-    (r'^Errore nel passo (?P<step>\w+)', 'step_error'),
-    (r'^Il branch di sviluppo (?P<branch>\S+) esiste', 'branch_exists'),
-    (r'^Il servizio (?P<sid>\S+) richiede.*?: (?P<cause>auth|credit) \(', 'service'),
-    (r'^Il servizio (?P<sid>\S+) richiede', 'service'),
-    (r'^Branch (?P<branch>\S+) \(', 'quarantine'),
-)
+# Texts saved by version 3, which wrote them in Italian.
+EARLIER = {
+    # Its questions have no topic: it is recognised from the engine's text.
+    'questions': (
+        (r"(?P<n>\d+) errori consecutivi dell'agente", 'agent_errors'),
+        (r'Agente interrotto (?P<n>\d+) volte', 'stalled'),
+        (r'per (?P<n>\d+) giri consecutivi', 'no_change'),
+        (r'^Protocollo \w+: (?P<n>\d+) risposte', 'protocol_error'),
+        (r'^Conflitto di integrazione con (?P<branch>\S+)', 'integration_conflict'),
+        (r'^Approvazioni necessarie', 'approval'),
+        (r'^Errore nel passo (?P<step>\w+)', 'step_error'),
+        (r'^Il branch di sviluppo (?P<branch>\S+) esiste', 'branch_exists'),
+        (r'^Il servizio (?P<sid>\S+) richiede.*?: (?P<cause>auth|credit) \(', 'service'),
+        (r'^Il servizio (?P<sid>\S+) richiede', 'service'),
+        (r'^Branch (?P<branch>\S+) \(', 'quarantine'),
+    ),
+    # Its reasons in the state, with the words of this version. The whole reason must match.
+    'reasons': (
+        # the service
+        (r'arresto in corso: attesa dei passi in esecuzione', 'stopping: waiting for the running steps to end'),
+        (r'pausa richiesta da (.+)', r'pause requested by \1'),
+        (r'tutte le attività autorizzate sono completate', 'all approved tasks are completed'),
+        (r'attesa del ripristino dei servizi', 'waiting for the services to be available again'),
+        (r'(\d+) domande aperte o approvazioni mancanti', r'\1 open questions or missing approvals'),
+        (r'nessuna attività eseguibile al momento', 'no task can start now'),
+        (r'ricarica di project\.json in attesa di: (.+)', r'project.json will be read again after: \1'),
+        (r'AVVISO: ricarica di project\.json in attesa di: (.+)',
+         r'WARNING: project.json will be read again after: \1'),
+        # an AI assistant turned off by a person
+        (r'disattivato da (.+)', r'disabled by \1'),
+        # limits
+        (r'limite raggiunto', 'limit reached'),
+        (r'tempo di sviluppo (\S+) h raggiunto', r'development time limit of \1 h reached'),
+        (r'limite di (\S+) review raggiunto', r'limit of \1 reviews reached'),
+        (r'limite di (\S+) sessioni raggiunto', r'limit of \1 sessions reached'),
+        (r'limite di spesa (\S+) USD raggiunto', r'spending limit of \1 USD reached'),
+        (r'durata massima della sessione (\S+) h raggiunta', r'session time limit of \1 h reached'),
+        # tasks that wait
+        (r'(\S+): intervento umano', r'\1: needs a person'),
+        (r'(\S+) .* · prossimo tentativo (\S+)', r'\1: waiting for its usage limit · next attempt \2'),
+        (r'troppi candidati in attesa di review', 'too many candidates are waiting for a review'),
+        (r'rete verso (\S+) non disponibile', r'the repository \1 cannot be reached'),
+        (r'branch (\S+) in quarantena', r'branch \1 in quarantine'),
+        # protected mode
+        (r'Processi non riconciliati \(proprietario o clone sconosciuto\): (.+)',
+         r'Earlier processes of an unknown task may still be running: \1'),
+        (r'Journal risposta da riconciliare: .+', 'The record of an answer must be reconciled'),
+        (r'File di stato illeggibili: (.+)', r'State files not readable: \1'),
+        (r'Registro operativo non scrivibile: evidenze obbligatorie non garantite',
+         'The technical log cannot be written: the required records are not guaranteed'),
+        # branches in quarantine
+        (r'Il branch di integrazione (\S+) non esiste e manca .+',
+         r'The integration branch \1 does not exist and its authorized starting version is missing'),
+        (r'(\S+): remoto (\S+) diverso dalla testa registrata (\S+)',
+         r'\1: the online version \2 differs from the recorded one \3'),
+        (r'(\S+): cambiato esternamente \(registrato (\S+), locale (\S+), remoto (\S+)\)',
+         r'\1: changed from outside (recorded \2, local \3, online \4)'),
+        (r'(\S+) cambiato esternamente', r'\1 was changed from outside'),
+        (r'Remote del clone di integrazione inatteso', 'The integration clone has an unexpected online address'),
+        (r'Clone di integrazione non pulito', 'The integration clone has uncommitted changes'),
+        (r'Clone dei report non pulito', 'The clone of the reports has uncommitted changes'),
+        (r'Integrazione non autorizzata su (\S+)', r'Merging into \1 is not authorized'),
+        (r'Journal di integrazione divergente', 'The record of the merge does not match the branch'),
+        (r'Integrazione non fast-forward', 'The merge is not a fast-forward'),
+        (r'Remoto del branch di integrazione non atteso', 'The online integration branch is not the expected one'),
+    ),
+}
 
 
 def assistant(sid, cfg=None):
@@ -335,7 +388,7 @@ def without_traceback(text):
 
 def earlier_topic(kind, problem):
     """(topic, values) of a question without a topic."""
-    for pattern, topic in EARLIER:
+    for pattern, topic in EARLIER['questions']:
         m = re.search(pattern, problem or '')
         if m:
             values = {k: v for k, v in m.groupdict().items() if v}
@@ -404,6 +457,28 @@ def upgrade(q):
         return q
     return {**q, **compose(q['kind'], str(q.get('problem') or ''), str(q.get('context') or ''), q.get('alternatives'),
                            str(q.get('recommendation') or ''), str(q.get('consequences') or ''))}
+
+
+def english_reason(text):
+    """A reason saved in the state, as the person reads it: those of version 3 in English, any other unchanged."""
+    text = str(text or '')
+    for pattern, words in EARLIER['reasons']:
+        m = re.fullmatch(pattern, text)
+        if m:
+            return m.expand(words)
+    return text
+
+
+def block_reason(blocked, q):
+    """Why a task is on hold. ``q``: its question as saved in the file, or None. A question of version 3 gives its
+    English summary, except when the reason is what the AI asked: those words are never replaced."""
+    if isinstance(q, dict):
+        if q.get('kind') == 'agent_stop':
+            return str(blocked.get('reason') or '')
+        now = upgrade(q)
+        if now is not q and now.get('summary'):
+            return now['summary']
+    return english_reason(blocked.get('reason'))
 
 
 def resolve(q, text):
