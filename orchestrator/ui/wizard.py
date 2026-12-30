@@ -36,7 +36,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -565,232 +564,26 @@ AGENT_COMMANDS = {
                 '--permission-mode', 'dontAsk', READ_STDIN]),
 }
 ADAPTERS = {'codex': 'codex', 'claude': 'claude-code'}
+# What the engine adds to the command of a task review (F05, pipeline.review_access): reading, the test commands of the
+# project and the folder of the plan files. Not in the command above: the planner accepts only the plain one.
+REVIEW_ARGS = {'claude': ['--allowedTools', 'Read', 'Grep', 'Glob', 'Bash(git diff:*)', 'Bash({test_command}:*)',
+                          '--add-dir', '{tasks_dir}']}
 
 
 def agent_config(cli, role, sessions, templates=True):
     """Settings of one AI assistant. A review is always read-only; the assistant that only reviews has no
     command that can change files. ``templates``: with instructions in files of the project."""
     write, read = AGENT_COMMANDS[cli]
-    # Keep the shared command read-only even for planning. Only task reviews get
-    # their references and a permission specific to the current check.
-    agent = {'adapter': ADAPTERS[cli], 'review_access': True, 'command': list(write if role == 'author' else read),
+    agent = {'adapter': ADAPTERS[cli], 'command': list(write if role == 'author' else read),
              'commands': {'review': list(read)}}
     agent['capabilities'] = ['code', 'review']
     agent['max_sessions'] = sessions
+    if cli in REVIEW_ARGS:
+        agent['review_args'] = list(REVIEW_ARGS[cli])
     if templates:
         agent['instructions'] = ({'code': TEMPLATES['author']} if role == 'author'
                                  else {'review': TEMPLATES['reviewer']})
     return agent
-
-
-def standard_reviewer(agent):
-    return (agent.get('adapter') == ADAPTERS['claude'] and agent.get('input') == 'stdin'
-            and agent.get('commands', {}).get('review') == AGENT_COMMANDS['claude'][1])
-
-
-def _review_settings(path):
-    """Read only a bounded, ordinary settings file. A missing file contributes no rules."""
-    from ..adapters.protocol import strict_json
-    from ..planner import context
-
-    if context.is_link(path.parent) or context.is_link(path):
-        raise ValueError('Linked settings')
-    try:
-        if not context._regular_file(path):
-            raise ValueError('Not a settings file')
-    except FileNotFoundError:
-        return {}
-    raw = modes._read_regular(path, limit=context.INPUT_BYTES)
-    if len(raw) > context.INPUT_BYTES:
-        raise ValueError('Settings too large')
-    data = strict_json(raw.decode('utf-8-sig'))
-    if not isinstance(data, dict) or not isinstance(data.get('permissions', {}), dict):
-        raise ValueError('Invalid permissions')
-    return data
-
-
-# Tools that a review session never has. Rules and hooks limited to them change nothing.
-_EXCLUDED_TOOLS = re.compile(r'(?:WebFetch|WebSearch|Edit|MultiEdit|Write|NotebookEdit|TodoWrite|Agent|Task|Skill'
-                             r'|ToolSearch|mcp__[\w*.-]+)')
-# Hooks for these events cannot refuse a tool or change its result.
-_PASSIVE_HOOKS = frozenset(('SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'StopFailure', 'SubagentStart',
-                            'SubagentStop', 'Notification', 'PreCompact', 'PostCompact'))
-
-
-def review_home(env):
-    """Home and settings folder of the reviewer's environment, or None if they are not clear."""
-    if sys.platform == 'win32':
-        # build_env can add mixed-case keys to a plain dict. Do not guess which value
-        # a Windows process will see if two spellings specify different locations.
-        locations = {}
-        for key, value in env.items():
-            name = key.upper()
-            if name in ('USERPROFILE', 'CLAUDE_CONFIG_DIR') and locations.setdefault(name, value) != value:
-                return None
-        env = locations
-    home = env.get('USERPROFILE' if sys.platform == 'win32' else 'HOME')
-    config = env.get('CLAUDE_CONFIG_DIR')
-    if not home or not Path(home).is_absolute() or (config is not None and not Path(config).is_absolute()):
-        return None
-    return Path(home), Path(config) if config else Path(home) / '.claude'
-
-
-def _hook_denials(hooks):
-    """Tools to remove because a local hook could refuse them. None means that reading is affected."""
-    if not isinstance(hooks, dict):
-        return None
-    denied = set()
-    for event, entries in hooks.items():
-        if event in _PASSIVE_HOOKS:
-            continue
-        if not isinstance(entries, list):
-            return None
-        for entry in entries:
-            matcher = entry.get('matcher', '') if isinstance(entry, dict) else None
-            if not isinstance(matcher, str):
-                return None
-            # Only a list of known names is certain. An empty matcher or another pattern can include Read.
-            tools = {name for name in matcher.split('|') if not _EXCLUDED_TOOLS.fullmatch(name)}
-            if tools <= {'Bash', 'PowerShell', 'Grep', 'Glob'}:
-                denied |= tools & {'Grep', 'Glob'}
-                if tools:
-                    denied.add('Bash')
-            elif event == 'PreToolUse':
-                return None
-            else:
-                denied.add('Bash')
-    return denied
-
-
-def _keeps_diff(rule):
-    """True for a simple Bash rule that the CLI can enforce and that certainly leaves git diff available."""
-    match = re.fullmatch(r'Bash\(([\w./@+=*:~-]+(?: [\w./@+=*:~-]+)*)\)', rule)
-    if not match:
-        return False
-
-    def covers(word, name):
-        prefix = word.rstrip('*')
-        return '*' in prefix or (name.startswith(prefix) if prefix != word else name == word)
-
-    # "git push:*" is the older spelling of a prefix.
-    words = re.sub(r':\*$', '*', match[1]).split(' ')
-    if not covers(words[0], 'git'):
-        return True
-    return words[0] == 'git' and len(words) > 1 and not words[1].startswith('-') and not covers(words[1], 'diff')
-
-
-def review_denials(repo, env, causes=None):
-    """Local restrictions for a restricted session. None means no tools can safely be enabled.
-
-    ``causes`` receives where each restriction comes from (None: why nothing can be enabled),
-    without the text of the rule, which can name private files."""
-    from ..planner import context
-
-    causes = {} if causes is None else causes
-
-    def closed(cause):
-        causes[None] = cause
-        return None
-
-    folders = review_home(env)
-    if not folders:
-        return closed('The home or settings folder of Claude Code is missing or not clear.')
-    user = folders[1]
-    denied = set()
-
-    def deny(rule, cause):
-        denied.add(rule)
-        causes.setdefault(rule, cause)
-
-    label = 'the project folder'
-    try:
-        # A linked Git worktree can also inherit local settings from a different checkout.
-        if context.is_link(repo / '.git') or (repo / '.git').is_file():
-            return closed('The project folder is a linked Git worktree.')
-        for path, label in ((user / 'settings.json', 'your Claude Code user settings.json'),
-                            (repo / '.claude/settings.json', 'the project .claude/settings.json'),
-                            (repo / '.claude/settings.local.json', 'the project .claude/settings.local.json')):
-            data = _review_settings(path)
-            # A subprocess cannot enforce file-tool rules or restrictions on the command inside
-            # the wrapper. Never enable the check when these controls would be lost.
-            hooks = _hook_denials(data.get('hooks', {}))
-            if hooks is None:
-                # Such a hook could veto a file read. Do not execute it or bypass it.
-                return closed(f'A hook in {label} can apply to reading files.')
-            for tool in sorted(hooks):
-                deny(tool, f'The cause is a hook in {label}.')
-            if 'sandbox' in data:
-                deny('Bash', f'The cause is the sandbox setting in {label}.')
-            for key in ('deny', 'ask'):
-                rules = data.get('permissions', {}).get(key, [])
-                if not isinstance(rules, list):
-                    return closed(f'The "{key}" permissions in {label} are not valid.')
-                for number, rule in enumerate(rules, 1):
-                    entry = f'entry {number} of "{key}" in {label}'
-                    if not isinstance(rule, str):
-                        return closed(f'The cause is {entry}, which is not valid.')
-                    # These tools are already absent from --tools. A restriction on
-                    # one of them changes neither file access nor the check command.
-                    name = rule.partition('(')[0]
-                    if _EXCLUDED_TOOLS.fullmatch(name) and re.fullmatch(r'(?:\([^()\r\n]*\))?', rule[len(name):]):
-                        continue
-                    cause = f'The cause is {entry}.'
-                    if _keeps_diff(rule):
-                        deny(rule, cause)
-                        continue
-                    deny('Bash', cause)
-                    if name in ('Bash', 'PowerShell'):
-                        continue
-                    # Only carry simple rules whose CLI anchor and spelling are unchanged.
-                    # Never combine negated patterns across sources or pass arbitrary flags.
-                    if rule in ('Grep', 'Glob') or (
-                            re.fullmatch(r'Read\([\w./*?~@+-]+\)', rule)
-                            and not (path.parent == user and re.match(r'Read\(/(?!/)', rule))):
-                        deny(rule, cause)
-                    else:
-                        return closed(f'The cause is {entry}, which blocks reading or cannot be applied safely.')
-    except (OSError, ValueError, RecursionError, modes.ModeProblem):
-        return closed(f'The engine could not safely read the settings in {label}.')
-
-    # Leave space for the provider flags and schema even through a Windows command shim.
-    def fits():
-        return sum(len(rule) + 3 for rule in denied) <= 4096
-
-    shell = {rule for rule in denied if rule.startswith('Bash(')}
-    if shell and not fits():
-        deny('Bash', 'There are too many local restrictions to pass to the reviewer.')
-    if 'Bash' in denied:
-        denied -= shell
-    return sorted(denied) if fits() else closed('There are too many read restrictions to pass to the reviewer.')
-
-
-def restricted_review(denied, check=None):
-    """Keep local grants, hooks and servers out even when no check can be offered."""
-    base = AGENT_COMMANDS['claude'][1]
-    tools = 'Read,Grep,Glob' if denied is not None else ''
-    allow = []
-    if denied is not None and 'Bash' not in denied:
-        # dontAsk keeps the provider's read-only commands (including git diff)
-        # available even when the validation step cannot be repeated.
-        tools += ',Bash'
-        if check and not denied:
-            allow = ['--allowedTools', f'Bash({check})']
-    # Separate CLI arguments preserve each scoped rule. The following -p ends the list.
-    return [base[0], '--restricted', '--strict-mcp-config', '--tools', tools, *allow,
-            *base[1:3], 'mcp__*', *(denied or []), *base[3:]]
-
-
-def review_check_command(agent, script):
-    """Grant one exact invocation to the standard reviewer. Never interpolate validation arguments in a rule."""
-    if not standard_reviewer(agent) or not sys.executable or not Path(sys.executable).is_absolute():
-        return None
-    # The provider's Bash tool uses forward slashes also on Windows. Do not let a path
-    # introduce a wildcard, a second tool, or a placeholder expanded later by the adapter.
-    paths = [Path(sys.executable).as_posix(), script.absolute().as_posix()]
-    if any(not re.fullmatch(r'[\w ./+:@~-]+', path) for path in paths):
-        return None
-    check = shlex.join([paths[0], '-I', '-B', paths[1]])
-    return restricted_review([], check), check
 
 
 # Usage limits of a new project (V15).
@@ -1556,11 +1349,6 @@ class Wizard:
         self.reserves(found)
         self.sharing()
         self.second_review(found)
-        if 'claude' in found:
-            version = re.search(r'\bv?(\d+)\.(\d+)\.(\d+)\b', agents['claude'].get('version', ''))
-            if not version or tuple(map(int, version.groups())) < (2, 1, 248):
-                self.say('Reviews with Claude Code need version 2.1.248 or later. '
-                         'Check your version and update it before starting a review.', 'WARN')
 
     def reserves(self, found):
         """Who takes over at a usage limit, and the limits (V15): only from the options, the rest is told."""
