@@ -180,7 +180,7 @@ def cmd_status(instance):
     print(f"Status: {svc.get('status', '-')}" + (f" – {english_reason(svc['status_reason'])}" if svc.get('status_reason') else ''))
     print(f"Process: {'running' if running else 'not running'} (pid {svc.get('pid', '-')}), heartbeat " + (f'{int(age)} s ago' if age is not None else 'missing'))
     if svc.get('config_reload_pending'):
-        print(svc['config_reload_pending']['message'])
+        print(english_reason(svc['config_reload_pending']['message']))
     if svc.get('paused'):
         print(f"Paused by {svc.get('paused_by')}")
     if svc.get('safe_mode'):
@@ -272,7 +272,7 @@ def cmd_services(instance):
     for sid, s in sorted(data.items()):
         nxt = f" · next attempt {iso(s['next_attempt'])}" if s.get('next_attempt') else ''
         until = f" · declared reset {iso(s['until'])}" if s.get('until') else ''
-        print(f"{sid:<24} {s['status']:<24}{nxt}{until}" + (f" · {s['reason'][:120]}" if s.get('reason') else ''))
+        print(f"{sid:<24} {s['status']:<24}{nxt}{until}" + (f" · {english_reason(s['reason'])[:120]}" if s.get('reason') else ''))
     return 0
 
 

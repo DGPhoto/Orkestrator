@@ -310,6 +310,11 @@ EARLIER = {
         (r'attesa del ripristino dei servizi', 'waiting for the services to be available again'),
         (r'(\d+) domande aperte o approvazioni mancanti', r'\1 open questions or missing approvals'),
         (r'nessuna attività eseguibile al momento', 'no task can start now'),
+        (r'ricarica di project\.json in attesa di: (.+)', r'project.json will be read again after: \1'),
+        (r'AVVISO: ricarica di project\.json in attesa di: (.+)',
+         r'WARNING: project.json will be read again after: \1'),
+        # an AI assistant turned off by a person
+        (r'disattivato da (.+)', r'disabled by \1'),
         # limits
         (r'limite raggiunto', 'limit reached'),
         (r'tempo di sviluppo (\S+) h raggiunto', r'development time limit of \1 h reached'),

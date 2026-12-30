@@ -107,6 +107,25 @@ class Status(Case):
         self.assertTrue(rows['T3'].endswith(' · Q-002: CSV or JSON?'), 'the words of the AI are kept')
         self.assertEqual((service.read_bytes(), task.read_bytes()), before, 'reading changes nothing')
 
+    def test_settings_waiting_since_version_3(self):
+        for old, new in (('', ''), ('AVVISO: ', 'WARNING: ')):
+            with self.subTest(old=old):
+                self.put('state/service.json', {'config_reload_pending': {
+                    'message': old + 'ricarica di project.json in attesa di: T1 (develop), T2 (review)'}})
+                self.assertIn(new + 'project.json will be read again after: T1 (develop), T2 (review)',
+                              self.shown(cli.cmd_status, self.instance).splitlines())
+
+    def test_services(self):
+        self.assertEqual(self.shown(cli.cmd_services, self.instance), 'All services available (no event recorded)\n')
+        words = 'words of the provider ' * 9
+        path = self.put('state/services.json', {'alpha': {'status': 'DISABLED', 'reason': 'disattivato da op'},
+                                                'beta': {'status': 'REQUIRES_HUMAN', 'reason': words}})
+        before = path.read_bytes()
+        rows = self.shown(cli.cmd_services, self.instance).splitlines()
+        self.assertEqual(rows, ['alpha'.ljust(24) + ' ' + 'DISABLED'.ljust(24) + ' · disabled by op',
+                                'beta'.ljust(24) + ' ' + 'REQUIRES_HUMAN'.ljust(24) + ' · ' + words[:120]])
+        self.assertEqual(path.read_bytes(), before, 'reading changes nothing')
+
     def test_questions_file_that_cannot_be_read(self):
         self.put('state/plan/current.json', {'tasks': [{'id': 'T1', 'title': 'Title'}]})
         self.put('state/tasks/T1.json', {'id': 'T1', 'status': 'BLOCKED_TECHNICAL',
