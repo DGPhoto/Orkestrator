@@ -57,6 +57,8 @@ project's tests):
   part for a file, also add its `--ignore=` to the last part, or the file runs
   twice. With `unittest`, use patterns that together cover all names, for
   example `test_[a-l]*.py`, `test_[m-z]*.py` and, last, `test_[!a-z]*.py`.
+  The last part can be empty: it passes until a file needs it, and the log
+  says `no test file yet`.
 - Before a full run, the engine compares the parts with the test files of the
   project. A test file in no part fails the step, and the message names it; a
   file in two parts gives a warning. If the engine cannot read the files from

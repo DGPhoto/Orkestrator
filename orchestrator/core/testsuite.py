@@ -148,7 +148,8 @@ def _cancelled(cancel):
 
 # --- Which test files the parts of a suite select (F17) ---
 
-SHOWN_FILES = 10        # names in the message of a failure; the log of the suite has all of them
+NO_TESTS = 5            # exit code of pytest, and of unittest from Python 3.12, when they find no test
+SHOWN_FILES = 10       # names in the message of a failure; the log of the suite has all of them
 PYTEST_FILES = ('test_*.py', '*_test.py')
 PYTEST_SKIPPED = ('*.egg', '.*', '_darcs', 'build', 'CVS', 'dist', 'node_modules', 'venv', '{arch}')
 UNITTEST_FLAGS = ('-v', '--verbose', '-q', '--quiet', '--locals', '-f', '--failfast', '-c', '--catch', '-b', '--buffer')
@@ -414,7 +415,8 @@ def suite_coverage(step, root, files, env, others=()):
     """Compare the test files of the project with those that the parts of a divided suite select.
 
     ``files``: all the files of the project. ``others``: the checks of the project; a file that another one
-    selects is not missing. Return ``missing`` (files), ``twice`` ({file: parts}) and ``unread`` ({part: reason}).
+    selects is not missing. Return ``missing`` (files), ``twice`` ({file: parts}), ``unread`` ({part: reason})
+    and ``empty`` (parts that select no file, while another part has something to run).
     With a part that cannot be read, ``missing`` holds files that this part may still run.
     """
     root = Path(root).resolve()
@@ -427,7 +429,7 @@ def suite_coverage(step, root, files, env, others=()):
         except Unreadable as ex:
             unread[case['name']] = str(ex)
     if not parts:
-        return {'missing': [], 'twice': {}, 'unread': unread}
+        return {'missing': [], 'twice': {}, 'unread': unread, 'empty': []}
     elsewhere = []
     for other in others:
         if other['name'] == step['name'] or other.get('type') == 'http_smoke':
@@ -437,9 +439,10 @@ def suite_coverage(step, root, files, env, others=()):
                 elsewhere.append(_selection(case['command'], root, files, env)[0])
             except Unreadable:
                 pass
-    missing, twice = [], {}
+    missing, twice, used = [], {}, set()
     for name in files:
         chosen = [part for part, selects in parts.items() if selects(name)]
+        used.update(chosen)
         if len(chosen) > 1:
             twice[name] = chosen
         if chosen or any(fnmatchcase(name, x) for x in step.get('ignored_tests', [])):
@@ -447,7 +450,9 @@ def suite_coverage(step, root, files, env, others=()):
         if (any(_steps_below(folder, name) and fnmatch(PurePosixPath(name).name, x) for folder, x in families)
                 and not any(selects(name) for selects in elsewhere)):
             missing.append(name)
-    return {'missing': missing, 'twice': twice, 'unread': unread}
+    # A suite in which no part has a file tests nothing: no part of it is excused.
+    empty = [part for part in parts if part not in used] if used or unread else []
+    return {'missing': missing, 'twice': twice, 'unread': unread, 'empty': empty}
 
 
 def _some(names):
@@ -610,9 +615,10 @@ def run_suite(step, cwd, log_dir, env, timeout, cancel=None, only=None, others=(
         summary.write_text(result['tail'], encoding='utf-8')
         return result
     notes = []
+    # Also for the tests that failed before: a part may have lost its only file since then.
+    files = _project_files(Path(cwd).resolve(), directory, env, cancel)
+    found = suite_coverage(step, cwd, files, env, others)
     if only is None:
-        files = _project_files(Path(cwd).resolve(), directory, env, cancel)
-        found = suite_coverage(step, cwd, files, env, others)
         notes, warning = _coverage_notes(found)
         if warning:
             result['warning'] = warning
@@ -626,6 +632,13 @@ def run_suite(step, cwd, log_dir, env, timeout, cancel=None, only=None, others=(
         return result
     results = _execute([(i, c) for i, c in enumerate(cases) if c['name'] in chosen], snapshot,
                        directory, env, timeout, step.get('parallelism', 1), cancel)
+    # The last part of a complete division is often empty: finding no test is then the correct result.
+    # A part that has files, or that cannot be read, still fails with this code.
+    empty = [r['name'] for r in results
+             if r['name'] in found['empty'] and r['complete'] and r['exit'] in (0, NO_TESTS)]
+    for r in results:
+        if r['name'] in empty:
+            r['exit'] = 0
     failed = [r for r in results if r['exit'] != 0]
     result['test_results'] = [{k: v for k, v in r.items() if k != 'tail'} for r in results]
     result['failed_tests'] = [r['name'] for r in failed]
@@ -645,6 +658,8 @@ def run_suite(step, cwd, log_dir, env, timeout, cancel=None, only=None, others=(
     lines = [*notes, f'{"FAILED-FIRST" if only is not None else "FULL"}: {len(results)} test, {len(failed)} failed']
     for r in results:
         lines.append(f'{r["name"]}: exit={r["exit"]} · stdout={r["log"]} · stderr={r["stderr_log"]}')
+        if r['name'] in empty:
+            lines.append(f'part {r["name"]}: no test file yet. This is not a failure.')
         if r['exit'] != 0:
             lines.append(r['tail'])
     details = '\n'.join(lines) + '\n' + result['tail']

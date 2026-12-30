@@ -125,6 +125,88 @@ class RealParts(Folder):
         self.assertEqual(counts, [1, 0, 0])
 
 
+# Stands in for pytest, which may not be installed: like it, exit code 5 when no test is found.
+PYTEST = """import pathlib, sys
+ignored = [pathlib.Path(a[9:]) for a in sys.argv if a.startswith('--ignore=')]
+found = []
+for a in sys.argv[1:]:
+    if not a.startswith('-'):
+        p = pathlib.Path(a)
+        found += [f for f in (p.glob('test_*.py') if p.is_dir() else [p]) if f not in ignored]
+sys.exit(0 if any('def test_' in f.read_text() for f in found) else 5)
+"""
+
+
+class EmptyParts(Folder):
+    """The parts really run. A part without files is not a failure; a part whose files have no tests is."""
+    NOTE = 'part others: no test file yet'
+
+    def setUp(self):
+        super().setUp()
+        self.write('pytest.py', text=PYTEST)
+
+    def pytest(self, name, *words):
+        return part(name, '-m', 'pytest', *words)
+
+    def test_the_documented_examples_with_an_empty_last_part(self):
+        for name, files in (('V41-F17.md', ('parser', 'integration')),
+                            ('RC8-TEST-SUITES.md', ('parser', 'integration', 'catalog'))):
+            self.write(*(f'tests/test_{x}.py' for x in files))
+            text = (ROOT / 'docs' / name).read_text(encoding='utf-8')
+            for example in re.findall(r'```json\n(.*?)```', text, re.S):
+                step = json.loads(example)['validation']['steps'][0]
+                for case in step['tests']:
+                    self.assertEqual(case['command'][0], 'python')
+                    case['command'][0] = sys.executable
+                with self.subTest(name, first=step['tests'][0]['name']):
+                    result, ok = self.validate(step)
+                    self.assertTrue(ok, result)
+                    self.assertEqual(result['failed_tests'], [])
+                    self.assertEqual(self.log(result).count(self.NOTE), 1)
+                    self.assertEqual(self.log(result).count('no test file yet'), 1)
+
+    def test_a_file_without_tests_still_fails(self):
+        self.write('tests/test_a.py')
+        self.write('tests/test_41_new.py', text='')
+        step = suite(self.pytest('a', 'tests/test_a.py'),
+                     self.pytest('others', 'tests', '--ignore=tests/test_a.py'))
+        result, ok = self.validate(step)
+        self.assertFalse(ok)
+        self.assertEqual(result['failed_tests'], ['others'])
+        self.assertNotIn(self.NOTE, self.log(result))
+        # The file goes away: the part that failed before runs first, and is now empty.
+        (self.repo / 'tests/test_41_new.py').unlink()
+        result, ok = self.validate(step, failed_first={'step': 'suite', 'tests': ['others']})
+        self.assertTrue(ok, result)
+
+    @unittest.skipIf(sys.version_info < (3, 12), 'unittest accepts a file without tests before Python 3.12')
+    def test_a_file_without_tests_still_fails_with_unittest(self):
+        self.write('tests/test_a.py')
+        self.write('tests/test_41_new.py', text='')
+        result, ok = self.validate(suite(discover('a', 'test_a*.py'), discover('others', 'test_[!a-z]*.py')))
+        self.assertFalse(ok)
+        self.assertEqual(result['failed_tests'], ['others'])
+
+    def test_other_failures_are_not_excused(self):
+        self.write('tests/test_a.py')
+        a = self.pytest('a', 'tests/test_a.py')
+        empty = self.pytest('others', 'tests', '--ignore=tests/test_a.py')
+        for name, last, program in (('not readable', part('others', '-c', 'raise SystemExit(5)'), PYTEST),
+                                    ('another code', empty, PYTEST.replace('else 5', 'else 4'))):
+            with self.subTest(name):
+                self.write('pytest.py', text=program)
+                result, ok = self.validate(suite(a, last))
+                self.assertFalse(ok)
+                self.assertEqual(result['failed_tests'], ['others'])
+                self.assertNotIn(self.NOTE, self.log(result))
+
+    def test_a_suite_without_any_file_fails(self):
+        (self.repo / 'tests').mkdir()
+        result, ok = self.validate(suite(self.pytest('one', 'tests'), self.pytest('others', 'tests')))
+        self.assertFalse(ok)
+        self.assertEqual(result['failed_tests'], ['one', 'others'])
+
+
 class Reading(Folder):
     """What the engine reads in the commands. No part is run."""
 
