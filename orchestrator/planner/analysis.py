@@ -1,6 +1,7 @@
 """Deterministic plan checks and an estimate of which tasks can start together."""
 import math
-from collections import Counter
+import re
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
@@ -11,8 +12,9 @@ from ..core.gitops import Perimeter
 from ..core.state import DONE, FIXING, RUNNING_STATUS, SUSPENDED
 from ..core.util import read_json, safe_name
 from . import estimates
-from .context import server_definition, settings_file
+from .context import check_path, server_definition, settings_file
 from .evidence import cited_files, evidence
+from .reviewer import DraftError
 from .tools import tool_line
 
 
@@ -228,6 +230,102 @@ def _size_limit(max_cited, typical):
     return max_cited if max_cited is not None else max(10, math.ceil(2 * (typical or 0)))
 
 
+def _literal_path(name):
+    """Apply the Planner's portable path checks without accessing a checkout."""
+    try:
+        check_path(None, name)
+        return True
+    except DraftError:
+        return False
+
+
+# The general citation scanner drops parent paths and strips './'. Keep those
+# distinctions for analysis, where a bare file name can mean a nested file.
+_URL = re.compile(r'''\b[A-Za-z][\w+.-]+://[^\s`"']+''')
+_PATH_MENTION = re.compile(
+    r'''(?P<quote>[`"'])(?P<quoted>[\w.+ :/\\-]+)(?P=quote)'''
+    r'|(?<![\w./\\:@*?-])(?:[A-Za-z]:|[\w.+-]*[/\\])[\w.+/\\-]+(?![\w/\\*?\[])')
+
+
+# Signs of leaving the repository: a parent folder, a drive root or a network share.
+_LEAVES_REPOSITORY = re.compile(r'(?:^|[\s/\\])(?:\.\.(?:[/\\]|$)|[A-Za-z]:[/\\])|^\\\\[\w.-]+\\[\w.-]+')
+
+
+def _names_file(name, candidates):
+    """Tell an invalid file path from a web route, closing tag or text escape."""
+    if _LEAVES_REPOSITORY.search(name):
+        return True
+    base = re.split(r'[/\\:]', name)[-1]
+    if name.endswith('\\' + base) and base.startswith('.'):
+        return False  # An escaped dot, not a folder separator.
+    return base in candidates or bool(cited_files(base, candidates))
+
+
+def _explicit_paths(text, candidates):
+    """Keep qualified mentions separate from short names, even in the same sentence."""
+    explicit, invalid = set(), set()
+
+    def preserve_path(match):
+        # A quoted path can carry a line and column number.
+        name = re.sub(r'(?::\d+)+$', '', match['quoted'] or match[0])
+        # Drop the full stop ending a sentence, but keep a final parent folder.
+        if not match['quoted'] and not re.search(r'[/\\]\.\.$', name):
+            name = name.rstrip('.')
+        if '/' not in name and '\\' not in name and not re.match(r'[A-Za-z]:', name):
+            return match[0]
+        path = name.removeprefix('./')
+        if path.endswith('/') and _literal_path(path[:-1]):
+            return ' '  # A folder mentioned in prose is not a file citation.
+        if not _literal_path(path):
+            if not _names_file(name, candidates):
+                # Without the quotes, only file names inside the text can still match.
+                return f" {match['quoted']} " if match['quoted'] else match[0]
+            invalid.add(name)
+            return ' '
+        if name.startswith('./') or path.rpartition('/')[2] in candidates:
+            explicit.add(path)
+            return ' '
+        return match[0]
+
+    text = _PATH_MENTION.sub(preserve_path, _URL.sub(' ', text))
+    return text, explicit, invalid
+
+
+def _task_citations(text, names, task, literals, perimeter, repo, warnings):
+    """Resolve against this task's declarations, including files that do not exist yet."""
+    refs = task.get('references')
+    references = {p for p in refs if isinstance(p, str)} if isinstance(refs, list) else set()
+    declared = {p for p in literals | references if _literal_path(p)}
+    candidates = defaultdict(list)
+    known = set(names)
+    for path in sorted(declared):
+        folder, _, base = path.rpartition('/')
+        candidates[base].append(path)
+        # Preserve the scanner's treatment of ordinary words at the root.
+        if folder or '.' in base:
+            known.add(base)
+
+    # Invalid paths cannot name repository files. Report them without counting them.
+    text, cited, outside = _explicit_paths(text, candidates)
+    ambiguous = set()
+    for name in cited_files(text, known, task['allowed_paths']):
+        matches = candidates.get(name, ())
+        if name in matches:
+            cited.add(name)  # A complete declared path takes priority over nested files.
+        elif len(matches) > 1:
+            warnings.append(f"Ambiguous file name. Replace {name} with one of {', '.join(matches)}.")
+            ambiguous.add(name)
+        else:
+            cited.add(matches[0] if matches else name)
+
+    # Keep read-only material out of the list used to propose writable split tasks.
+    rules = Perimeter(repo)
+    read_only = {p for p in cited & (declared - literals) if rules.allowed(p)}
+    cited -= read_only
+    outside.update(p for p in cited if not perimeter.allowed(p))
+    return sorted(cited | ambiguous), sorted(outside | ambiguous), sorted(read_only)
+
+
 def _task_report(task, file_text, predecessors, repo, source, calibration, max_cited, scope_ratio):
     names, changes = source.names, source.changes
     tid = task['id']
@@ -244,9 +342,8 @@ def _task_report(task, file_text, predecessors, repo, source, calibration, max_c
     text, complete = _combined(task, file_text)
     if not complete:
         warnings.append(f"Cannot read {task['description_file']}. Check the task description file inside the instance.")
-    cited = cited_files(text, names or (), patterns)
-    outside = [p for p in cited if not perimeter.allowed(p)]
-    if not cited and complete:
+    cited, outside, references = _task_citations(text, names or (), task, literals, perimeter, repo, warnings)
+    if not cited and not references and not outside and complete:
         warnings.append('No file names found. Add the files to the task description if known.')
     if outside:
         warnings.append('Files outside the allowed paths. Check the description and repository rules.')
@@ -259,6 +356,8 @@ def _task_report(task, file_text, predecessors, repo, source, calibration, max_c
            'ancestors': sorted(predecessors), 'cited_files': cited, 'cited_count': len(cited) or None,
            'mandate_complete': complete, 'outside_scope': outside, 'warnings': warnings,
            'changed_count': changes.get(tid)}
+    if references:
+        row['cited_references'] = references
     sample = [{'id': other, 'changed_count': size} for other, size in changes.items() if other != tid]
     typical = None
     if sample:
@@ -423,6 +522,8 @@ def render(report):
                   f"  Allowed paths  {listed(row['allowed_paths'])}",
                   f"  Cited files  {listed(row['cited_files']) if row['cited_files'] else 'unknown'}",
                   f"  {count(row['allowed_count'])} allowed, {count(row['cited_count'])} cited"]
+        if row.get('cited_references'):
+            lines.append(f"  Read-only references  {listed(row['cited_references'])}")
         if row['outside_scope']:
             lines.append(f"  Outside the allowed paths  {listed(row['outside_scope'])}")
         if row['changed_count'] is not None:
