@@ -24,7 +24,7 @@ from .diskspace import DiskFull, GitLogs, full_text, git_limits, min_free, size_
 from .gitops import (Git, GitError, IntegrityError, NetworkUnavailable, Perimeter, conflict_marks, fingerprint,
                      git_config_fingerprint)
 from .procs import CommandNotFound, build_env, unique_dir
-from .questions import assistant
+from .questions import HOLD, START_AGAIN, assistant
 from .state import (BLOCKED_HUMAN, BLOCKED_TECHNICAL, DONE, FIXING, STEP_DEVELOP, STEP_INTEGRATE,
                     STEP_PUBLISH, STEP_REVIEW)
 from .storage import ENGINE_IDENTITY
@@ -833,14 +833,78 @@ class Pipeline:
             self.merge_base(task, t, repo, g, self.integration_dir(rid, ib), current)
         return True
 
+    def missing_dependencies(self, task, t, repo, g):
+        """Completed dependencies whose merged code is not in the base of the task: they were added to the plan after
+        the task started. Read from Git and not from a mark, so that a state saved by an earlier version counts too."""
+        states, missing = self.ctx.store.tasks(), []
+        for tid in task.get('depends_on', []):
+            other, s = self.ctx.task(tid) or {}, states.get(tid) or {}
+            sha = s.get('integrated_sha')
+            if (not sha or s.get('status') != DONE or other.get('status') == 'manual'
+                    or other.get('repository') != task['repository']):
+                continue  # the scheduler waits for the unfinished ones; the others have no code for this base
+            if not g.ancestor(repo, sha, t['base']):
+                missing.append(tid)
+        return missing
+
+    def update_for_dependencies(self, task, t, repo, g):
+        """Bring the code of dependencies added after the start into the task. True if the base was updated or a
+        conflict was handed to the author. Uncommitted work is never merged over: a person decides."""
+        missing = self.missing_dependencies(task, t, repo, g)
+        if not missing:
+            return False
+        tid, rid, ib = task['id'], task['repository'], task['integration_branch']
+        outside, names = external.is_external(task), ', '.join(missing)
+        if outside:
+            if not g.clean(repo):
+                g.restore(repo)  # left by interrupted checks: nobody works in this copy
+        else:
+            paths, bad = self.changes(task, t, repo, g, prune=True)
+            if bad:
+                t['discarded'] = sorted(set(t.get('discarded', [])) | set(bad))
+            if not g.clean(repo):
+                raise TaskBlocked(
+                    'human', f'{tid} started before {names} was added to its dependencies. Its copy of the project does not '
+                    f'contain the work of {names}, and it cannot be updated safely because {tid} has work that is not saved '
+                    'as a version yet. Nothing was changed.',
+                    {'choices': (START_AGAIN, ('Put only this task on hold. Other tasks continue.', HOLD)),
+                     'context': f"Files with unsaved work: {', '.join(paths)[:1500]}\nFolder: {repo}\n"
+                                'If you start again, these files are copied aside first. Any other answer only repeats this check.'},
+                    topic='decision')
+        d = self.integration_dir(rid, ib)
+        with self.clone_lock(d):
+            current = self._integration_head(rid, ib)
+            if current == t['base']:
+                raise OrchestratorError(f'The code of {names} is missing from {ib}')
+            self.clear_protocol(t)  # an unclear reply was about the work on the old base
+            t['mandate_changed'] = True  # after the update, also if interrupted, the work is looked at again
+            if not outside:
+                note = (f'BASE UPDATED: this task now also depends on {names}, already merged into {ib}. The base of the task '
+                        'contains that code: look at the existing work again on this base.')
+                if note not in (t.get('feedback') or ''):
+                    t['feedback'] = '\n'.join(x for x in (t.get('feedback'), note) if x)
+            try:
+                merged = self.merge_base(task, t, repo, g, d, current)
+            except TaskBlocked:
+                t['mandate_changed'] = False  # outside work in conflict: only a new version can go on
+                raise
+        if merged:
+            self.note(t, f'base updated to {current[:12]} for {names}')
+            self.ctx.log.info('TASK', f'{tid}: updated to {current[:12]}, which contains the added dependencies {names}',
+                              task=tid, event='refresh', sha=current)
+        return True
+
     def restart(self, task, t):
         """Start again from the present base, on a new branch of the same clone. The old branch is not touched."""
         tid, rid, ib = task['id'], task['repository'], task['integration_branch']
         plan = t['restart_pending']
         if not plan.get('branch'):
             repo, g, old = self.check_repo(task, t)
-            for name in sorted({x for part in g.working_changes(repo, (t.get('conflict_journal') or {}).get('tree', 'HEAD')) for x in part}):
+            unsaved = sorted({x for part in g.working_changes(repo, (t.get('conflict_journal') or {}).get('tree', 'HEAD')) for x in part})
+            for name in unsaved:
                 g.keep_copy(repo, name)
+            if unsaved and g.discard_dir is not None:
+                plan['copies'] = {'folder': str(g.discard_dir), 'files': unsaved}
             with self.clone_lock(self.integration_dir(rid, ib)):
                 head = self._integration_head(rid, ib)
                 self.fetch_base(repo, g, self.integration_dir(rid, ib), ib, self.repo_cfg(task), head)
@@ -852,7 +916,8 @@ class Pipeline:
             self.ctx.save_task(t)
         repo, g = self.repo_dir(tid), self.git(tid)
         g.restart_branch(repo, plan['old_branch'], plan['branch'], plan['base'])
-        t['previous_work'] = {'branch': plan['old_branch'], 'head': plan['old_head'], 'base': t['base']}
+        t['previous_work'] = {'branch': plan['old_branch'], 'head': plan['old_head'], 'base': t['base'],
+                              **({'copies': plan['copies']} if plan.get('copies') else {})}
         t.update(base=plan['base'], expected_head=plan['base'], branch=plan['branch'], step=STEP_DEVELOP, candidate=None,
                  agent_status=None, verdict=None, last_review=None, validation=[], validation_ok=False, report='',
                  regate=False, mandate_changed=False)
@@ -1131,6 +1196,7 @@ class Pipeline:
                 raise TaskBlocked('human', f'{tid}: waiting for a new version', {'kind': 'delivery_waiting'},
                                   branch=external.source_branch(task))
         self.check_delivery(task, t, self.repo_dir(tid), self.git(tid))
+        self.update_for_dependencies(task, t, self.repo_dir(tid), self.git(tid))
         t.update(step=STEP_PUBLISH, mandate_changed=False, regate=False, verdict=None, last_review=None,
                  validation=[], validation_ok=False, validation_mandate=None, gate_mandate=None)
         t.pop('feedback', None)
@@ -1245,6 +1311,8 @@ class Pipeline:
         if t.get('refresh_needed') and self.refresh_before_develop(task, t, repo, g):
             return
         conflict = t.get('conflict_journal')
+        if not conflict and self.update_for_dependencies(task, t, repo, g):
+            return
         agent_id = self.ctx.role_agent('author')
         recovering = t.get('protocol_recovery') is not None
         if recovering:
@@ -1286,6 +1354,9 @@ class Pipeline:
                 prompt += (f"\nLAVORO PRECEDENTE (solo riferimento): il task è stato ricominciato sulla base attuale. La versione scartata è nel branch {old['branch']}, "
                            f"commit {old['head']}. Leggila con: git diff {old['base']} {old['head']}. Riusa ciò che serve adattandolo ai file attuali; "
                            'non eseguire merge, checkout o cherry-pick.')
+                if old.get('copies'):
+                    prompt += (f" I file non ancora committati ({', '.join(old['copies']['files'])[:2000]}) sono copiati nelle "
+                               f"sottocartelle di {old['copies']['folder']}: per ogni file vale la copia più recente.")
             if conflict:
                 prompt += '\n' + self.conflict_prompt(t)
             job_dir = self.agent_job_dir(tid, 'develop')
@@ -1434,6 +1505,10 @@ class Pipeline:
         # nuovo commit avrà il proprio journal.
         t.pop('publish_journal', None)
         if t.get('redevelop_pending'):
+            return
+        if self.missing_dependencies(task, t, repo, g):
+            # Added while a conflict was being solved, or saved by an earlier version: the new base comes first.
+            t.update(step=STEP_DEVELOP, mandate_changed=True, regate=False, validation=[], validation_ok=False)
             return
         perim = self.perimeter(task)
         outside = external.is_external(task)

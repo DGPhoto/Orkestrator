@@ -1618,7 +1618,10 @@ class Service:
                 if not (ds and ds.get('status') == DONE):
                     reasons.append(f'{d} (manual task) not completed')
                 continue
-            if not ds or ds.get('status') != DONE:
+            # The merge step changes the state in memory before its result is collected and saved. Until then the step
+            # of this task could not see the merge, and would go on with its old base (F06).
+            merging = d in self.jobs and self.jobs[d].step != STEP_AUDIT
+            if not ds or ds.get('status') != DONE or merging:
                 reasons.append(f'{d} not completed')
                 continue
             sha = ds.get('integrated_sha')
@@ -2172,7 +2175,8 @@ class Service:
                                     problem=reason, context=question.get('context', ''), alternatives=question.get('alternatives'),
                                     recommendation=question.get('recommendation', ''), consequences=question.get('consequences', f'{tid} is on hold; independent tasks continue.'),
                                     phase=t.get('step'), branch=t.get('branch'), sha=t.get('expected_head'), category=category,
-                                    topic=question.get('topic') or question.get('kind'), values=question.get('values'))
+                                    topic=question.get('topic') or question.get('kind'), values=question.get('values'),
+                                    choices=question.get('choices'))
         status = BLOCKED_HUMAN if kind == 'human' else BLOCKED_TECHNICAL
         resume = t.get('step') or STEP_DEVELOP
         if question.get('kind') in ('agent_stop', 'reviewer_stop', 'review_loop', 'regate_exhausted'):
