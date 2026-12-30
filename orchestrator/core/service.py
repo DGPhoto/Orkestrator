@@ -31,7 +31,7 @@ from .pipeline import (STEP_AUDIT, BranchQuarantine, CloneBusy, Interrupted, Pip
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
                    priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
 from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, WITHDRAWN, Questions,
-                        asked, assistant, QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
+                        asked, assistant, block_reason, english_reason, QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
 from .procs import (CommandNotFound, ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
 from . import quota_policy
 from .quota_watch import CHECK_SECONDS, QuotaWatch, pool_labels
@@ -1656,11 +1656,12 @@ class Service:
             return PENDING, 'proposal not approved: it cannot start'
         if s and s.get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL):
             b = s.get('blocked') or {}
-            return s['status'], f"{b.get('question') or ''} {b.get('reason', '')}".strip()
+            q = self.questions.get(b.get('question'))
+            return s['status'], f"{b.get('question') or ''} {block_reason(b, q and self.questions.for_file(q))}".strip()
         if task['id'] in self.jobs:
             return RUNNING_STATUS[self.jobs[task['id']].step], 'running'
         if s and s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
-            return s['status'], s.get('waiting_reason', '')
+            return s['status'], english_reason(s.get('waiting_reason'))
         ok, why = self.deps_state(task, states, probe=False)
         if not ok:
             blocked_dep = any((states.get(d) or {}).get('status') in (BLOCKED_HUMAN, BLOCKED_TECHNICAL, SUSPENDED)
@@ -2211,7 +2212,7 @@ class Service:
         degraded = bool(self._process_holds) or any(s['status'] in (REQUIRES_HUMAN, DISABLED) for s in services) or bool(self.svc.get('quarantined'))
         reason = ''
         if self.svc.get('safe_mode'):
-            st, reason = SVC_SAFE_MODE, self.svc['safe_mode'].get('reason', '')
+            st, reason = SVC_SAFE_MODE, english_reason(self.svc['safe_mode'].get('reason'))
         elif self.stopping:
             st, reason = SVC_STOPPED, 'stopping: waiting for the running steps to end'
         elif self.svc.get('paused'):
