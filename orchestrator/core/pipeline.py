@@ -1271,9 +1271,13 @@ class Pipeline:
                 notices.append(t['feedback'] if conflict else t.pop('feedback'))
             agent_cfg = self.cfg.agents[agent_id]
             # The instructions go with the role: a fallback follows those of the agent it takes the place of (V15).
-            prompt = render(self.template(self.cfg.agents[self.cfg.role_agent('author')], 'code', DEFAULT_CODER_TEMPLATE,
-                                          adapter=agent_cfg.get('adapter')),
-                            self.values(task, t, {'notices': '\n'.join(notices)}))
+            template = self.template(self.cfg.agents[self.cfg.role_agent('author')], 'code', DEFAULT_CODER_TEMPLATE,
+                                     adapter=agent_cfg.get('adapter'))
+            # Keep the saved mode and the mandate of already checked work unchanged.
+            if self.ctx.mode is None or self.ctx.mode.name == modes.DEFAULT:
+                if modes.AUTHOR_TEST_RULE not in template:
+                    template += modes.AUTHOR_TEST_RULE
+            prompt = render(template, self.values(task, t, {'notices': '\n'.join(notices)}))
             progress = t.get('validation_progress') or {}
             if progress.get('diagnosis') and progress['context'] == [self.mandate(task, t), t.get('base')]:
                 prompt += '\nDIAGNOSI DEL REVIEWER:\n' + progress['diagnosis']

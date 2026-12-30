@@ -25,13 +25,13 @@ from .config import SECOND_OFF, ConfigError, ReloadBlocked, load_config
 from .diskspace import is_disk_full
 from .email_notify import EmailNotices
 from .eventlog import LEVELS, EventLog, read_events
-from .gitops import GitError, IntegrityError, StopRequested
-from .pipeline import (STEP_AUDIT, BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
+from .gitops import GitError, IntegrityError, StopRequested, git_config_fingerprint
+from .pipeline import (STEP_AUDIT, BranchQuarantine, CloneBusy, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
                    priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
-from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, Questions, asked, assistant,
-                        QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
+from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, WITHDRAWN, Questions,
+                        asked, assistant, QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
 from .procs import (CommandNotFound, ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
 from . import quota_policy
 from .quota_watch import CHECK_SECONDS, QuotaWatch, pool_labels
@@ -377,6 +377,10 @@ class Service:
         self._disk_retry = None   # after a refused write: time of the next attempt
         self._disk_dirty = False  # a refused write may have left memory and disk different
         self._unsaved = []        # finished steps whose result could not be saved
+        self.cleanup = diskspace.Cleanup(      # A02
+            self.instance, self.clock, lambda: diskspace.cleanup_settings(self.config.data), self._cleanup_holds,
+            self._copy_is_merged, self._cleanup_done)
+        self._cleanup_told = None  # last warning of the cleanup: not repeated every hour
         self._carried_out = {}    # requests carried out but still in control/inbox: {file: (request, result, denied)}
 
     def _load(self):
@@ -1014,6 +1018,7 @@ class Service:
             if job.thread:
                 job.thread.join()
         self.pipeline.git_logs.close()
+        self.cleanup.close()
         self._if_space(self.reap)
         if self._unsaved:
             self._if_space(self._save_finished)
@@ -1270,6 +1275,7 @@ class Service:
         self._if_space(lambda: self.process_control(only_stop=True))
         self._if_space(self.reap)
         self._if_space(self.update_status)
+        self.cleanup.check(self.inline)
         self.mail.flush()
         self.heartbeat()
         self._if_space(self.save_svc)
@@ -1297,6 +1303,71 @@ class Service:
             self.svc.pop('disk_low', None)
             self.log.info('ORCHESTRATOR', 'Disk space is available again: work continues.', event='resumed')
         return False
+
+    # Automatic cleanup (A02): these methods run in its thread.
+    def _cleanup_holds(self):
+        """Tasks that the cleanup must leave alone, or None when nothing may be removed."""
+        if (self.stopping or self.svc.get('safe_mode') or self.svc.get('answer_journal_error')
+                or self._unknown_processes or self.store.corrupt):
+            return None
+        return {*list(self.jobs), *list(self._process_holds), *list(self._held)}
+
+    def _copy_is_merged(self, tid):
+        """True only if the working copy of a finished task holds nothing that is not in the integration
+        branch. The list of its changed files, which the reports read from the copy, is saved in its state."""
+        task, p = self.task(tid), self.pipeline
+        try:
+            t = self.store.task(tid)
+            if not task or not t:
+                return False                    # no longer in the plan: its branch is not known
+            rid, ib, sha = task['repository'], task['integration_branch'], t['integrated_sha']
+            repo, d = p.repo_dir(tid), p.integration_dir(rid, ib)
+            if (self.quarantined(rid, ib) or not (repo / '.git').is_dir() or not d.is_dir()
+                    or (repo / '.git' / 'worktrees').exists()
+                    or git_config_fingerprint(repo) != t.get('git_config_fp')):     # before any git command
+                return False
+            with process_scope(self.process_registry, '_cleanup', self.cleanup.stop):
+                g = p.git(tid)
+                if (g.incomplete_operation(repo) or not g.clean(repo) or not g.ancestor(repo, 'HEAD', sha)
+                        or g.run(repo, 'for-each-ref', f'--no-merged={sha}', '--format=%(refname)', 'refs/heads', 'refs/stash')):
+                    return False
+                with p.clone_lock(d):
+                    if not p.git('_integration').ancestor(d, sha, f'refs/heads/{ib}'):
+                        return False
+                files = sorted(g.diff_paths(repo, t['base'], sha)) if t.get('base') else None
+        except (OrchestratorError, OSError, ValueError, KeyError):
+            return False
+        try:
+            with self.store.lock:
+                t = self.store.task(tid)        # an operator can have asked something in the meantime
+                if t.get('status') != DONE or t.get('audit_request') or t.get('job'):
+                    return False
+                if files is not None and not isinstance(t.get('changed_files'), list):
+                    t['changed_files'] = files
+                    self.store.save_task(t)
+        except (OSError, ValueError, AttributeError) as ex:
+            return is_disk_full(ex)             # space matters more than the list of files in the reports
+        return True
+
+    def _cleanup_done(self, result):
+        note = diskspace.cleanup_text(result)
+        level, text = note or (None, None)
+        # The sizes change all the time: the same warning is news only once.
+        told = (result['limit'], result['kept'], result['problem']) if level == 'WARN' else None
+        if note and (told != self._cleanup_told or result['copies'] or result['logs']):
+            self.log.emit(level, 'CLEANUP', text, event='mode_note', summary=text)  # shown as it is in activity.log
+        if result['stopped']:
+            return                              # interrupted: nothing is known about the limit
+        self._cleanup_told = told
+        now = iso(self.clock.now())
+
+        def record():
+            old = self.svc.pop('disk_cleanup', None)
+            if told:
+                self.svc['disk_cleanup'] = {'since': (old or {}).get('since', now), 'message': text}
+            if told or old:
+                self.save_svc()
+        self._acct.put(record)
 
     @contextmanager
     def _saves_kept(self):
@@ -1356,6 +1427,7 @@ class Service:
         self.drain_accounting()
         self.refresh_process_holds()
         self.replay_answer()
+        self._publish_quarantines()
         self.process_control()
         from .managed import check_drain
         check_drain(self)
@@ -1394,6 +1466,7 @@ class Service:
             # (le approvazioni restano visibili nel menu e in `ork questions`).
             pass
         self.update_status()
+        self.cleanup.check(self.inline)
         self.mail.flush()
         self.heartbeat()
         self.reports()
@@ -1449,6 +1522,83 @@ class Service:
 
     def quarantined(self, rid, branch):
         return (self.svc.get('quarantined') or {}).get(f'{rid}:{branch}')
+
+    def _branch_hold(self, rid, branch):
+        hold = self.quarantined(rid, branch)
+        if not hold:
+            return None
+        if hold.get('pending_tasks') and not hold.get('question'):
+            return Hold(WAITING_SERVICE, f'checking branch {branch}',
+                        f'waits for the version of branch {branch} to be checked automatically')
+        return Hold(WAITING_SERVICE, f'branch {branch} in quarantine',
+                    f'waits: branch {branch} must be checked first, see the open questions')
+
+    @staticmethod
+    def _branch_version(g, d, branch, online, *, fetch=False):
+        """Use the same source as Pipeline.integration_head, including local-only projects."""
+        if not online:
+            return g.sha(d)
+        if fetch:
+            g.fetch(d)
+        return g.remote_ref(d, branch)
+
+    def _quarantine_head(self, rid, branch):
+        """Snapshot the clone for the question without fetching another version."""
+        d = self.pipeline.integration_dir(rid, branch)
+        lock = self.pipeline.clone_lock(d)
+        if not lock.acquire(blocking=False):
+            raise CloneBusy('The integration clone is in use')
+        try:
+            if not d.exists():
+                return None
+            online = self.config.repo(rid).get('push', True)
+            return self._branch_version(self.pipeline.git('_integration'), d, branch, online)
+        finally:
+            lock.release()
+
+    def _publish_quarantines(self):
+        """Retry pending reports once per turn, including after a restart."""
+        if self._unknown_processes or self.svc.get('answer_journal_error'):
+            return
+        for key, hold in (self.svc.get('quarantined') or {}).items():
+            blocked = hold.get('pending_tasks')
+            if not blocked and 'head' in hold and hold['head'] is None:
+                # Earlier builds could publish a question during contention. Give a verified
+                # version a fresh number so an answer already in the inbox cannot accept it.
+                old = self.questions.get(hold.get('question'))
+                # The replacement may already be saved if the service stopped before save_svc.
+                if old and old['status'] in (OPEN, WITHDRAWN) and not old.get('sha'):
+                    blocked = old.get('blocked_tasks')
+            if not blocked:
+                continue
+            rid, branch = key.split(':', 1)
+            if any(self.task(tid)['repository'] == rid for tid in self._process_holds):
+                continue
+            try:
+                head = self._quarantine_head(rid, branch)
+            except (OrchestratorError, OSError) as ex:
+                if self._disk_error(ex):
+                    raise
+                continue  # Another step owns the clone or the read failed. Keep any open question.
+            # A failure during initial setup can require a person before a branch even exists.
+            # For a tracked branch a missing reference must never create a versionless question.
+            if not head and (hold.get('question') or self.store.integration(rid, branch)):
+                continue
+            version = f', version {head[:12]}' if head else ''
+            q, _ = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='quarantine',
+                                      topic='quarantine', values={'branch': f'{branch} ({rid}{version})'},
+                                      problem=f'Branch {branch} ({rid}) in quarantine: {hold["reason"]}',
+                                      blocked=blocked, category='technical', branch=branch, sha=head, quarantine=key)
+            # The activity and email alerts direct the operator to the open question.
+            announce = hold.get('question') != q['id']
+            hold.update(question=q['id'], head=q['sha'])
+            hold.pop('pending_tasks', None)
+            self.save_svc()
+            if announce:
+                self.log.critical('INTEGRATOR', f'Branch {branch} of {rid} is on hold. {hold["reason"]}',
+                                  task=blocked[0], event='quarantine', question=q['id'])
+                self.announce(q)
+                self.notify('safe_mode', f'quarantine:{key}:{q["id"]}', f'{q["id"]}: {q["summary"]}')
 
     def deps_state(self, task, states, probe=True):
         """(soddisfatte, motivo). Il codice delle dipendenze deve essere nella base del task."""
@@ -1644,8 +1794,9 @@ class Service:
         rid, ib = task['repository'], task['integration_branch']
         if self.process_blocker(task) is not None:
             return Hold('conflict', 'process', 'waits: an earlier process has not ended yet')
-        if self.quarantined(rid, ib):
-            return Hold(WAITING_SERVICE, 'quarantine', f'waits: branch {ib} must be checked first, see the open questions')
+        branch_hold = self._branch_hold(rid, ib)
+        if branch_hold:
+            return branch_hold
         if not self.services.usable(f'network:{rid}'):
             return Hold(WAITING_SERVICE, 'network', f'waits: the repository {rid} cannot be reached')
         return self._agent_hold(agent, STEP_AUDIT, self._agent_lane(agent))
@@ -1717,9 +1868,9 @@ class Service:
             whose = 'an earlier step of this task' if holder == tid else holder
             return Hold('conflict', 'Earlier processes may still be running',
                         f'waits: a process left by {whose} has not ended yet')
-        if self.quarantined(rid, ib):
-            return Hold(WAITING_SERVICE, f'branch {ib} in quarantine',
-                        f'waits: branch {ib} must be checked first, see the open questions')
+        branch_hold = self._branch_hold(rid, ib)
+        if branch_hold:
+            return branch_hold
         agent = self.pipeline.agent_for(step, s, task)
         role = AGENT_STEPS.get(step) if agent else None
         step_lane = self._step_lane(task, step, running_steps, workers)
@@ -1952,18 +2103,13 @@ class Service:
             t.update(status=WAITING_SERVICE, waiting_reason=f'{ex.sid}: needs a person')
         elif kind == 'BranchQuarantine':
             qkey = f'{ex.repo}:{ex.branch}'
-            self.svc.setdefault('quarantined', {})[qkey] = {'reason': ex.reason, 'since': iso(self.clock.now())}
-            self.log.critical('INTEGRATOR', f'Branch {ex.branch} of {ex.repo} in quarantine: {ex.reason}. Nothing is written until this is solved',
-                              task=tid, event='quarantine')
-            q, new = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='quarantine',
-                                        topic='quarantine', values={'branch': f'{ex.branch} ({ex.repo})'},
-                                        problem=f'Branch {ex.branch} ({ex.repo}) in quarantine: {ex.reason}',
-                                        blocked=[tid], category='technical')
-            q['quarantine'] = qkey
-            self.questions.save()
-            if new:
-                self.announce(q)
-                self.notify('safe_mode', f'quarantine:{qkey}:{q["id"]}', f'{q["id"]}: {q["summary"]}')
+            # Protect the branch before saving the finished step. A concurrent step can still
+            # own the clone, so keep the previous question and its version until we can read it.
+            hold = self.svc.setdefault('quarantined', {}).setdefault(qkey, {'since': iso(self.clock.now())})
+            hold['reason'] = ex.reason
+            if tid not in hold.setdefault('pending_tasks', []):
+                hold['pending_tasks'].append(tid)
+            self.save_svc()
             t['status'] = READY if t.get('status') != DONE else DONE
         else:
             t['counters']['errors'] = t['counters'].get('errors', 0) + 1
@@ -2007,6 +2153,8 @@ class Service:
             raise
         if applied:
             self._redevelop_applied(tid)
+        if t.get('status') == DONE:
+            self.cleanup.request()
         self._last_report = 0.0
 
     def _redevelop_applied(self, tid):
@@ -2147,6 +2295,8 @@ class Service:
         if limited or self.quota.holding or any((states.get(t['id']) or {}).get('development_wait') for t in remaining):
             return SVC_WAITING_QUOTA, 'waiting for the usage limit of an AI service to end'
         if self.svc.get('quarantined'):
+            if all(h.get('pending_tasks') and not h.get('question') for h in self.svc['quarantined'].values()):
+                return SVC_DEGRADED, 'the branch version will be checked automatically'
             return SVC_WAITING_HUMAN, 'a branch of the project must be checked'
         return SVC_DEGRADED, 'a service cannot be reached; it is tried again automatically' if waits \
             else 'a service needed by the next tasks is not available'
@@ -2450,12 +2600,12 @@ class Service:
         try:
             text, action = resolve(q, a['text'])
         except ValueError as ex:
-            if not (a.get('lift_quarantine') and q.get('quarantine')):
-                return {'ok': False, 'error': str(ex)}
-            text, action = a['text'], LIFT
+            return {'ok': False, 'error': str(ex)}
         a = {**a, 'text': text, 'action': action}
         if q['status'] != OPEN:
-            if q.get('answered_by') == who and q.get('answer') == a['text'] and not self.store.get('answer-journal.json', None):
+            if action == ACCEPT and q.get('sha'):
+                text = self._accepted_text(q['sha'])
+            if q.get('answered_by') == who and q.get('answer') == text and not self.store.get('answer-journal.json', None):
                 return {'ok': True, 'message': 'The answer was already recorded'}
             return {'ok': False, 'error': f"the question is already {q['status']}"}
         if not (self.config.human_has_role(who, q['recipient']) or who == q['recipient'] or self.config.is_operator(who)):
@@ -2465,6 +2615,8 @@ class Service:
         if q.get('kind') in external.QUESTIONS and action is None:
             # Other words could mean "not yet": a version is taken only when a person clearly asks for it.
             return {'ok': False, 'error': 'The answer to this question must be the number of one of the choices.'}
+        if q.get('kind') == 'quarantine' and (not q.get('quarantine') or action not in (ACCEPT, LIFT)):
+            return {'ok': False, 'error': 'Choose 1 to accept the version or 2 to check the branch again.'}
         if action == PAUSE and not self.config.is_operator(who):
             raise RoleDenied(self.config.role_error(who, self.config.data['governance']['operator_roles']))
         affected = set(q.get('blocked_tasks') or [])
@@ -2484,6 +2636,9 @@ class Service:
             refused = self.quota.answer(q, action)
             if refused:
                 return {'ok': False, 'error': refused}
+        return self._record_answer(who, a)
+
+    def _record_answer(self, who, a):
         self.store.put('answer-journal.json', {'who': who, 'args': a})
         result = self.replay_answer()
         if self.svc.get('answer_journal_error'):
@@ -2507,16 +2662,15 @@ class Service:
             raise RoleDenied(self.config.role_error(who, self.config.data['governance']['operator_roles']))
         rid, branch = q['quarantine'].split(':', 1)
         try:
-            result = self.cmd_integration_accept(who, {'repo': rid, 'branch': branch})
+            result = self.cmd_integration_accept(who, {'repo': rid, 'branch': branch}, question=q)
         except (OrchestratorError, OSError, KeyError) as ex:
             if self._disk_error(ex):
                 raise  # not a refusal: the answer stays in its folder and is carried out when there is space
             result = {'ok': False, 'error': str(ex)}
         if not result['ok']:
             self.log.warn('INTEGRATOR', f"{branch}: not accepted ({result['error']})", event='branch_not_accepted')
-            return {'ok': False, 'error': f'The branch {branch} could not be accepted, so nothing was changed. '
-                                          'Try again in a few minutes. If it is refused again, correct the branch, '
-                                          'then choose 2.'}
+            return {'ok': False, 'error': f'The branch {branch} could not be accepted. '
+                                          'Try again in a few minutes. If the branch changed, choose 2 to check it again.'}
         return result
 
     def retry_service(self, sid):
@@ -2539,8 +2693,10 @@ class Service:
             self.svc.update(paused=True, paused_by=who)
         if q.get('service'):
             self.retry_service(q['service'])
-        if q.get('quarantine') and (a.get('lift_quarantine') or action == LIFT):
-            (self.svc.get('quarantined') or {}).pop(q['quarantine'], None)
+        if q.get('quarantine') and (a.get('lift_quarantine') or action in (ACCEPT, LIFT)):
+            holds = self.svc.get('quarantined') or {}
+            if holds.get(q['quarantine'], {}).get('question', q['id']) == q['id']:
+                holds.pop(q['quarantine'], None)
         if q.get('storage') and self.storage.ready:
             self.storage.record_decision(q, parse_choice(a['text']), who)
         resumed = []
@@ -2819,34 +2975,82 @@ class Service:
             self.mode_notes()
         return {'ok': True, 'message': f"revision {self.svc['plan']['rev']}", 'warnings': warnings}
 
-    def cmd_integration_accept(self, who, a):
+    def cmd_integration_accept(self, who, a, *, question=None):
         if any(self.task(tid)['repository'] == a['repo'] for tid in self._process_holds):
             return {'ok': False, 'error': 'Earlier processes of this repository may still be running'}
         lk = self.pipeline.clone_lock(self.pipeline.integration_dir(a['repo'], a['branch']))
         if not lk.acquire(blocking=False):
+            if question:
+                return {'ok': True, 'deferred': True}
             return {'ok': False, 'error': 'the integration clone is in use by a running step: try again'}
         try:
-            return self._integration_accept(who, a)
+            return self._integration_accept(who, a, question)
         finally:
             lk.release()
 
-    def _integration_accept(self, who, a):
+    @staticmethod
+    def _accepted_text(version):
+        return f'The present content of the branch was accepted ({version[:12]}).'
+
+    def _pin_earlier_version(self, q, hold, g, d, branch, online):
+        """Recover the version in an rc2 question before a fetch can change the local reference."""
+        reason = hold.get('reason', '')
+        shown = re.search(r'local ([0-9a-f]{12}), remote ([0-9a-f]{12}|-)\)$', reason)
+        if not shown or not (q.get('technical') or q)['problem'].endswith(reason):
+            return False
+        previous = self._branch_version(g, d, branch, online)
+        if not previous or not previous.startswith(shown.group(2 if online else 1)):
+            return False
+        q.update(branch=branch, sha=previous)
+        self.questions.save()
+        return True
+
+    def _integration_accept(self, who, a, q=None):
         rid, branch = a['repo'], a['branch']
-        d, rec = self.pipeline.ensure_integration(rid, branch) if self.pipeline.integration_dir(rid, branch).exists() else (None, None)
-        if d is None:
+        hold = self.quarantined(rid, branch)
+        if q and (q['status'] != OPEN or q.get('quarantine') != f'{rid}:{branch}'
+                  or not hold or hold.get('question', q['id']) != q['id']):
+            return {'ok': False, 'error': 'This question no longer matches the branch.'}
+        if not self.pipeline.integration_dir(rid, branch).exists():
             return {'ok': False, 'error': 'the integration clone is missing'}
+        d, rec = self.pipeline.ensure_integration(rid, branch)
         g = self.pipeline.git('_integration')
-        g.fetch(d)
-        remote = g.remote_ref(d, branch)
-        if remote is None or not g.ancestor(d, rec['head'], remote):
-            return {'ok': False, 'error': 'the remote version does not descend from the recorded one: a person must reconcile them'}
-        g.run(d, 'merge', '--ff-only', remote)
+        online = self.config.repo(rid).get('push', True)
+        if q:
+            if not q.get('sha') and 'head' not in hold and not self._pin_earlier_version(q, hold, g, d, branch, online):
+                return {'ok': False, 'error': 'The earlier version could not be verified.'}
+            expected = q.get('sha')
+            if not expected or expected != hold.get('head', expected):
+                return {'ok': False, 'error': 'The version in the question could not be verified.'}
+            answer = {'question': q['id'], 'text': self._accepted_text(expected), 'action': ACCEPT}
+            # A crash can leave the signed request in the inbox between these two saves.
+            if (rec.get('accepted_question'), rec.get('accepted_by'), rec['head']) == (q['id'], who, expected):
+                return self._record_answer(who, answer)
+        version = self._branch_version(g, d, branch, online, fetch=True)
+        if q and version != expected:
+            return {'ok': False, 'error': 'The branch no longer matches the version in the question.'}
         old = rec['head']
-        rec.update(head=remote, accepted_by=who, accepted_at=iso(self.clock.now()))
+        if not version or not g.ancestor(d, old, version):
+            return {'ok': False, 'error': 'The branch version does not descend from the recorded one.'}
+        if online:
+            g.run(d, 'merge', '--ff-only', version)
+            if self._branch_version(g, d, branch, online, fetch=True) != version:
+                return {'ok': False, 'error': 'The online branch changed while the version was being checked.'}
+        g.require_branch(d, branch)
+        if g.sha(d) != version:
+            return {'ok': False, 'error': 'The branch changed while the version was being checked.'}
+        rec.update(head=version, accepted_by=who, accepted_at=iso(self.clock.now()))
+        if q:
+            rec['accepted_question'] = q['id']
+        else:
+            rec.pop('accepted_question', None)
         self.store.save_integration(rid, branch, rec)
+        self.log.info('INTEGRATOR', f'{branch}: new version {version[:12]} accepted by {who} (it was {old[:12]})', event='integration_accept')
+        if q:
+            # Replay only the acknowledgement. It must never fetch and accept another version.
+            return self._record_answer(who, answer)
         (self.svc.get('quarantined') or {}).pop(f'{rid}:{branch}', None)
         for q in self.questions.items(OPEN):
             if q.get('quarantine') == f'{rid}:{branch}':
-                self.questions.answer(q['id'], who, f'The present content of the branch was accepted ({remote[:12]}).')
-        self.log.info('INTEGRATOR', f'{branch}: new version {remote[:12]} accepted by {who} (it was {old[:12]})', event='integration_accept')
+                self.questions.answer(q['id'], who, self._accepted_text(version))
         return {'ok': True}

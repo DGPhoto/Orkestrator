@@ -55,7 +55,7 @@ UPDATE_SETTINGS = 'supervisor.json'              # automatic updates: settings (
 UPDATE_FOLDER = 'updates'                        # automatic updates: downloaded versions and records
 # Made by the automatic updates in UPDATE_FOLDER: the only names that a removal deletes there.
 UPDATE_RECORDS = re.compile(r'(current|update-state)\.json(\.damaged-\d+|\.\d+\.tmp)?|(update|switch|uses)\.lock')
-UPDATE_ENGINES = re.compile(r'\d+\.\d+\.\d+(-rc\d+)?-[0-9a-f]{40,64}|\.(stage|trash)-.*')
+UPDATE_ENGINES = re.compile(r'\d+\.\d+\.\d+(-rc\d+(\.\d+)?)?-[0-9a-f]{40,64}|\.(stage|trash)-.*')
 # What the installation copies into the engine folder. Anything else there is left alone.
 ENGINE_ITEMS = ('orchestrator', 'supervisor_runtime', 'schemas', 'launchers', 'examples', 'docs',
                 'README.md', 'CHANGELOG.md', 'LICENSE', 'install.py', 'install.cmd', 'install.command')

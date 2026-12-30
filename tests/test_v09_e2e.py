@@ -216,9 +216,9 @@ class FromInstallationToAFinishedTask(V07Case):
 
     def test_install_project_task_stop(self):
         self.install_this_repository()
-        self.assertIn('Orkestrator 4.0.0-rc2 installation', self.text)
-        self.assertEqual(self.manifest()['version'], '4.0.0-rc2')
-        self.assertIn('Orkestrator 4.0.0-rc2 (Python', self.python('-m', 'orchestrator', 'ork', 'version'))
+        self.assertIn('Orkestrator 4.0.0-rc2.1 installation', self.text)
+        self.assertEqual(self.manifest()['version'], '4.0.0-rc2.1')
+        self.assertIn('Orkestrator 4.0.0-rc2.1 (Python', self.python('-m', 'orchestrator', 'ork', 'version'))
 
         seen = self.work()
         # The installed copy worked, not the one of this repository.

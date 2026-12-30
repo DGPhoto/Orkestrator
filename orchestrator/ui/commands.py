@@ -632,11 +632,25 @@ def installed_mode_problem(instance):
 
 
 def tasks_to_approve(instance):
-    """How many tasks plan.json holds while no plan is installed yet (0 for a new project), else None:
-    a plan is installed, or plan.json is missing or cannot be used (``plan_problem`` explains that)."""
+    """Task count for the first start, including a queued plan for an empty project."""
     if _read(instance / 'state' / 'service.json', {}).get('plan') or plan_problem(instance):
         return None
     tasks = _read(instance / 'plan.json', {}).get('tasks')
+    if not tasks:
+        from ..cli import signed_requests
+        from ..core.plan import validate_plan
+        queued = False
+        for _, req in signed_requests(instance, ('plan-apply',)):
+            queued = True
+            try:
+                plan = req['args']['plan']
+                errors, _ = validate_plan(plan)
+            except STRUCTURE_ERRORS:
+                continue
+            if not errors:
+                return len(plan['tasks'])
+        if queued:
+            return None  # Let the engine explain the refusal instead of suggesting a new task.
     return len(tasks) if isinstance(tasks, list) else None
 
 
@@ -659,6 +673,8 @@ def plan_errors(errors):
 # Italian ones were written before 4.0 and can still be in the logs (V40).
 # Any other reason is shown only if it is clearly English; else the message points to the technical log (V38).
 START_REFUSALS = (
+    ('The queued plan could not be installed', 'The plan is still queued. Check the plan and your permissions. '
+     'Send a corrected plan with plan apply, then run ork start again.'),
     *((start, f'{PLAN_FILE} has problems. Correct it, then start again.')
       for start in ('The plan is not valid', 'Piano non valido')),
     *((start, 'The saved copy of the approved plan does not match. Do not delete the state '
@@ -1696,7 +1712,8 @@ Work done outside Orkestrator, by people or other tools (docs/V4-V52.md):
                       (--show: show the versions already taken and the last review)
 How the whole project is going (docs/V4-V13.md):
   ork progress        Every task, the questions and the limits on one screen, with the time still needed
-                      (--watch: keep it updated, for a second window; --interval N: every N seconds)
+                      (--watch: keep it updated, for a second window;
+                      --interval N: every N seconds, without it: every 30 seconds)
   ork start --progress-window
                       Open that view in a new window when the work starts
   ork report          Save a report of the plan, point by point (--format md|html, --out FILE, --open)
@@ -1754,7 +1771,7 @@ EXAMPLES = {
     'settings': 'ork settings --autonomy balanced --authors 2 --validation "python -m pytest"',
     'history': 'ork history --last 3 --grep approved', 'email': 'ork email test',
     'projects': 'ork projects --remove my-app',
-    'progress': 'ork progress --watch --interval 10', 'report': 'ork report --format html --open',
+    'progress': 'ork progress --watch', 'report': 'ork report --format html --open',
     'agents': 'ork agents set --author claude --reviewer codex', 'review': 'ork review again T1 --with claude',
 }
 
@@ -2000,7 +2017,7 @@ def parser():
     every(add('status'), 'show every project in one line')
     sp = add('progress')
     sp.add_argument('--watch', action='store_true', help='keep it updated until Ctrl+C, for example in a second window')
-    sp.add_argument('--interval', type=int, metavar='N', help='with --watch: update every N seconds (without it: 5)')
+    sp.add_argument('--interval', type=int, metavar='N', help='with --watch: update every N seconds (without it: 30)')
     every(sp, 'every project, one after the other')
     sp = add('report')
     sp.add_argument('--format', choices=('md', 'html'),
