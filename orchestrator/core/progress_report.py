@@ -26,7 +26,9 @@ from pathlib import Path
 
 from .history import _safe_text as hide_secrets    # the common filter: names, headers, addresses, known tokens
 from .plan import AUTONOMY_LEVELS, autonomy_role, priority_rank, task_approvals
+from .quota_policy import HOLD, WAIT, format_reset
 from .quota_watch import state_lines, waiting_until
+from .services import WAITING as SERVICE_WAITS
 from .state import TASK_STATES
 from .telemetry import epoch as _epoch, measure
 
@@ -43,15 +45,18 @@ MAX_ETA_SECONDS = 3650 * DAY      # a longer estimate says nothing
 WRITING, TESTING, REVIEWING, MERGING = 'writing code', 'running tests', 'being reviewed', 'merging'
 WAITING_YOU, BLOCKED, NOT_STARTED, DONE = 'waiting for your answer', 'blocked', 'not started', 'done'
 WAITING_AI, WAITING_TASKS, UNKNOWN = 'waiting for the AI service', 'waiting for other tasks', 'unknown'
+WAITING_TURN = 'waiting for its turn'       # another task, a free slot, more budget: never an AI service (F16)
 STEP_PHASE = {'develop': WRITING, 'publish': TESTING, 'review': REVIEWING, 'integrate': MERGING}
 STATUS_PHASE = {'DEVELOPING': WRITING, 'FIXING': WRITING, 'VALIDATING': TESTING, 'REVIEWING': REVIEWING,
                 'INTEGRATING': MERGING, 'BLOCKED_TECHNICAL': BLOCKED, 'SUSPENDED': BLOCKED,
-                'BLOCKED_DEPENDENCY': WAITING_TASKS, 'WAITING_SERVICE': WAITING_AI, 'WAITING_BUDGET': WAITING_AI}
+                'BLOCKED_DEPENDENCY': WAITING_TASKS, 'WAITING_SERVICE': WAITING_AI, 'WAITING_BUDGET': WAITING_TURN}
 ACTIVE = (WRITING, TESTING, REVIEWING, MERGING)
+# Order of the lines of the tasks (F16); inside each group, the order in which the engine picks them.
+GROUPS = ('active', 'waiting', 'not started', 'done')
 # Level of each phase, for colours (same names as the activity log)
 PHASE_LEVEL = {DONE: 'OK', WAITING_YOU: 'QUESTION', BLOCKED: 'ERROR', UNKNOWN: 'ERROR', WAITING_AI: 'WARN',
                WRITING: 'INFO', TESTING: 'INFO', REVIEWING: 'INFO', MERGING: 'INFO', WAITING_TASKS: 'INFO',
-               NOT_STARTED: 'INFO'}
+               WAITING_TURN: 'INFO', NOT_STARTED: 'INFO'}
 
 VERDICT_TEXT = {'APPROVED': 'approved', 'CHANGES_REQUIRED': 'changes requested',
                 'VERIFICATION_PENDING': 'approved, final checks pending', 'STOP': 'asked to stop the work'}
@@ -143,6 +148,29 @@ class _Reader:
             except OSError:
                 continue
         return None
+
+    def stops(self, now, alive, beat, started):
+        """Times without a running engine, for the estimate: [(from, to)]. The log is read backwards, only as far as
+        the estimate looks, so that a refreshing view stays quick."""
+        rows, found = [], []
+        for f in reversed(self.log_files()):
+            part = []
+            try:
+                with open(f, encoding='utf-8', errors='replace') as fh:
+                    for line in fh:
+                        try:
+                            r = json.loads(line)
+                        except (ValueError, RecursionError):
+                            continue        # a damaged line is reported by the readers of the whole log
+                        if isinstance(r, dict) and _epoch(r.get('ts')) is not None:
+                            part.append(r)
+            except OSError:
+                continue
+            rows = part + rows
+            found = _stops(rows, now, alive, beat, started)
+            if rows and _running_age(_epoch(rows[0]['ts']), now, found) >= DAY:
+                break
+        return found
 
     def events(self):
         """Event records of the log (archives first), skipping damaged lines."""
@@ -522,6 +550,115 @@ def _phase(state, open_questions, pending_stages, deps_done):
     return STEP_PHASE.get(_word(state.get('step')), NOT_STARTED)
 
 
+# What the engine says of an assistant that cannot start a step (``Service._agent_hold`` and ``quota_hold``).
+_AI_HOLD = re.compile(r'waits: (\S+) ((?:has reached|is close to|is not available|needs your attention).*)', re.DOTALL)
+_AI_STATUS = {'WAITING_QUOTA': 'has reached its usage limit',
+              'REQUIRES_HUMAN': 'needs your attention, see the open questions'}
+
+
+def _engine_waits(svc):
+    """{task: 'waits ...'}: what the scheduler decided at its last turn, the reasons of ``orkx status``."""
+    out = {}
+    for line in _list(svc.get('waiting_tasks')):
+        tid, found, why = line.partition(' waits') if isinstance(line, str) else ('', '', '')
+        if found:
+            out[tid] = 'waits' + why
+    return out
+
+
+def _wait_text(message):
+    """'waits for F02: both change a.py' -> 'waits for F02 (both change a.py)'; '(limit: 2)' -> '(2 in use)'."""
+    text = re.sub(r'\(limit: (\d+)\)$', r'(\1 in use)', message)
+    parts = [re.fullmatch(r'for ([^:]+): (.+)', x, re.DOTALL) for x in text.removeprefix('waits ').split('; and ')]
+    return 'waits for ' + ' and '.join(f'{m[1]} ({m[2]})' for m in parts) if all(parts) else text
+
+
+def _limited(service, now):
+    """This service cannot be used now. As for the engine (``Services.usable``), a wait whose time has passed is over."""
+    if not isinstance(service, dict) or service.get('status') in (None, 'AVAILABLE'):
+        return False
+    until = _epoch(service.get('next_attempt'))
+    return not (service['status'] in SERVICE_WAITS and until is not None and until <= now)
+
+
+def _left(until, now):
+    return f'{duration_text(until - now)} left' if until is not None and until > now else None
+
+
+def _quota_holds(svc, now):
+    """{agent: time} for the limits of the project that keep an assistant from starting (V15)."""
+    quota = svc.get('quota') if isinstance(svc.get('quota'), dict) else {}
+    roles = quota.get('roles') if isinstance(quota.get('roles'), dict) else {}
+    out = {}
+    for r in roles.values():
+        until = _epoch(r.get('until')) if isinstance(r, dict) else None
+        if until is not None and until > now and r.get('action') in (HOLD, WAIT) and isinstance(r.get('agent'), str):
+            out[r['agent']] = until
+    return out
+
+
+def _wait(phase, s, message, services, svc, now):
+    """(phase, words) of a task without a running step; words None: those of the phase. ``message``: the reason given
+    by the engine, if it is running and holds the task."""
+    delay = s.get('development_wait') if isinstance(s.get('development_wait'), dict) else {}
+    delays = {delay['agent']: _epoch(delay.get('next_attempt'))} if isinstance(delay.get('agent'), str) else {}
+    holds = _quota_holds(svc, now)
+
+    def assistant(agent, why):
+        service = services.get(agent)
+        until = _epoch(service.get('next_attempt')) if _limited(service, now) else holds.get(agent) or delays.get(agent)
+        left = _left(until, now)
+        return WAITING_AI, f'{WAITING_AI}: {agent} {why}' + (f' ({left})' if left else '')
+    if message:
+        ai = _AI_HOLD.fullmatch(message)
+        if not ai:
+            return WAITING_TURN, _wait_text(message)
+        # The time of the next attempt is in UTC there: the time left says the same to every reader.
+        return assistant(ai[1], re.sub(r'; next attempt at \S+$', '', ai[2]))
+    reason = _word(s.get('waiting_reason')) or ''
+    if phase == WAITING_TURN:
+        return phase, 'waits for more budget' + (f' ({reason})' if reason else '')
+    if phase != WAITING_AI:
+        return phase, None
+    # Without a decision of the engine (stopped, paused) the saved reason counts only while it is still true.
+    for sid, service in services.items():
+        if _limited(service, now) and (reason.startswith((f'{sid} ', f'{sid}:'))
+                                       or s.get('id') in _list(service.get('tasks'))):
+            if sid.startswith('network:'):
+                return WAITING_TURN, f'waits: the repository {sid[8:]} cannot be reached'
+            return assistant(sid, _AI_STATUS.get(_word(service.get('status')), 'is not available'))
+    for agents, why in ((holds, 'has reached the usage limit set for this project'),
+                        (delays, 'is close to its usage limit')):
+        for agent, until in agents.items():
+            if until is not None and until > now and reason.startswith((f'{agent} ', f'{agent}:')):
+                return assistant(agent, why)
+    return (WAITING_TURN, 'ready to continue') if s.get('started') else (NOT_STARTED, None)
+
+
+def _group(phase, started):
+    if phase == DONE:
+        return 'done'
+    if phase in ACTIVE:
+        return 'active'
+    return 'not started' if phase == NOT_STARTED or (phase == WAITING_TASKS and not started) else 'waiting'
+
+
+def _state_words(phase, words, s, missing, working, fix_rounds, now, tz):
+    """The state of a task as one reads it without colours (F16)."""
+    if words:
+        return words
+    if phase == DONE:
+        at, today = local_time(s.get('done_at'), tz), local_time(now, tz)
+        return f'{DONE} {at[11:16] if today and at[:10] == today[:10] else at[:16]}' if at else DONE
+    if phase == WAITING_TASKS and missing:
+        names = ', '.join(missing)
+        return f'waits for {names} (to be done first)' if s.get('started') else f'{NOT_STARTED} (needs {names} first)'
+    if phase in ACTIVE:
+        return (phase + (f' (correction round {fix_rounds})' if fix_rounds else '')
+                + ('' if working else ', once the work continues'))
+    return phase
+
+
 def _verdict(value, clean):
     return VERDICT_TEXT.get(value) or clean(value, 80, one_line=True).replace('_', ' ').lower()
 
@@ -614,21 +751,92 @@ def progress_bar(done, total, width=BAR_WIDTH):
     return f"[{'#' * full}{'.' * (width - full)}]  {percent}%  {done}/{total} tasks"
 
 
-def eta_seconds(done_times, remaining, now, start=None, paused_until=None):
+QUIET_AFTER_WAIT = {'service_wait', 'status', 'notify'}    # what the engine writes when it begins to wait for a service
+LATE_SECONDS = 600        # an engine that is alive tries a service again within seconds of the time it gave
+
+
+def _stops(events, now, alive, beat, started):
+    """[(from, to)] in which the project was not running, from the log of the engine (F16).
+
+    After an orderly stop: from ``stopped`` to the next start. After a crash or a power-off: from the last sign of life
+    of that process (its last event or, if nothing started since, the heartbeat ``beat``). A computer asleep leaves no
+    event: it is recognised when a wait for a service, with no step running, ended much later than the time given for
+    it. ``alive``: the engine runs now, since ``started``."""
+    out, steps = [], set()
+    last = down = pid = wait = None
+
+    def closed(end):
+        if down is not None and end > down:
+            out.append((down, end))
+    for r in events:
+        ts, ev, who, tid = _epoch(r.get('ts')), _word(r.get('event')), r.get('pid'), _word(r.get('task'))
+        if ts is None or ts > now:
+            continue
+        if ev in ENGINE_START_EVENTS:
+            down = last if down is None else down
+            if ev == 'start':
+                closed(ts)
+                down = None
+            last, pid, wait = ts, who, None
+            steps.clear()
+            continue
+        if ev != 'step_start' and (down is not None or (pid is not None and who != pid)):
+            continue                        # written by a command, not by the engine
+        if down is not None:                # the start is missing from the log
+            closed(ts)
+            down = None
+        if ev == 'step_start':
+            pid = who
+        if wait is not None and not steps and ts > wait + LATE_SECONDS:
+            out.append((wait, ts))
+            wait = None
+        if ev == 'service_wait':
+            data = r.get('data') if isinstance(r.get('data'), dict) else {}
+            until = _epoch(data.get('next_attempt'))
+            wait = None if until is None else max(until, wait or until)
+        elif ev not in QUIET_AFTER_WAIT:
+            wait = None
+        if ev == 'step_start':
+            steps.add(tid)
+        elif ev in STEP_END_EVENTS:
+            steps.discard(tid)
+        last = ts
+        if ev == 'stopped':
+            down, wait = ts, None
+            steps.clear()
+    if alive:
+        if started is not None and started <= now:
+            closed(started)                 # the start is missing from the log
+    else:
+        signs = [t for t in (last, beat) if t is not None and t <= now]
+        if down is None and signs:
+            down = max(signs)
+        closed(now)
+    return out
+
+
+def _running_age(t, now, stops):
+    """Seconds between ``t`` and now in which the project was running."""
+    return now - t - sum(max(0.0, min(end, now) - max(begin, t)) for begin, end in stops)
+
+
+def eta_seconds(done_times, remaining, now, start=None, paused_until=None, stops=()):
     """Seconds until the end of the plan, or None if there is nothing to estimate them from.
 
-    The pace is the real one: tasks finished in the last 24 hours, or since ``start`` if the work began later. The
-    pauses for a subscription limit inside that time slow it down, as the next ones will do. ``paused_until``: the
-    work waits for a limit now; it starts again only then."""
-    begin = now - DAY
+    The pace is the real one: tasks finished in the last 24 hours of running time, or since ``start`` if the work began
+    later. The time in ``stops`` ([(from, to)], the project was not running) is left out, so a night with the engine off
+    changes nothing (F16). The pauses for a subscription limit stay in and slow the pace down, as the next ones will do.
+    ``paused_until``: the work waits for a limit now; it starts again only then."""
+    ages = [_running_age(t, now, stops) for t in done_times if t <= now]
+    span = DAY
     if start is not None:
-        begin = max(begin, start)
-    elif not any(t <= begin for t in done_times):
+        span = min(span, _running_age(start, now, stops))
+    elif not any(age >= DAY for age in ages):
         return None                     # the work is recent, and when it began is not known
-    recent = sum(begin <= t <= now for t in done_times)
-    if not recent or now - begin < 60:
+    recent = sum(age <= span for age in ages)
+    if not recent or span < 60:
         return None
-    seconds = remaining * (now - begin) / recent + max(0.0, (paused_until or now) - now)
+    seconds = remaining * span / recent + max(0.0, (paused_until or now) - now)
     return seconds if seconds <= MAX_ETA_SECONDS else None
 
 
@@ -748,7 +956,9 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
 
     done_ids = {tid for tid, s in states.items() if isinstance(s, dict) and s.get('status') == 'DONE'}
     out_tasks = []
-    for index, t in enumerate(tasks):
+    alive = engine['state'] in ('running', 'paused')
+    waits = _engine_waits(svc) if engine['state'] == 'running' else {}      # left by an engine that ended: not true now
+    for t in tasks:
         tid = t['id']
         s = states.get(tid)
         known = s is not None
@@ -759,6 +969,9 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         deps = [d for d in _list(t.get('depends_on')) if isinstance(d, str)]
         ready = 'depends_on' not in broken[tid] and all(d in done_ids for d in deps)
         phase = _phase(s, t_open, stages, ready) if known else UNKNOWN
+        words, has_job = None, isinstance(s.get('job'), dict)
+        if not has_job and phase not in (DONE, WAITING_YOU, BLOCKED, UNKNOWN):
+            phase, words = _wait(phase, s, waits.get(tid), services, svc, now)
         verdict = s.get('verdict') if isinstance(s.get('verdict'), str) else None
         gate = _gate_text(r, s) if verdict or s.get('gate_file') else None
         second = s.get('second_review') if isinstance(s.get('second_review'), dict) else {}
@@ -767,6 +980,9 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         blocked = s.get('blocked') if isinstance(s.get('blocked'), dict) else {}
         counters = s.get('counters') if isinstance(s.get('counters'), dict) else {}
         fix_rounds = counters.get('fix_rounds')
+        fix_rounds = fix_rounds if isinstance(fix_rounds, int) and not isinstance(fix_rounds, bool) else 0
+        # A paused engine finishes the steps already begun, and begins no other.
+        working = engine['state'] == 'running' or (engine['state'] == 'paused' and has_job)
         files = None
         head = s.get('integrated_sha') or s.get('candidate') or s.get('expected_head')
         if isinstance(s.get('changed_files'), list):
@@ -792,6 +1008,9 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
             'title': clean(t.get('title') or '', 200, one_line=True),
             'objective': clean(t.get('objective') or t.get('description') or '', one_line=True),
             'phase': phase,
+            'state': clean(_state_words(phase, words, s, [d for d in deps if d not in done_ids], working, fix_rounds,
+                                        now, tz), 300, one_line=True),
+            'group': _group(phase, bool(s.get('started'))),
             'level': PHASE_LEVEL.get(phase, 'INFO'),
             'priority': clean(t.get('priority') or '', 20, one_line=True),
             'criteria': [clean(c, 300, one_line=True) for c in _list(t.get('acceptance_criteria')) if str(c).strip()],
@@ -800,7 +1019,7 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
             'finished': local_time(s.get('done_at'), tz) if phase == DONE else None,
             'time_worked': _time_worked(worked.get(tid), tid in partial),
             'time_partial': tid in partial,
-            'fix_rounds': fix_rounds if isinstance(fix_rounds, int) and not isinstance(fix_rounds, bool) else 0,
+            'fix_rounds': fix_rounds,
             'checks': _checks(s, clean),
             'review': None if not verdict else {
                 'verdict': _verdict(verdict, clean),
@@ -826,11 +1045,13 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         counts[t['phase']] = counts.get(t['phase'], 0) + 1
     total = len(out_tasks)
     done = counts.get(DONE, 0)
+    begun = sum(t['phase'] == WAITING_TURN and bool((states[raw['id']] or {}).get('started'))
+                for raw, t in zip(tasks, out_tasks))        # held between two steps
     progress = {'total': total, 'done': done, 'percent': percent_done(done, total),
-                'in_progress': sum(counts.get(p, 0) for p in ACTIVE),
+                'in_progress': sum(counts.get(p, 0) for p in ACTIVE) + begun,
                 'waiting_for_you': counts.get(WAITING_YOU, 0),
                 'blocked': counts.get(BLOCKED, 0) + counts.get(UNKNOWN, 0),
-                'not_started': counts.get(NOT_STARTED, 0) + counts.get(WAITING_TASKS, 0) + counts.get(WAITING_AI, 0),
+                'not_started': sum(counts.get(p, 0) for p in (NOT_STARTED, WAITING_TASKS, WAITING_AI, WAITING_TURN)) - begun,
                 'revision': rev if isinstance(rev, int) and not isinstance(rev, bool) else None}
 
     titles = {t['id']: t.get('title') or '' for t in tasks}
@@ -850,20 +1071,28 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
             status = 'UNKNOWN'   # damaged: shown as not available
         when = sv.get('next_attempt') if sv.get('next_attempt') is not None else sv.get('until')
         name = f'online copy of the project "{sid[8:]}"' if sid.startswith('network:') else sid
+        limited = _limited({**sv, 'status': status}, now)
         quotas.append({'service': clean(name, 80, one_line=True),
-                       'state': 'available' if status in (None, 'AVAILABLE') else SERVICE_TEXT.get(status, 'not available'),
-                       'renews': None if status in (None, 'AVAILABLE') else local_time(when, tz),
-                       'level': 'OK' if status in (None, 'AVAILABLE') else 'ERROR' if status == 'REQUIRES_HUMAN' else 'WARN'})
+                       'state': SERVICE_TEXT.get(status, 'not available') if limited else 'available',
+                       'renews': local_time(when, tz) if limited else None,
+                       'left': _left(_epoch(when), now) if limited else None,
+                       'level': 'OK' if not limited else 'ERROR' if status == 'REQUIRES_HUMAN' else 'WARN'})
 
     quotas += [{'service': clean(label, 80, one_line=True), 'state': clean(text, 300, one_line=True), 'renews': None,
-                'level': level} for label, text, level in state_lines(svc.get('quota') or {}, now, tz)]      # V15
+                'left': _reset_left(svc.get('quota'), text, now, tz), 'level': level}
+               for label, text, level in state_lines(svc.get('quota') or {}, now, tz)]      # V15
 
     order = sorted(range(len(tasks)), key=lambda i: _priority_key(plan, tasks[i]))
+    started_ids = {out['id'] for t, out in zip(tasks, out_tasks) if (states[t['id']] or {}).get('started')}
     next_up = [{'id': out_tasks[i]['id'], 'title': out_tasks[i]['title']} for i in order
-               if out_tasks[i]['phase'] == NOT_STARTED][:NEXT_UP]
+               if out_tasks[i]['phase'] == NOT_STARTED
+               or (out_tasks[i]['phase'] == WAITING_TURN and out_tasks[i]['id'] not in started_ids)][:NEXT_UP]
 
     meta_project = project.get('project') if isinstance(project.get('project'), dict) else {}
     name = (meta_project.get('name') or meta_project.get('id') or svc.get('project_name') or root.name)
+    # The model keeps the order of the plan; what is shown follows ``place``: by state, then by priority (F16).
+    for place, i in enumerate(sorted(order, key=lambda i: GROUPS.index(out_tasks[i]['group']))):
+        out_tasks[i]['place'] = place
     model = {'schema': SCHEMA, 'project': clean(name, 120, one_line=True), 'folder': clean(str(root), 400, one_line=True),
              'generated': local_time(now, tz), 'engine': engine,
              'progress': progress, 'tasks': out_tasks,
@@ -880,12 +1109,14 @@ def collect(instance, clock, tz=None, *, engine_state=None, changed_files=defaul
         timing['project_cost_usd'] = cost if type(cost) in (float, int) and 0 <= cost <= sys.float_info.max else None
         model['telemetry'] = timing
     if summary:
-        model['summary'] = _summary(model, states, svc, services, now, r, worked if times else None, partial,
+        beat, started = _beat(heartbeat), _epoch(svc.get('started'))
+        stops = _stops(events, now, alive, beat, started) if times else r.stops(now, alive, beat, started)
+        model['summary'] = _summary(model, states, svc, services, now, r, worked if times else None, partial, stops,
                                     lambda seconds, working: eta_text(seconds, now, tz, date_format, working))
     return model
 
 
-def _summary(model, states, svc, services, now, reader, worked, partial, eta):
+def _summary(model, states, svc, services, now, reader, worked, partial, stops, eta):
     """The top of a report: bar, estimate and a few lines (percentage, times, limits, questions)."""
     g = model['progress']
     known = [s for s in states.values() if isinstance(s, dict)]
@@ -903,7 +1134,7 @@ def _summary(model, states, svc, services, now, reader, worked, partial, eta):
             whens += waiting_until(svc.get('quota'), now)
             until = min((w for w in whens if w is not None), default=None)
         estimate = eta(eta_seconds(ended, g['total'] - g['done'], now, min([*signs, *ended], default=None) if signs else None,
-                                   until), model['engine']['state'] in ('running', 'starting'))
+                                   until, stops), model['engine']['state'] in ('running', 'starting'))
     lines = []
     if worked is not None:
         # Only the tasks of the plan: the log can also name tasks that were removed from it.
@@ -917,8 +1148,19 @@ def _summary(model, states, svc, services, now, reader, worked, partial, eta):
     return {'bar': progress_bar(g['done'], g['total']), 'eta': estimate, 'lines': lines}
 
 
-def _quota_text(q):
-    return f"{q['service']}: {q['state']}" + (f", available again at {q['renews']}" if q['renews'] else '')
+def _reset_left(record, text, now, tz):
+    """Time left until the reset named in a sentence of ``state_lines``, or None."""
+    try:
+        times = [r['until'] for r in (record.get('roles') or {}).values()]
+        times += [w['resets_at'] for p in (record.get('pools') or {}).values() for w in p['windows'].values()]
+        return next((_left(t, now) for t in sorted(times) if t > now and format_reset(t, now, tz) in text), None)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _quota_text(q, escape=str):
+    return (f"{escape(q['service'])}: {escape(q['state'])}"
+            + (f", available again at {escape(q['renews'])}" if q['renews'] else '') + (f" ({q['left']})" if q['left'] else ''))
 
 
 def collect_all(instances, clock, tz=None, **options):
@@ -945,6 +1187,10 @@ def _home():
         return Path.home()
     except (RuntimeError, KeyError, OSError):
         return None
+
+
+def _in_order(project):
+    return sorted(project['tasks'], key=lambda t: t['place'])
 
 
 def _projects(model):
@@ -1060,8 +1306,9 @@ def render_terminal(model, color=None, stream=None, env=None):
         if p['tasks']:
             out.append('')
             out.append('Tasks:')
-        for t in p['tasks']:
-            out.append(paint(f"  [{t['phase']}] {t['id']} {t['title']}", t['level']))
+        for t in _in_order(p):
+            out.append(paint(f"  [{t['state']}] {t['id']} {t['title']}" + (f" ({t['priority']})" if t['priority'] else ''),
+                             t['level']))
             if t['objective']:
                 out.append(f"     Goal: {t['objective']}")
             when = []
@@ -1089,7 +1336,7 @@ def render_terminal(model, color=None, stream=None, env=None):
             out.append('')
             out.append('AI services:')
             for q in p['quotas']:
-                out.append(paint(f"  {q['service']}: {q['state']}" + (f", available again at {q['renews']}" if q['renews'] else ''), q['level']))
+                out.append(paint(f'  {_quota_text(q)}', q['level']))
         if p['next_up']:
             out.append('')
             out.append('Next up: ' + ', '.join(f"{t['id']} {t['title']}" for t in p['next_up']))
@@ -1120,22 +1367,37 @@ def _cut(text, width):
     return (out.rstrip() + '...')[:width]
 
 
-def _screen_task(t):
-    """(line, colour) of one task."""
-    level = ('ACTIVE' if t['phase'] in ACTIVE else 'LATER' if t['phase'] in (NOT_STARTED, WAITING_TASKS) else t['level'])
-    text = f"  {t['id']}  {t['title']}: {t['phase']}"
-    if t['phase'] == DONE and t['finished']:
-        text += f" ({t['finished']})"
-    elif t['phase'] in (BLOCKED, UNKNOWN) and t['blocked_reason']:
-        text += f" - {t['blocked_reason']}"
-    elif t['fix_rounds'] and t['phase'] in ACTIVE:
-        text += f" (correction round {t['fix_rounds']})"
+def _columns(text):
+    return sum(map(_width, text))
+
+
+def _pad(text, width):
+    return text + ' ' * (width - _columns(text))
+
+
+TITLE_MIN = 8       # columns: a shorter piece of a title says nothing
+
+
+def _screen_task(t, ids, priorities, width=None):
+    """(line, colour) of one task: 'F03  P1  Title: waits for F02 (both change a.py)'. ``ids`` and ``priorities``: width
+    of the first two columns. In a narrow window the title is shortened, or left out, before the state (F16)."""
+    level = 'ACTIVE' if t['group'] == 'active' else 'LATER' if t['group'] == 'not started' else t['level']
+    start = f"  {_pad(t['id'], ids)}  " + (f"{_pad(t['priority'] or '-', priorities)}  " if priorities else '')
+    state, title = t['state'], t['title']
+    if t['phase'] in (BLOCKED, UNKNOWN) and t['blocked_reason']:
+        state += f" - {t['blocked_reason']}"
     notes = [x['note'] for x in t.get('other_reviews', []) if x['note']]
-    return text + (f" - {', '.join(notes)}" if notes else ''), level
+    state += f" - {', '.join(notes)}" if notes else ''
+    if width and title:
+        # Only what follows the state (why it is blocked, notes) can give way to the title.
+        needed = min(_columns(state), max(_columns(t['state']), width // 2))
+        room = width - _columns(start) - len(': ') - needed
+        title = _cut(title, room) if room >= TITLE_MIN else ''
+    return start + (f'{title}: ' if title else '') + state, level
 
 
-def _screen_project(p, group):
-    """Lines (text, colour) of one project. ``group``: phases whose tasks share one line, to save room."""
+def _screen_project(p, group, width=None):
+    """Lines (text, colour) of one project. ``group``: groups whose tasks share one line, to save room."""
     e, w, lines = p['engine'], p['waiting'], [(f"Project: {p['project']}", None)]
     if p.get('summary'):
         lines += [(p['summary']['bar'], 'OK'), (p['summary']['eta'], None)]
@@ -1143,13 +1405,13 @@ def _screen_project(p, group):
     lines += [(f'Note: {x}', 'WARN') for x in p['problems']]
     if p['tasks']:
         lines += [('', None), ('Tasks:', None)]
-        for phases, words, level in ((DONE,), 'done', 'OK'), ((NOT_STARTED, WAITING_TASKS), 'not started', 'LATER'):
-            same = [t['id'] for t in p['tasks'] if t['phase'] in phases]
+        for words, level in ('done', 'OK'), ('not started', 'LATER'):
+            same = [t['id'] for t in _in_order(p) if t['group'] == words]
             if same and words in group:
                 lines.append((f"  {len(same)} {words}: {', '.join(same)}", level))
-        hidden = {x for words, phases in (('done', (DONE,)), ('not started', (NOT_STARTED, WAITING_TASKS)))
-                  if words in group for x in phases}
-        lines += [_screen_task(t) for t in p['tasks'] if t['phase'] not in hidden]
+        ids = max(_columns(t['id']) for t in p['tasks'])
+        priorities = max(_columns(t['priority']) for t in p['tasks'])
+        lines += [_screen_task(t, ids, priorities, width) for t in _in_order(p) if t['group'] not in group]
     lines.append(('', None))
     if w['questions'] or w['approvals']:
         lines.append((f"Waiting for you: {len(w['questions'])} question(s), {len(w['approvals'])} approval(s)", 'QUESTION'))
@@ -1166,13 +1428,14 @@ def _screen_project(p, group):
     return lines
 
 
-def render_screen(model, color=False, width=None, height=None):
-    """``ork progress``: the whole project, one line for each task. ``width`` cuts the lines; with ``height`` the
+def render_screen(model, color=False, width=None, height=None, title_width=None):
+    """``ork progress``: the whole project, one line for each task. ``width`` cuts the lines (``title_width``: only the
+    titles of the tasks, where a longer line can go on in the next row); with ``height`` the
     finished tasks, then also those not started, share one line when they do not all fit in the window."""
     for group in ((), ('done',), ('done', 'not started')):
         lines = []
         for n, p in enumerate(_projects(model)):
-            lines += [('', None)] * bool(n) + _screen_project(p, group)
+            lines += [('', None)] * bool(n) + _screen_project(p, group, width or title_width)
         if not height or len(lines) <= height:
             break
     else:
@@ -1245,13 +1508,15 @@ def render_markdown(model):
         if not p['tasks']:
             out += ['No tasks yet.', '']
         if p['tasks']:
-            out += ['| Task | State | Tests | Review |', '| --- | --- | --- | --- |']
-            for t in p['tasks']:
-                out.append(f"| {md(t['id'])} {md(t['title'])} | {md(t['phase'])} | {md(t['checks']['text'])} | "
+            out += ['| Task | Priority | State | Tests | Review |', '| --- | --- | --- | --- | --- |'] if top else [
+                '| Task | State | Tests | Review |', '| --- | --- | --- | --- |']
+            for t in _in_order(p):
+                out.append(f"| {md(t['id'])} {md(t['title'])} | " + (f"{md(t['priority'] or '-')} | " if top else '')
+                           + f"{md(t['state'])} | {md(t['checks']['text'])} | "
                            f"{md(t['review']['verdict']) if t['review'] else '-'} |")
             out.append('')
-        for t in p['tasks']:
-            out += [f"{level}## {md(t['id'])} — {md(t['title'])}", '', f"- State: **{md(t['phase'])}**"]
+        for t in _in_order(p):
+            out += [f"{level}## {md(t['id'])} — {md(t['title'])}", '', f"- State: **{md(t['state'])}**"]
             if t['objective']:
                 out.append(f"- Goal: {md(t['objective'])}")
             if t['priority']:
@@ -1284,8 +1549,7 @@ def render_markdown(model):
             out.append('')
         if p['quotas']:
             out += [f'{level}# AI services', '']
-            out += [f"- {md(q['service'])}: {md(q['state'])}" + (f", available again at {md(q['renews'])}" if q['renews'] else '')
-                    for q in p['quotas']] + ['']
+            out += [f'- {_quota_text(q, md)}' for q in p['quotas']] + ['']
         out += [f'{level}# Next up', '']
         out += ([f"- {md(t['id'])} {md(t['title'])}" for t in p['next_up']] or ['Nothing else is planned.']) + ['']
     return '\n'.join(out).rstrip('\n') + '\n'
@@ -1353,14 +1617,16 @@ def render_html(model):
         if not p['tasks']:
             out.append('<p>No tasks yet.</p>')
         else:
-            out.append('<table><tr><th>Task</th><th>State</th><th>Tests</th><th>Review</th></tr>')
-            for t in p['tasks']:
-                out.append(f"<tr><td>{e(t['id'])} {e(t['title'])}</td><td class=\"{e(t['level'])}\">{e(t['phase'])}</td>"
+            out.append('<table><tr><th>Task</th>' + ('<th>Priority</th>' if top else '')
+                       + '<th>State</th><th>Tests</th><th>Review</th></tr>')
+            for t in _in_order(p):
+                out.append(f"<tr><td>{e(t['id'])} {e(t['title'])}</td>" + (f"<td>{e(t['priority'] or '-')}</td>" if top else '')
+                           + f"<td class=\"{e(t['level'])}\">{e(t['state'])}</td>"
                            f"<td>{e(t['checks']['text'])}</td><td>{e(t['review']['verdict']) if t['review'] else '-'}</td></tr>")
             out.append('</table>')
-        for t in p['tasks']:
+        for t in _in_order(p):
             out.append(f"<div class=\"task\"><h4>{e(t['id'])} — {e(t['title'])}</h4><ul>")
-            out.append(f"<li>State: <b class=\"{e(t['level'])}\">{e(t['phase'])}</b></li>")
+            out.append(f"<li>State: <b class=\"{e(t['level'])}\">{e(t['state'])}</b></li>")
             if t['objective']:
                 out.append(f"<li>Goal: {e(t['objective'])}</li>")
             if t['priority']:
@@ -1389,8 +1655,7 @@ def render_html(model):
             out.append('</ul></div>')
         if p['quotas']:
             out.append(f'<{sub}>AI services</{sub}><ul>' + ''.join(
-                f"<li class=\"{e(q['level'])}\">{e(q['service'])}: {e(q['state'])}"
-                + (f", available again at {e(q['renews'])}" if q['renews'] else '') + '</li>' for q in p['quotas']) + '</ul>')
+                f"<li class=\"{e(q['level'])}\">{_quota_text(q, e)}</li>" for q in p['quotas']) + '</ul>')
         out.append(f'<{sub}>Next up</{sub}>')
         out.append('<ul>' + ''.join(f"<li>{e(t['id'])} {e(t['title'])}</li>" for t in p['next_up']) + '</ul>'
                    if p['next_up'] else '<p>Nothing else is planned.</p>')
