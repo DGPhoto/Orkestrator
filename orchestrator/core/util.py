@@ -11,46 +11,21 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .clock import Clock, FakeClock  # re-export for existing callers
+
 
 class OrchestratorError(RuntimeError):
     """Errore generico del motore."""
 
 
-class Clock:
-    """Orologio reale. I test usano FakeClock con la stessa interfaccia."""
-
-    def now(self):
-        return time.time()
-
-    def monotonic(self):
-        return time.monotonic()
-
-    def sleep(self, seconds):
-        if seconds > 0:
-            time.sleep(seconds)
-
-
-class FakeClock(Clock):
-    def __init__(self, start=1_800_000_000.0):
-        self.t = float(start)
-
-    def now(self):
-        return self.t
-
-    def monotonic(self):
-        return self.t
-
-    def sleep(self, seconds):
-        self.t += max(0.0, seconds)
-
-    def advance(self, seconds):
-        self.t += seconds
-
-
-def iso(epoch=None):
+def _utc_datetime(epoch, clock):
     if epoch is None:
-        epoch = time.time()
-    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+        epoch = (Clock() if clock is None else clock).now()
+    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc)
+
+
+def iso(epoch=None, *, clock=None):
+    return _utc_datetime(epoch, clock).isoformat(timespec='seconds').replace('+00:00', 'Z')
 
 
 def display_timestamp(value):
@@ -66,10 +41,8 @@ def display_timestamp(value):
         return value
 
 
-def stamp(epoch=None):
-    if epoch is None:
-        epoch = time.time()
-    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+def stamp(epoch=None, *, clock=None):
+    return _utc_datetime(epoch, clock).strftime('%Y%m%dT%H%M%S%fZ')
 
 
 def read_json(path, default=None):
@@ -82,7 +55,7 @@ def read_json(path, default=None):
         raise
 
 
-def write_json(path, data, attempts=5, *, skip_unchanged=False):
+def write_json(path, data, attempts=5, *, skip_unchanged=False, clock=None):
     """Scrittura atomica. Su Windows os.replace può fallire se un lettore tiene aperto il file:
     pochi tentativi ravvicinati, poi l'errore risale (lo stato non si perde in silenzio)."""
     path = Path(path)
@@ -110,7 +83,9 @@ def write_json(path, data, attempts=5, *, skip_unchanged=False):
             return
         except OSError as ex:
             last = ex
-            time.sleep(0.05 * (i + 1))
+            if clock is None:
+                clock = Clock()
+            clock.sleep(0.05 * (i + 1))
     try:
         tmp.unlink(missing_ok=True)
     except OSError:
