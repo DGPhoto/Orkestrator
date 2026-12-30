@@ -62,9 +62,9 @@ class Progress(Case):
             if len(ticks) == 3:
                 interrupt()
         self.assertEqual(self.ork('progress', '--watch', sleep=sleep), 0)
-        self.assertEqual(ticks, [5, 5, 5])
-        for at in ('08:00:00', '08:00:05', '08:00:10'):
-            self.assertIn(f'Updated at {at}, again every 5 s. Press Ctrl+C to close.', self.text)
+        self.assertEqual(ticks, [30, 30, 30])
+        for at in ('08:00:00', '08:00:30', '08:01:00'):
+            self.assertIn(f'Updated at {at}, again every 30 s. Press Ctrl+C to close.', self.text)
         self.assertNotIn('\033', self.text)
         self.assertNotIn('Traceback', self.text)
 
@@ -148,7 +148,7 @@ class Menu(Case):
             waits.append(seconds)
             return len(waits) == 2
         self.assertEqual(self.session('p', 'w', '0', wait_enter=wait_enter), 0)
-        self.assertEqual((waits, self.text.count('Press Enter to go back.')), ([5, 5], 2))
+        self.assertEqual((waits, self.text.count('Press Enter to go back.')), ([30, 30], 2))
         self.assertEqual(self.menus_shown(), 2)
 
     def test_enter_from_a_script(self):
