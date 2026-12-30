@@ -737,6 +737,9 @@ class ProjectConfig:
                 parallelism = s.get('parallelism', 1)
                 if type(parallelism) is not int or not 1 <= parallelism <= 32:
                     errors.append(f'{label}.parallelism: whole number from 1 to 32')
+                ignored = s.get('ignored_tests', [])
+                if not isinstance(ignored, list) or any(not isinstance(x, str) or not x for x in ignored):
+                    errors.append(f'{label}.ignored_tests: a list of paths or patterns, for example "examples/*"')
                 cases = s.get('tests')
                 if not isinstance(cases, list) or not cases:
                     errors.append(f'{label}.tests: a list with at least one test')

@@ -1503,6 +1503,9 @@ class Wizard:
                 self.say('   No tests were found in this project. The suggested check only looks for typing mistakes in '
                          'Python files: it does not tell you that the program works, and it always passes when there '
                          'are no Python files. If you have a better command, type it now; you can also change it later.')
+            else:
+                self.say('   One command runs all the tests. If you divide a long suite into parts later, add a last part '
+                         'for the files that the others leave out: a test file in no part makes the check fail.')
             suggested = (name, command, what)
             while True:
                 name, command, what = suggested

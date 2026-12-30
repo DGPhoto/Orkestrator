@@ -44,7 +44,7 @@ def validation_commands(step):
 def _append_step(log_dir, result, output=None, *, smoke=False, step=None):
     try:
         if step and any(warning := bash_warning(cmd) for cmd in validation_commands(step)):
-            result['warning'] = warning
+            result['warning'] = '\n'.join(filter(None, (result.get('warning'), warning)))
             if result['log']:
                 with open(result['log'], 'a', encoding='utf-8') as stream:
                     stream.write(f'\n{warning}\n')
@@ -241,7 +241,8 @@ def run_validation(cfg, cwd, log_dir, env_cfg, names=None, cancel=None, failed_f
             break
         out = None
         if step.get('type') == 'test_suite':
-            res = run_suite(step, cwd, log_dir, env, step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), cancel)
+            res = run_suite(step, cwd, log_dir, env, step.get('timeout_seconds', cfg.get('timeout_seconds', 900)), cancel,
+                            others=configured)
         elif step.get('type', 'command') == 'http_smoke':
             res = http_smoke(step, cwd, log_dir, env, cancel)
         else:
