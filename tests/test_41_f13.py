@@ -125,6 +125,52 @@ class ShortFileNames(unittest.TestCase):
         self.assertEqual(row['outside_scope'], ['../cli.py'])
         self.assertNotIn('No file names found', self.output)
 
+    def test_exact_allowed_path_wins_over_nested_files_with_the_same_name(self):
+        for root, nested in (('README.md', 'docs/README.md'), ('package.json', 'web/package.json'),
+                             ('__init__.py', 'pkg/__init__.py')):
+            with self.subTest(root=root):
+                row = self.report(f'Update {root} and {nested}.', [nested, root])
+                self.assertEqual(row['cited_files'], sorted([root, nested]))
+                self.assertEqual(row['outside_scope'], [])
+                self.assertNotIn('Ambiguous', self.output)
+        row = self.report('Update README.md.', ['README.md'], references=['docs/README.md'])
+        self.assertEqual((row['cited_files'], row['outside_scope']), (['README.md'], []))
+        self.assertNotIn('cited_references', row)
+
+    def test_exact_reference_stays_read_only_when_a_nested_file_is_allowed(self):
+        row = self.report('Read README.md.', ['docs/README.md'], references=['README.md'])
+        self.assertEqual((row['cited_files'], row['outside_scope']), ([], []))
+        self.assertEqual(row['cited_references'], ['README.md'])
+
+    def test_routes_tags_and_escapes_are_not_files(self):
+        for sample in ('/api/users', '`/api/users`', '`/api/users/`', '`GET /api/users`', '</div>', '`</div>`',
+                       r'\d+', r'`\d+`', r'\n', r'`\n`', r'`\\d+\\.\\d+`', r'cli\.py', r'`\.py`', 'a:b'):
+            with self.subTest(sample=sample):
+                row = self.report(f'Handle {sample} in src/server.py and cli.py.', ['src/server.py', 'src/cli.py'])
+                self.assertEqual(row['cited_files'], ['src/cli.py', 'src/server.py'])
+                self.assertEqual(row['outside_scope'], [])
+
+    def test_routes_and_escapes_do_not_prevent_a_split(self):
+        text = r'Add GET /api/users in src/server.py. Split on `\n` in src/parser.py.'
+        row = self.report(text, ['src/server.py', 'src/parser.py'])
+        task = {'objective': 'Ready', 'acceptance_criteria': ['src/server.py responds.', 'src/parser.py splits lines.']}
+        goals = _goals(task, row, text, None)
+        self.assertEqual(sorted(goal['allowed_paths'] for goal in goals), [['src/parser.py'], ['src/server.py']])
+
+    def test_paths_leaving_the_repository_are_reported_with_or_without_quotes(self):
+        for name in ('../cli.py', '../private', 'src/..', '/cli.py', '/src/Makefile', r'C:\cli.py', r'C:\private',
+                     'C:cli.py', r'..\cli.py', r'\src\cli.py', r'\\share\folder'):
+            for text in (f'Edit {name} now.', f'Edit `{name}` now.'):
+                with self.subTest(text=text):
+                    row = self.report(text, ['src/cli.py', 'src/Makefile', '*'])
+                    self.assertEqual((row['cited_files'], row['outside_scope']), ([], [name]))
+        row = self.report('Run `cd ../private`.', ['src/cli.py', '*'])
+        self.assertEqual(row['outside_scope'], ['cd ../private'])
+
+    def test_quoted_line_numbers_do_not_change_the_path(self):
+        row = self.report('Fix `src/cli.py:12`, `src/cli.py:12:4` and `/cli.py:3`.', ['src/cli.py'])
+        self.assertEqual((row['cited_files'], row['outside_scope']), (['src/cli.py'], ['/cli.py']))
+
     def test_repository_rules_still_apply_to_the_resolved_path(self):
         config = ProjectConfig({
             'project': {'id': 'example'},

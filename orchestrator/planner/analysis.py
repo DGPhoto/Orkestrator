@@ -247,12 +247,27 @@ _PATH_MENTION = re.compile(
     r'|(?<![\w./\\:@*?-])(?:[A-Za-z]:|[\w.+-]*[/\\])[\w.+/\\-]+(?![\w/\\*?\[])')
 
 
+# Signs of leaving the repository: a parent folder, a drive root or a network share.
+_LEAVES_REPOSITORY = re.compile(r'(?:^|[\s/\\])(?:\.\.(?:[/\\]|$)|[A-Za-z]:[/\\])|^\\\\[\w.-]+\\[\w.-]+')
+
+
+def _names_file(name, candidates):
+    """Tell an invalid file path from a web route, closing tag or text escape."""
+    if _LEAVES_REPOSITORY.search(name):
+        return True
+    base = re.split(r'[/\\:]', name)[-1]
+    if name.endswith('\\' + base) and base.startswith('.'):
+        return False  # An escaped dot, not a folder separator.
+    return base in candidates or bool(cited_files(base, candidates))
+
+
 def _explicit_paths(text, candidates):
     """Keep qualified mentions separate from short names, even in the same sentence."""
     explicit, invalid = set(), set()
 
     def preserve_path(match):
-        name = match['quoted'] or match[0]
+        # A quoted path can carry a line and column number.
+        name = re.sub(r'(?::\d+)+$', '', match['quoted'] or match[0])
         # Drop the full stop ending a sentence, but keep a final parent folder.
         if not match['quoted'] and not re.search(r'[/\\]\.\.$', name):
             name = name.rstrip('.')
@@ -262,6 +277,9 @@ def _explicit_paths(text, candidates):
         if path.endswith('/') and _literal_path(path[:-1]):
             return ' '  # A folder mentioned in prose is not a file citation.
         if not _literal_path(path):
+            if not _names_file(name, candidates):
+                # Without the quotes, only file names inside the text can still match.
+                return f" {match['quoted']} " if match['quoted'] else match[0]
             invalid.add(name)
             return ' '
         if name.startswith('./') or path.rpartition('/')[2] in candidates:
@@ -292,7 +310,9 @@ def _task_citations(text, names, task, literals, perimeter, repo, warnings):
     ambiguous = set()
     for name in cited_files(text, known, task['allowed_paths']):
         matches = candidates.get(name, ())
-        if len(matches) > 1:
+        if name in matches:
+            cited.add(name)  # A complete declared path takes priority over nested files.
+        elif len(matches) > 1:
             warnings.append(f"Ambiguous file name. Replace {name} with one of {', '.join(matches)}.")
             ambiguous.add(name)
         else:
