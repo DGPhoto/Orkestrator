@@ -25,7 +25,7 @@ from .config import SECOND_OFF, ConfigError, ReloadBlocked, load_config
 from .diskspace import is_disk_full
 from .email_notify import EmailNotices
 from .eventlog import LEVELS, EventLog, read_events
-from .gitops import GitError, IntegrityError, StopRequested
+from .gitops import GitError, IntegrityError, StopRequested, git_config_fingerprint
 from .pipeline import (STEP_AUDIT, BranchQuarantine, CloneBusy, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
@@ -377,6 +377,10 @@ class Service:
         self._disk_retry = None   # after a refused write: time of the next attempt
         self._disk_dirty = False  # a refused write may have left memory and disk different
         self._unsaved = []        # finished steps whose result could not be saved
+        self.cleanup = diskspace.Cleanup(      # A02
+            self.instance, self.clock, lambda: diskspace.cleanup_settings(self.config.data), self._cleanup_holds,
+            self._copy_is_merged, self._cleanup_done)
+        self._cleanup_told = None  # last warning of the cleanup: not repeated every hour
         self._carried_out = {}    # requests carried out but still in control/inbox: {file: (request, result, denied)}
 
     def _load(self):
@@ -1014,6 +1018,7 @@ class Service:
             if job.thread:
                 job.thread.join()
         self.pipeline.git_logs.close()
+        self.cleanup.close()
         self._if_space(self.reap)
         if self._unsaved:
             self._if_space(self._save_finished)
@@ -1270,6 +1275,7 @@ class Service:
         self._if_space(lambda: self.process_control(only_stop=True))
         self._if_space(self.reap)
         self._if_space(self.update_status)
+        self.cleanup.check(self.inline)
         self.mail.flush()
         self.heartbeat()
         self._if_space(self.save_svc)
@@ -1297,6 +1303,71 @@ class Service:
             self.svc.pop('disk_low', None)
             self.log.info('ORCHESTRATOR', 'Disk space is available again: work continues.', event='resumed')
         return False
+
+    # Automatic cleanup (A02): these methods run in its thread.
+    def _cleanup_holds(self):
+        """Tasks that the cleanup must leave alone, or None when nothing may be removed."""
+        if (self.stopping or self.svc.get('safe_mode') or self.svc.get('answer_journal_error')
+                or self._unknown_processes or self.store.corrupt):
+            return None
+        return {*list(self.jobs), *list(self._process_holds), *list(self._held)}
+
+    def _copy_is_merged(self, tid):
+        """True only if the working copy of a finished task holds nothing that is not in the integration
+        branch. The list of its changed files, which the reports read from the copy, is saved in its state."""
+        task, p = self.task(tid), self.pipeline
+        try:
+            t = self.store.task(tid)
+            if not task or not t:
+                return False                    # no longer in the plan: its branch is not known
+            rid, ib, sha = task['repository'], task['integration_branch'], t['integrated_sha']
+            repo, d = p.repo_dir(tid), p.integration_dir(rid, ib)
+            if (self.quarantined(rid, ib) or not (repo / '.git').is_dir() or not d.is_dir()
+                    or (repo / '.git' / 'worktrees').exists()
+                    or git_config_fingerprint(repo) != t.get('git_config_fp')):     # before any git command
+                return False
+            with process_scope(self.process_registry, '_cleanup', self.cleanup.stop):
+                g = p.git(tid)
+                if (g.incomplete_operation(repo) or not g.clean(repo) or not g.ancestor(repo, 'HEAD', sha)
+                        or g.run(repo, 'for-each-ref', f'--no-merged={sha}', '--format=%(refname)', 'refs/heads', 'refs/stash')):
+                    return False
+                with p.clone_lock(d):
+                    if not p.git('_integration').ancestor(d, sha, f'refs/heads/{ib}'):
+                        return False
+                files = sorted(g.diff_paths(repo, t['base'], sha)) if t.get('base') else None
+        except (OrchestratorError, OSError, ValueError, KeyError):
+            return False
+        try:
+            with self.store.lock:
+                t = self.store.task(tid)        # an operator can have asked something in the meantime
+                if t.get('status') != DONE or t.get('audit_request') or t.get('job'):
+                    return False
+                if files is not None and not isinstance(t.get('changed_files'), list):
+                    t['changed_files'] = files
+                    self.store.save_task(t)
+        except (OSError, ValueError, AttributeError) as ex:
+            return is_disk_full(ex)             # space matters more than the list of files in the reports
+        return True
+
+    def _cleanup_done(self, result):
+        note = diskspace.cleanup_text(result)
+        level, text = note or (None, None)
+        # The sizes change all the time: the same warning is news only once.
+        told = (result['limit'], result['kept'], result['problem']) if level == 'WARN' else None
+        if note and (told != self._cleanup_told or result['copies'] or result['logs']):
+            self.log.emit(level, 'CLEANUP', text, event='mode_note', summary=text)  # shown as it is in activity.log
+        if result['stopped']:
+            return                              # interrupted: nothing is known about the limit
+        self._cleanup_told = told
+        now = iso(self.clock.now())
+
+        def record():
+            old = self.svc.pop('disk_cleanup', None)
+            if told:
+                self.svc['disk_cleanup'] = {'since': (old or {}).get('since', now), 'message': text}
+            if told or old:
+                self.save_svc()
+        self._acct.put(record)
 
     @contextmanager
     def _saves_kept(self):
@@ -1395,6 +1466,7 @@ class Service:
             # (le approvazioni restano visibili nel menu e in `ork questions`).
             pass
         self.update_status()
+        self.cleanup.check(self.inline)
         self.mail.flush()
         self.heartbeat()
         self.reports()
@@ -2081,6 +2153,8 @@ class Service:
             raise
         if applied:
             self._redevelop_applied(tid)
+        if t.get('status') == DONE:
+            self.cleanup.request()
         self._last_report = 0.0
 
     def _redevelop_applied(self, tid):

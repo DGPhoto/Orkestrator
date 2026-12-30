@@ -1,6 +1,7 @@
 """Disk space (V43): free space, "disk full" errors, and a limit for the logs of the Git commands.
+A02: a limit for the whole folder of the project, kept by removing what finished tasks leave (``Cleanup``).
 
-Nothing here writes: only old log files are removed, so it also works when the disk is full.
+Nothing here writes: files are only removed, so it also works when the disk is full.
 """
 import errno
 import heapq
@@ -8,12 +9,15 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
+import stat
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .util import OrchestratorError, stamp
+from .util import OrchestratorError, safe_name, stamp
 
 MB = 1024 * 1024
 GB = 1024 * MB
@@ -23,7 +27,12 @@ MIN_FREE_BYTES = GB             # monitoring.min_free_disk_bytes (0 or null: nev
 GIT_MAX_FILES = 500             # logging.git_max_files, for each folder in logs/git (null: no limit)
 GIT_MAX_BYTES = 20 * MB         # logging.git_max_bytes, for each folder in logs/git (null: no limit)
 
-RESUME_FACTOR = 1.1             # a little more than the threshold, so that work does not stop and go
+# These two decide what is deleted: with a value that is not valid nothing is removed (``cleanup_settings``).
+MAX_DISK_BYTES = 20 * GB        # monitoring.max_disk_bytes, for the folder of the project (0 or null: no limit)
+KEEP_FINISHED_DAYS = 7          # monitoring.keep_finished_days: what a finished task leaves stays at least this long
+CLEANUP_SECONDS = 3600          # the folder is measured at the start, after each merge and at this interval
+
+RESUME_FACTOR = 1.1            # a little more than the threshold, so that work does not stop and go
 RETRY_SECONDS = 60              # after a write refused by the system, whatever the free space says
 WHAT_TO_DO = 'Free some space, then Orkestrator continues by itself.'
 KEEP_RATIO = 0.8                # a cleanup goes below the limit, so that it is not needed at every command
@@ -61,6 +70,20 @@ def min_free(data):
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         return MIN_FREE_BYTES
     return value
+
+
+def cleanup_settings(data):
+    """(limit in bytes or None, days, problem or None). A wrong value never becomes the default here: it could
+    delete files that the person wanted to keep."""
+    section = data.get('monitoring')
+    section = section if isinstance(section, dict) else {}
+    limit = section.get('max_disk_bytes', MAX_DISK_BYTES)
+    days = section.get('keep_finished_days', KEEP_FINISHED_DAYS)
+    if limit is not None and (type(limit) is not int or limit < 0):
+        return None, days, 'monitoring.max_disk_bytes: use a whole number of bytes, or null for no limit'
+    if type(days) not in (int, float) or not 0 <= days <= 36500:
+        return None, days, 'monitoring.keep_finished_days: use a number of days, 0 or more'
+    return limit or None, days, None
 
 
 def free_bytes(path):
@@ -129,6 +152,12 @@ def cited_logs(instance):
 
     Read from the disk, never from the memory of the engine: this runs in any thread, and also in
     ``ork doctor`` next to a running engine."""
+    texts = _citing_texts(instance)
+    return None if texts is None else {_stem(name) for text in texts for name in _CITED.findall(text)}
+
+
+def _citing_texts(instance):
+    """What can name a log (see ``cited_logs``), or None if something cannot be read."""
     instance = Path(instance)
     texts = []
     try:
@@ -145,7 +174,7 @@ def cited_logs(instance):
                 pass
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    return {_stem(name) for text in texts for name in _CITED.findall(text)}
+    return texts
 
 
 def prune_logs(folder, max_files, max_bytes, cited, before=None, stopped=lambda: False):
@@ -325,3 +354,301 @@ class GitLogs:
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
+
+
+# --- limit for the folder of the project (A02) ---------------------------------------------------
+
+REMOVING = '.removing-'         # a working copy already checked, while it is being deleted
+_REMOVING_NAME = re.compile(r'\.removing-[0-9a-f]{8}')
+_LOG_STAMP = re.compile(r'\d{8}T\d{12}Z')
+_TASK_LOGS = ('agents', 'validation')       # logs/<kind>/<task>: one entry for each session or check
+LEFTOVER, COPY, LOG = range(3)              # order of removal
+# Something of the task is still to be done or completed.
+_OPEN_WORK = ('job', 'audit_request', 'blocked', 'redevelop_pending', 'restart_pending', 'publish_journal',
+              'refresh_journal', 'integration_journal', 'conflict_journal', 'protocol_recovery')
+
+
+def _real_dir(path):
+    """True for a folder that is not a link or a Windows junction: what these lead to is never touched."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not getattr(st, 'st_file_attributes', 0) & 0x400  # REPARSE_POINT
+
+
+def _long(path):
+    """Windows: a form of the path that can be longer than 260 characters."""
+    path = os.path.abspath(path)
+    return '\\\\?\\' + path if os.name == 'nt' and not path.startswith('\\\\') else path
+
+
+class _Usage:
+    """Bytes of the files in a folder, without following links. Local clones share files of the history (hard
+    links): a shared file counts once, and is freed only when its last name in the folder is removed."""
+
+    def __init__(self, folder, stopped=lambda: False):
+        self.total = 0
+        self._shared = {}                       # (device, file): names found in the folder
+        pending = [_long(folder)]
+        while pending and not stopped():
+            try:
+                with os.scandir(pending.pop()) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if os.name != 'nt' or _real_dir(entry.path):
+                                    pending.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False):
+                                self._add(entry.stat(follow_symlinks=False))
+                        except OSError:
+                            continue            # removed in the meantime
+            except OSError:
+                continue
+
+    def _add(self, st):
+        if st.st_nlink > 1 and st.st_ino:       # Windows does not tell here: each name counts
+            key = (st.st_dev, st.st_ino)
+            self._shared[key] = self._shared.get(key, 0) + 1
+            if self._shared[key] > 1:
+                return
+        self.total += st.st_size
+
+    def removed(self, st):
+        key = (st.st_dev, st.st_ino)
+        if key in self._shared:
+            self._shared[key] -= 1
+            if self._shared[key]:
+                return
+            del self._shared[key]
+        self.total -= st.st_size
+
+
+def _delete(path, removed, stopped):
+    """Delete a file or a folder; a link inside it is removed, never followed. ``removed``: called with the
+    ``lstat`` of each file. Returns the first error (None: everything was removed, or a stop was asked)."""
+    def attempt(action):
+        try:
+            return action(path)
+        except PermissionError:
+            # Git writes read-only files (Windows); some tools leave read-only folders (other systems).
+            target = path if os.name == 'nt' or action is os.listdir else os.path.dirname(path)
+            mode = os.lstat(target).st_mode
+            if stat.S_ISLNK(mode):
+                raise                           # chmod would change what the link leads to
+            os.chmod(target, stat.S_IMODE(mode) | stat.S_IRWXU)
+            return action(path)
+
+    path = str(path)
+    try:
+        st = os.lstat(path)
+        if not _real_dir(path):
+            attempt(os.unlink)
+            if stat.S_ISREG(st.st_mode):
+                removed(st)
+            return None
+        first = None
+        for name in attempt(os.listdir):
+            if stopped():
+                return first
+            error = _delete(os.path.join(path, name), removed, stopped)
+            first = first or error
+        if first is None and not stopped():
+            attempt(os.rmdir)
+        return first
+    except FileNotFoundError:
+        return None
+    except OSError as ex:
+        return ex
+
+
+def _epoch(text):
+    try:
+        when = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        return (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+class Cleanup:
+    """Keeps the folder of the project within ``monitoring.max_disk_bytes`` (R18; docs/V41-A02.md).
+
+    Only what a merged task leaves can go, and only ``keep_finished_days`` after its merge: first its working
+    copy, whose content is in the project history, then the logs of its AI sessions and checks. Everything
+    else counts but is never removed. When in doubt, a file stays.
+
+    ``settings``: gives ``cleanup_settings``, read each time; ``busy``: gives the tasks to leave alone, or None
+    when nothing may be removed; ``merged(tid)``: True only if the working copy holds nothing that is not in
+    the project history; ``report``: receives the result as a dictionary."""
+
+    def __init__(self, instance, clock, settings, busy, merged, report):
+        self.instance = Path(instance)
+        self.clock, self.settings, self.busy, self.merged, self.report = clock, settings, busy, merged, report
+        self.stop = threading.Event()
+        self._thread = None
+        self._asked = True
+        self._last = self._used = None          # time and settings of the last run
+
+    def request(self):
+        """A task was merged: look again at the next turn of the engine."""
+        self._asked = True
+
+    def check(self, inline=False):
+        """Called at every turn of the engine: measuring takes time, so it is done in another thread."""
+        if self.stop.is_set() or (self._thread is not None and self._thread.is_alive()):
+            return
+        settings, now = self.settings(), self.clock.monotonic()
+        if not self._asked and settings == self._used and now - self._last < CLEANUP_SECONDS:
+            return
+        if self.busy() is None:
+            return
+        self._asked, self._last, self._used = False, now, settings
+        if inline:
+            self.run(settings)
+            return
+        self._thread = threading.Thread(target=self.run, args=(settings,), name='disk-cleanup', daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self.stop.set()
+        if self._thread is not None:
+            self._thread.join()
+
+    def run(self, settings):
+        limit, days, problem = settings
+        result = {'limit': limit, 'used': None, 'freed': 0, 'copies': 0, 'logs': 0, 'kept': 0, 'problem': problem,
+                  'stopped': False}
+        try:
+            if limit is not None:
+                self._run(limit, self.clock.now() - days * 86400, result)
+        except Exception as ex:                 # the cleanup never stops the engine
+            result['problem'] = f'{type(ex).__name__}: {ex}'
+        result['stopped'] = result['stopped'] or self.stop.is_set()
+        self.report(result)
+
+    def _run(self, limit, before, result):
+        usage = _Usage(self.instance, self.stop.is_set)
+        started = result['used'] = usage.total
+        if self.stop.is_set() or started <= limit:
+            return
+        entries, result['problem'] = self._entries(before)
+        for kind, _, _, tid, path in entries:
+            if usage.total <= limit:
+                break
+            busy = self.busy()
+            if busy is None or self.stop.is_set():
+                result['stopped'] = self._asked = True      # the rest at the next occasion
+                break
+            if tid in busy or self._finished(self._state(tid), before) is None:
+                continue
+            if kind == COPY and not self.merged(tid):
+                result['kept'] += 1
+                continue
+            error = self._remove(kind, path, usage)
+            if error is not None:
+                # Without the path: a log named in a message would be kept for ever.
+                result['problem'] = result['problem'] or f'{tid}: {error.strerror or type(error).__name__}'
+            elif not os.path.lexists(path):
+                result['logs' if kind == LOG else 'copies'] += 1
+        result.update(used=usage.total, freed=started - usage.total)
+
+    def _remove(self, kind, path, usage):
+        if kind == COPY:
+            # The new name comes first: a deletion that is interrupted never leaves half a working copy in
+            # the place of a whole one, and the next cleanup knows that it was already checked.
+            private = path.with_name(REMOVING + secrets.token_hex(4))
+            try:
+                os.rename(path, private)
+            except OSError as ex:
+                return ex                       # in use by another program (Windows)
+            path = private
+        return _delete(_long(path), usage.removed, self.stop.is_set)
+
+    def _state(self, tid):
+        try:
+            path = self.instance / 'state' / 'tasks' / f'{safe_name(tid)}.json'
+            state = json.loads(path.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            return None
+        return state if isinstance(state, dict) and state.get('id') == tid else None
+
+    @staticmethod
+    def _finished(state, before):
+        """Time of the merge of a task that has nothing left to do and is old enough, or None."""
+        if (not state or state.get('status') != 'DONE' or not state.get('integrated_sha')
+                or any(state.get(key) for key in _OPEN_WORK)):
+            return None
+        when = _epoch(state.get('done_at'))
+        return when if when is not None and when <= before else None
+
+    def _entries(self, before):
+        """([(kind, time, name, task, path)] in the order of removal, problem): what an interrupted deletion
+        left, the working copies, the logs; for each kind the oldest first, then by name."""
+        found, finished = [], []
+        for path in sorted((self.instance / 'state' / 'tasks').glob('*.json')):
+            try:
+                tid = json.loads(path.read_text(encoding='utf-8-sig'))['id']
+                if safe_name(tid) != path.stem or tid.startswith(('_', '.')):
+                    continue                    # not the name of a task: no path is made with it
+            except (OSError, ValueError, KeyError, TypeError):
+                return [], 'the saved state of a task cannot be read, so nothing was removed'
+            when = self._finished(self._state(tid), before)
+            if when is not None:
+                finished.append((when, tid))
+        for when, tid in finished:
+            for path in self._inside('worktrees', safe_name(tid)):
+                kind = COPY if path.name == 'repo' else LEFTOVER if _REMOVING_NAME.fullmatch(path.name) else None
+                if kind is not None and _real_dir(path):
+                    found.append((kind, when, path.name, tid, path))
+        texts = _citing_texts(self.instance)
+        if texts is None:
+            return sorted(found), 'the questions or the saved state cannot be read, so no log was removed'
+        cited = {name for text in texts for name in _LOG_STAMP.findall(text)}
+        for _, tid in finished:
+            for folder in _TASK_LOGS:
+                for path in self._inside('logs', folder, safe_name(tid)):
+                    name = _LOG_STAMP.match(path.name)
+                    if not name or path.name[name.end():][:1] != '-' or name[0] in cited:
+                        continue
+                    try:
+                        when = datetime.strptime(name[0], '%Y%m%dT%H%M%S%fZ').replace(tzinfo=timezone.utc).timestamp()
+                    except ValueError:
+                        continue
+                    if when <= before:
+                        found.append((LOG, when, f'{folder}/{path.name}', tid, path))
+        return sorted(found), None
+
+    def _inside(self, *parts):
+        """Content of a folder of the engine; nothing if it or one of its parents is a link."""
+        folder = self.instance
+        for part in parts:
+            folder = folder / part
+            if not _real_dir(folder):
+                return []
+        try:
+            return list(folder.iterdir())
+        except OSError:
+            return []
+
+
+def cleanup_text(result):
+    """(level, text) that says what a cleanup did, or None when there is nothing to say."""
+    problem, limit, used = result['problem'], result['limit'], result['used']
+    if limit is None:
+        return ('WARN', f'Automatic cleanup is off. {problem}.') if problem else None
+    parts = []
+    done = [f'{n} {one if n == 1 else many}' for n, one, many in (
+        (result['copies'], 'working copy', 'working copies'), (result['logs'], 'old log', 'old logs')) if n]
+    if done:
+        parts.append(f"Automatic cleanup removed {' and '.join(done)} of finished tasks: {size_text(result['freed'])} freed.")
+    over = used is not None and used > limit and not result['stopped']
+    if over:
+        parts.append(f'This project uses {size_text(used)} of disk, more than its limit of {size_text(limit)}, and nothing '
+                     'else can be removed safely now.')
+        if result['kept']:
+            parts.append(f"Working copies kept because they may hold work that is not in the project: {result['kept']}.")
+    if problem:
+        parts.append(f'Some files could not be checked or removed ({problem}). Orkestrator will try again.')
+    if over:
+        parts.append('Free some space, or raise monitoring.max_disk_bytes in project.json.')
+    return ('WARN' if over or problem else 'INFO', ' '.join(parts)) if parts else None
