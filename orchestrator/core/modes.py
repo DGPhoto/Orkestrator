@@ -55,6 +55,12 @@ PLACEHOLDERS = {AUTHOR: COMMON | {'notices'}, REVIEWER: COMMON | {'author_report
 
 AUTHOR_RULES = ('Do not use git to commit or push, do not deploy anything, do not read passwords, keys or other '
                 'secrets.')
+AUTHOR_TEST_RULE = """
+Run only targeted tests. Run the task's own test files and the test files for the modules you change.
+Never run the whole test suite. Do not run `unittest discover` over all files, `pytest` without a selection,
+or the project's validation command. The engine runs the full suite after your turn.
+Limit each test command to 10 minutes.
+"""
 REVIEWER_RULES = 'Do not change any file, do not commit or push, do not access passwords or keys.'
 # What the instructions of every mode must give to the assistant: (text to look for, what is added without it).
 # These words are part of the fingerprint of the tasks of such a mode: changing them means new checks and reviews.
@@ -468,6 +474,9 @@ def coding():
 
 def standard(role, text):
     """``text`` is the one that Coding gives to ``role``: a file nobody changed, written by the project wizard."""
+    if role == AUTHOR:
+        # Since rc2.1 the wizard adds this to the project file, outside the versioned mode.
+        text = text.removesuffix(AUTHOR_TEST_RULE)
     return sha256_bytes(text.encode('utf-8')) in CODING_TEXTS[role]
 
 

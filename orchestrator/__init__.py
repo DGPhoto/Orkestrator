@@ -1,2 +1,2 @@
 """Orkestrator: software development with AI assistants. The package keeps its first name."""
-__version__ = '4.0.0-rc2'
+__version__ = '4.0.0-rc2.1'
