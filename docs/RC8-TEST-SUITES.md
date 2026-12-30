@@ -41,7 +41,8 @@ project's tests):
         "tests": [
           {"name": "parser", "command": ["python", "-m", "pytest", "tests/test_parser.py"], "parallel_safe": true},
           {"name": "catalog", "command": ["python", "-m", "pytest", "tests/test_catalog.py"], "parallel_safe": true},
-          {"name": "integration", "command": ["python", "-m", "pytest", "tests/test_integration.py"], "parallel_safe": false, "timeout_seconds": 1800}
+          {"name": "integration", "command": ["python", "-m", "pytest", "tests/test_integration.py"], "parallel_safe": false, "timeout_seconds": 1800},
+          {"name": "others", "command": ["python", "-m", "pytest", "tests", "--ignore=tests/test_parser.py", "--ignore=tests/test_catalog.py", "--ignore=tests/test_integration.py"], "parallel_safe": true}
         ]
       }
     ]
@@ -51,6 +52,17 @@ project's tests):
 
 - Names identify independently runnable cases (a case may itself be a test
   file or shard). The name is unique within the suite, case insensitive.
+- End with a catch-all part, like `others` above: it runs every test file that
+  the other parts leave out, so a new file is not forgotten. When you add a
+  part for a file, also add its `--ignore=` to the last part, or the file runs
+  twice. With `unittest`, use patterns that together cover all names, for
+  example `test_[a-l]*.py`, `test_[m-z]*.py` and, last, `test_[!a-z]*.py`.
+- Before a full run, the engine compares the parts with the test files of the
+  project. A test file in no part fails the step, and the message names it; a
+  file in two parts gives a warning. If the engine cannot read the files from
+  a command (a script, for example), the log says once that this cannot be
+  checked, and you must keep the parts complete yourself. Files that are not
+  tests can be listed in `ignored_tests` of the step. See `docs/V41-F17.md`.
 - `parallelism` is the maximum concurrent cases **per suite** (1–32, default
   1). Existing instance validation-worker limits are separate; total potential
   concurrency is the number of active validation jobs times their suite

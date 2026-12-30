@@ -251,9 +251,11 @@ class Settings(Env):
 
 class Documents(Folder):
     def test_the_examples_are_complete_also_with_new_files(self):
-        text = (ROOT / 'docs' / 'V41-F17.md').read_text(encoding='utf-8')
-        examples = re.findall(r'```json\n(.*?)```', text, re.S)
-        self.assertEqual(len(examples), 2)          # unittest and pytest
+        examples = []
+        for name, count in (('V41-F17.md', 2), ('RC8-TEST-SUITES.md', 1)):
+            found = re.findall(r'```json\n(.*?)```', (ROOT / 'docs' / name).read_text(encoding='utf-8'), re.S)
+            self.assertEqual(len(found), count, name)
+            examples += found
         self.write('tests/test_parser.py', 'tests/test_catalog.py', 'tests/test_integration.py', 'tests/test_new.py',
                    'tests/test_41_new.py')
         for example in examples:
