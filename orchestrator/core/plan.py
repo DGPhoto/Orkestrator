@@ -1,6 +1,6 @@
 """Piano delle attività: validazione strutturale, dipendenze, cicli, conflitti, confronto fra revisioni.
 
-Dalla v2: perimetri come pattern fnmatch, percorsi relativi senza `..` né backslash,
+Dalla v2: perimetri come pattern fnmatch, percorsi relativi senza componenti `.` o `..` né backslash,
 manifest condivisi assegnati a un solo task fra quelli eseguibili insieme (qui generalizzato
 in `shared_resources` e sovrapposizione dei perimetri).
 """
@@ -10,6 +10,7 @@ import json
 import re
 
 from . import external, modes
+from .gitops import Perimeter
 from .roles import AUTHOR, EARLIER_AUTHOR, canonical_role
 from .util import OrchestratorError, canonical_json, sha256_bytes
 
@@ -123,6 +124,13 @@ def ancestors(plan):
     return memo
 
 
+def _valid_scope_path(path):
+    """Check the original components before any path normalization, on every platform."""
+    if not isinstance(path, str) or '\\' in path or ':' in path or '\0' in path:
+        return False
+    return all(part.lower() not in ('', '.', '..', '.git') for part in path.split('/'))
+
+
 def _literal_prefix(pattern):
     out = []
     for ch in pattern:
@@ -132,12 +140,22 @@ def _literal_prefix(pattern):
     return ''.join(out)
 
 
+def _repository_allows_scope(repo, pattern, folders):
+    # A bare name paired with "name/*" can denote a folder, and fnmatch globs
+    # can span folders. Check the full root list on actual file changes.
+    if '/' not in pattern and (pattern in folders or _literal_prefix(pattern) != pattern):
+        repo = {**repo, 'root_files_allowed': None}
+    return Perimeter(repo).allowed(pattern)
+
+
 def patterns_overlap(a, b):
     """Stima prudente: due pattern possono indicare lo stesso file?
 
     Vero se un pattern corrisponde all'altro letteralmente o se i prefissi letterali sono uno
     prefisso dell'altro. Può segnalare falsi conflitti, mai ignorarne di veri fra pattern fnmatch.
     """
+    if not _valid_scope_path(a) or not _valid_scope_path(b):
+        return False
     if fnmatch.fnmatchcase(a, b) or fnmatch.fnmatchcase(b, a):
         return True
     pa, pb = _literal_prefix(a), _literal_prefix(b)
@@ -266,9 +284,6 @@ def validate_plan(plan, config=None, workers=1, previous=None, done=()):
         if not isinstance(paths, list) or (not paths and t.get('status', 'approved') == 'approved'):
             errors.append(f'{tid}: allowed_paths must be a list with at least one path')
             paths = []
-        for p in paths:
-            if not isinstance(p, str) or not p or p.startswith(('/', '.')) or '..' in p.split('/') or '\\' in p or ':' in p:
-                errors.append(f'{tid}: path not valid {p!r}')
         if 'source' in t:
             problem = external.source_problem(t)
             if problem:
@@ -278,6 +293,7 @@ def validate_plan(plan, config=None, workers=1, previous=None, done=()):
         for ap in t.get('approval_required', []):
             if not isinstance(ap, dict) or not ap.get('id') or ap.get('stage', 'start') not in ('start', 'integrate') or not ap.get('role'):
                 errors.append(f'{tid}: approval_required needs id, role and stage start|integrate')
+        repo = None
         if config is not None and t.get('repository'):
             try:
                 repo = config.repo(t['repository'])
@@ -301,6 +317,14 @@ def validate_plan(plan, config=None, workers=1, previous=None, done=()):
             for svc in t.get('required_roles', []):
                 if canonical_role(svc) not in config.data.get('roles', {}):
                     errors.append(f'{tid}: role not configured {svc}')
+        # The menu saves a folder as two entries. Their order does not matter.
+        folders = {p[:-2] for p in paths if isinstance(p, str) and p.endswith('/*')}
+        for p in paths:
+            if not _valid_scope_path(p):
+                errors.append(f'{tid}: path not valid {p!r}')
+            elif repo is not None and not _repository_allows_scope(repo, p, folders):
+                errors.append(f'{tid}: path not allowed by the project {p!r}. '
+                              'Choose another path or check the project settings.')
     if config is not None:
         # V52: the engine writes on these branches, so none of them can be the source of outside work.
         for t in filter(external.is_external, tasks):
@@ -378,6 +402,8 @@ def with_scope_added(plan, task_id, paths):
     if t is None:
         raise PlanError(f'The task does not exist: {task_id}')
     for p in paths:
+        if not _valid_scope_path(p):
+            raise PlanError(f'{task_id}: path not valid {p!r}')
         if p in t['allowed_paths']:
             raise PlanError(f'Path already in the list: {p}')
     t['allowed_paths'] = t['allowed_paths'] + list(paths)
