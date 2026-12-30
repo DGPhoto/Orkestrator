@@ -17,9 +17,11 @@ from test_v31_windows_commands import WindowsModel
 from orchestrator import adapters
 from orchestrator.core import modes
 from orchestrator.core.config import ProjectConfig
-from orchestrator.core.pipeline import Interrupted, Pipeline, review_program
+from orchestrator.core.gitops import git_config_fingerprint
+from orchestrator.core.pipeline import Interrupted, Pipeline, TaskBlocked, review_program
 from orchestrator.core.plan import validate_plan
 from orchestrator.core.procs import ProcResult, cmd_command
+from orchestrator.core.state import STEP_INTEGRATE, STEP_REVIEW
 from orchestrator.planner import context, reviewer
 from orchestrator.ui import wizard
 
@@ -63,6 +65,12 @@ class WizardReview(unittest.TestCase):
         self.plan = read_json(self.root / 'plan.json')
         self.task = self.plan['tasks'][0]
         self.state = dict(id='T1', base='b' * 40, candidate='c' * 40, counters={'interrupted': 0})
+        history = patch('orchestrator.planner.evidence.LocalGit.read_bytes')
+        self.history = history.start()
+        self.addCleanup(history.stop)
+        self.changes = b'label.txt\0'
+        self.diff = b'diff --git a/label.txt b/label.txt\n@@ -1 +1 @@\n-red\n+blue\n'
+        self.history.side_effect = lambda *args: self.changes if '--name-only' in args else self.diff
         self.load()
 
     def load(self):
@@ -99,6 +107,147 @@ class WizardReview(unittest.TestCase):
         self.assertIn('Second note.', self.prompt)
         self.assertNotIn('Unrelated material', self.prompt)
         self.assertNotIn('--add-dir', self.argv)
+
+    def approve(self, *, second=False, malformed=False, audit=False):
+        """Return a real structured provider reply, letting the pipeline decide its effect."""
+        state = self.state
+        sha = state['candidate']
+        state.update(step=STEP_REVIEW, agent_status='DONE', expected_head=sha, validation_ok=True,
+                     git_config_fp=git_config_fingerprint(self.repo),
+                     validation_mandate=self.pipeline.mandate(self.task, state))
+        if second:
+            state.update(last_review=sha, verdict='APPROVED', gate_mandate=state['validation_mandate'])
+            state['second_review'] = self.pipeline.new_second(self.task, state, '')
+            state['second_review']['agent'] = 'claude'
+        ctx = self.pipeline.ctx
+        ctx.svc, ctx.log.failures, ctx.save_task, ctx.count = {}, [], Mock(), Mock()
+        git = Mock()
+        git.sha.return_value = git.remote_ref.return_value = sha
+        git.clean.return_value = True
+
+        def provider(argv, cwd, job, label, **kwargs):
+            self.argv, self.prompt = argv, kwargs['stdin_text']
+            answer = dict(sha=sha, verdict='APPROVED', report='The change is ready.')
+            if malformed:
+                answer['extra'] = True
+            return ProcResult(0, job / 'out', job / 'err', 0,
+                              stdout=json.dumps(dict(type='result', structured_output=answer)))
+
+        with patch.object(self.pipeline, 'check_repo', return_value=(self.repo, git, 'topic')), \
+                patch('orchestrator.adapters.claude_code.shutil.which', return_value='claude'), \
+                patch('orchestrator.adapters.base.run_process', side_effect=provider):
+            if audit:
+                state.update(step=None, integrated_sha=sha, audit_request={'agent': 'claude', 'n': 1})
+                git.clone.side_effect = lambda tmp, source, repo: repo.mkdir()
+                with patch.object(self.pipeline, 'git', return_value=git), \
+                        patch.object(self.pipeline, 'ensure_integration', return_value=(self.repo, None)):
+                    return self.pipeline.audit(self.task, state, None)
+            self.pipeline.review(self.task, state, None)
+
+    def test_denial_of_excluded_tools_keeps_diff_and_exact_check(self):
+        write_json(self.home / '.claude/settings.json', {'permissions': {'deny': ['WebFetch']}})
+        self.dispatch(self.run_grant)
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], 'Read,Grep,Glob,Bash')
+        self.assertIn('git diff', self.prompt)
+        self.assertIn('Second note.', self.prompt)
+        write_json(self.repo / '.claude/settings.local.json',
+                   {'permissions': {'ask': ['WebSearch', 'WebFetch(domain:example.org)', 'mcp__other__*']}})
+        self.approve()
+        self.assertEqual(self.state['step'], STEP_INTEGRATE)
+        self.assertIn('--allowedTools', self.argv)
+        self.history.assert_not_called()
+
+    def test_no_repeat_keeps_read_only_diff(self):
+        self.project['validation']['steps'].append(dict(name='other', command=['unused-program']))
+        self.load()
+        self.approve()
+        self.assertNotIn('--allowedTools', self.argv)
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], 'Read,Grep,Glob,Bash')
+        self.assertEqual(self.state['step'], STEP_INTEGRATE)
+
+    def test_scoped_read_denial_keeps_unrelated_changes_reviewable_without_bash(self):
+        write_json(self.repo / '.claude/settings.json',
+                   {'permissions': {'deny': ['Read(./private.txt)', 'Read(**/notes.txt)']}})
+        self.approve()
+        self.assertIn('Read(./private.txt)', self.argv)
+        self.assertNotIn('Bash', self.argv[self.argv.index('--tools') + 1])
+        self.assertNotIn('--allowedTools', self.argv)
+        self.assertNotIn('Second note.', self.prompt)
+        self.assertIn('Read the blue label', self.prompt)
+        self.assertIn('-red', self.prompt)
+        self.assertIn('+blue', self.prompt)
+        self.assertEqual(self.state['step'], STEP_INTEGRATE)
+        for call in self.history.call_args_list:
+            self.assertIn(self.state['base'] + '...' + self.state['candidate'], call.args)
+            self.assertIn('--no-renames', call.args)
+
+    def test_no_tools_cannot_approve_even_with_the_right_version(self):
+        write_json(self.home / '.claude/settings.json', {'permissions': {'deny': ['Read']}})
+        with self.assertRaisesRegex(TaskBlocked, 'cannot inspect') as block:
+            self.approve()
+        self.assertEqual(block.exception.kind, 'technical')
+        self.assertIn('try again', block.exception.reason)
+        self.assertEqual(self.argv[self.argv.index('--tools') + 1], '')
+        self.assertNotIn('Second note.', self.prompt)
+        self.assertNotIn('+blue', self.prompt)
+        self.history.assert_not_called()
+        result = self.pipeline.ctx.account.call_args.args[-1]
+        self.assertTrue(result.ok)
+        self.assertEqual(result.structured['verdict'], 'APPROVED')
+        self.assertEqual(result.structured['sha'], self.state['candidate'])
+        self.assertEqual(self.state['step'], STEP_REVIEW)
+        self.assertIsNone(self.state.get('last_review'))
+        self.assertIsNone(self.state.get('verdict'))
+        self.assertFalse((self.root / 'reports/gates').exists())
+        self.pipeline.ctx.log.warn.assert_called_once()
+        self.assertEqual(self.pipeline.ctx.log.warn.call_args.kwargs['summary'], block.exception.reason)
+        # A later dispatch with the same cached adapter checks the corrected settings afresh.
+        write_json(self.home / '.claude/settings.json', {'permissions': {'deny': ['WebFetch']}})
+        self.approve()
+        self.assertEqual(self.state['step'], STEP_INTEGRATE)
+
+    def test_protected_change_blocks_second_approval_before_reading_any_patch(self):
+        write_json(self.repo / '.claude/settings.json', {'permissions': {'ask': ['Read(./private/**)']}})
+        self.changes += b'private/removed.txt\0'
+        self.diff += b'-protected material\n'
+        with self.assertRaisesRegex(TaskBlocked, 'cannot inspect'):
+            self.approve(second=True)
+        self.assertEqual(self.state['step'], STEP_REVIEW)
+        self.assertEqual(self.state['second_review']['state'], 'pending')
+        self.assertNotIn('verdict', self.state['second_review'])
+        self.assertNotIn('protected material', self.prompt)
+        self.history.assert_called_once()
+        self.assertIn('--name-only', self.history.call_args.args)
+        self.assertFalse((self.root / 'reports/gates').exists())
+
+    def test_missing_inspection_cannot_enter_format_recovery(self):
+        write_json(self.repo / '.claude/settings.local.json', {'permissions': {'deny': ['Read(./label.txt)']}})
+        with self.assertRaisesRegex(TaskBlocked, 'cannot inspect'):
+            self.approve(malformed=True)
+        self.assertNotIn('protocol_recovery', self.state)
+        self.assertNotIn('+blue', self.prompt)
+
+    def test_incomplete_or_sensitive_comparison_is_never_shared_or_approved(self):
+        write_json(self.home / '.claude/settings.json', {'permissions': {'deny': ['Bash']}})
+        for diff in (b'', b'Binary files a/label.txt and b/label.txt differ\n', b'+\xff',
+                     b'+password=placeholder', b'+oversize' + b'x' * context.INPUT_BYTES):
+            with self.subTest(diff=diff[:25]):
+                self.diff = diff
+                with self.assertRaisesRegex(TaskBlocked, 'cannot inspect'):
+                    self.approve()
+                self.assertEqual(self.state['step'], STEP_REVIEW)
+                self.assertNotIn('placeholder', self.prompt)
+                self.assertNotIn('oversize', self.prompt)
+                self.assertNotIn('Binary files', self.prompt)
+                self.assertNotIn('--allowedTools', self.argv)
+
+    def test_post_merge_review_cannot_record_a_blind_approval(self):
+        write_json(self.home / '.claude/settings.json', {'permissions': {'deny': ['Read']}})
+        with self.assertRaisesRegex(TaskBlocked, 'cannot inspect'):
+            self.approve(audit=True)
+        self.assertEqual(self.state['integrated_sha'], self.state['candidate'])
+        self.assertNotIn('audits', self.state)
+        self.assertFalse((self.root / 'reports/gates').exists())
 
     def test_denied_references_are_never_opened(self):
         private = ['tasks/.env', 'tasks/private.key', 'tasks/credentials.txt', 'tasks/project.json',

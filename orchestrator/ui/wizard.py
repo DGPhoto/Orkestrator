@@ -650,8 +650,13 @@ def review_denials(repo, env):
                 for rule in rules:
                     if not isinstance(rule, str):
                         return None
+                    # These tools are already absent from --tools. A restriction on
+                    # one of them changes neither file access nor the check command.
+                    if re.fullmatch(r'(?:WebFetch|WebSearch|Edit|Write|NotebookEdit|Agent|Task|Skill|ToolSearch'
+                                    r'|mcp__[\w*.-]+)(?:\([^()\r\n]*\))?', rule):
+                        continue
                     denied.add('Bash')
-                    if rule.partition('(')[0] in ('Bash', 'PowerShell', 'Edit', 'Write', 'NotebookEdit'):
+                    if rule.partition('(')[0] in ('Bash', 'PowerShell'):
                         continue
                     # Only carry simple rules whose CLI anchor and spelling are unchanged.
                     # Never combine negated patterns across sources or pass arbitrary flags.
@@ -673,9 +678,12 @@ def restricted_review(denied, check=None):
     base = AGENT_COMMANDS['claude'][1]
     tools = 'Read,Grep,Glob' if denied is not None else ''
     allow = []
-    if check and denied == []:
+    if denied == []:
+        # dontAsk keeps the provider's read-only commands (including git diff)
+        # available even when the validation step cannot be repeated.
         tools += ',Bash'
-        allow = ['--allowedTools', f'Bash({check})']
+        if check:
+            allow = ['--allowedTools', f'Bash({check})']
     # Separate CLI arguments preserve each scoped rule. The following -p ends the list.
     return [base[0], '--restricted', '--strict-mcp-config', '--tools', tools, *allow,
             *base[1:3], 'mcp__*', *(denied or []), *base[3:]]
