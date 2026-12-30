@@ -3,6 +3,7 @@ import datetime as dt
 import json
 from collections import Counter, defaultdict
 from graphlib import CycleError, TopologicalSorter
+from math import floor
 from statistics import median
 
 
@@ -95,6 +96,12 @@ def _observations(events):
     return releases, rows, damaged
 
 
+def _approval_matches_time(decision, boundary):
+    # Saved approvals truncate to whole seconds. A tie at that precision
+    # confirms the action but provides no measurable subsecond wait.
+    return decision >= boundary or decision == floor(boundary)
+
+
 def _approvals(recorded, releases):
     """Approval events have no task id. Use the structured keys of the saved decisions."""
     by_task = defaultdict(list)
@@ -108,7 +115,7 @@ def _approvals(recorded, releases):
         _, tid, approval, stage = parts
         at = epoch(item.get('at'))
         if (isinstance(tid, str) and isinstance(approval, str) and isinstance(stage, str)
-                and at is not None and releases.get(tid) is not None and at >= releases[tid]):
+                and at is not None and releases.get(tid) is not None and _approval_matches_time(at, releases[tid])):
             by_task[tid].append((approval, stage, at))
     return by_task
 
@@ -131,6 +138,9 @@ def _task(tid, ready, rows, approvals):
     finished = last = None
     changes = repeated = base_repeat = answers = audits = defects = 0
     base_rechecks = set()
+    review_sha = None
+    reviewed_twice = repeat_second = False
+    answer_seen = False
     approval_waits = []
     agent_started = False
     if ready is None:
@@ -180,11 +190,11 @@ def _task(tid, ready, rows, approvals):
             continue
         if name == 'blocked' and data.get('approval'):
             matches = [end for approval, stage, end in approvals
-                       if approval == data['approval'] and stage == data.get('stage') and end >= at]
+                       if approval == data['approval'] and stage == data.get('stage') and _approval_matches_time(end, at)]
             if not matches:
                 issues.add('missing_approval')
                 phase = None
-            elif ready is not None and min(matches) > ready:
+            elif ready is not None and min(matches) > max(ready, at):
                 if phase == 'queue':
                     approval_waits.append((at, min(matches)))
                 else:
@@ -203,8 +213,12 @@ def _task(tid, ready, rows, approvals):
             switch(new, at, valid=phase == 'queue' and new is not None)
             owner = process
             agent_started = False
+            answer_seen = False
             if new:
                 runs[new] += 1
+            if new != 'review':
+                repeat_second = False
+                review_sha = None
             if new == 'integration':
                 base_rechecks.clear()
         elif name in _START or name == 'protocol_recovery':
@@ -222,6 +236,21 @@ def _task(tid, ready, rows, approvals):
             skipped = name == 'second_review_skipped' and phase == 'review' and not agent_started
             if skipped:
                 runs['review'] -= 1
+                repeat_second = False
+            if name == 'gate':
+                sha = data.get('sha')
+                if data.get('second') is True:
+                    reviewed_twice = isinstance(sha, str) and bool(sha) and sha == review_sha
+                    base_rechecks.discard('review')
+                    if not reviewed_twice:
+                        issues.add('unmatched_second_review')
+                    elif repeat_second:
+                        base_rechecks.add('review')
+                    repeat_second = False
+                else:
+                    # The engine can require both reviews even when the first requests changes.
+                    repeat_second = 'review' in base_rechecks and reviewed_twice and data.get('verdict') != 'STOP'
+                    review_sha, reviewed_twice = sha, False
             switch('publishing' if name == 'validation_ok' else 'queue', at,
                    valid=phase in _END[name], bucket='setup' if skipped else None)
             if name == 'integrated':
@@ -230,11 +259,14 @@ def _task(tid, ready, rows, approvals):
             switch('queue', at, valid=phase not in _WAIT and phase != 'queue')
         elif name in ('blocked', 'service_wait'):
             wait = 'operator' if name == 'blocked' else 'quota' if data.get('status') == 'WAITING_QUOTA' else 'service'
+            answer_seen = False
             if phase != wait:
                 switch(wait, at, valid=phase not in _WAIT)
-        elif name == 'answer' and phase == 'operator':
+        elif name == 'answer' and not answer_seen:
+            # Journal recovery can log the same answer again before work resumes.
+            answer_seen = True
             answers += 1
-            switch('queue', at)
+            switch('queue', at, valid=phase == 'operator')
         elif name == 'resumed' and phase in ('quota', 'service', 'acquisition'):
             switch('queue', at)
         elif name == 'requeued' and phase == 'operator':
@@ -245,8 +277,7 @@ def _task(tid, ready, rows, approvals):
         if name in _BASE:
             changes += 1
             base_rechecks = {'validation', 'review'}
-        elif name == 'validation_failed' or name == 'gate':
-            # Later corrections and any second opinion have a separate cause.
+        elif name in ('validation_failed', 'gate', 'second_review_skipped'):
             base_rechecks.clear()
 
     if finished is None:

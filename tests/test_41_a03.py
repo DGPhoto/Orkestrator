@@ -117,6 +117,81 @@ class Measurements(unittest.TestCase):
         self.assertEqual(report['repeats']['validation'], 2)
         self.assertEqual(report['base_repeat_seconds'], 2)
 
+    def test_answer_without_block_leaves_the_unknown_wait_unattributed(self):
+        events = [added(0, 'A'), event(1, 'A', 'step_start', step='review'),
+                  event(2, 'A', 'review_start'), event(4, 'A', 'gate', verdict='STOP'),
+                  event(9, 'A', 'answer'), event(10, 'A', 'requeued'),
+                  event(11, 'A', 'step_start', step='develop'), event(12, 'A', 'develop_start'),
+                  event(14, 'A', 'develop_done'), event(15, 'A', 'step_start', step='integrate'),
+                  event(16, 'A', 'integrated')]
+        for replay in (False, True):
+            with self.subTest(replay=replay):
+                records = events[:5] + ([event(10, 'A', 'answer')] if replay else []) + events[5:]
+                report = telemetry.measure([task('A')], records)
+                self.assertFalse(report['complete'])
+                self.assertIn('unmatched_boundary', report['tasks'][0]['issues'])
+                self.assertEqual(report['manual_interventions'], 1)
+                self.assertEqual(report['duration_seconds'], 16)
+                self.assertEqual(report['unattributed_seconds'], 5)
+                self.assertEqual(report['seconds'], dict(queue=4, setup=2, review=2, development=2, integration=1))
+
+    def test_refresh_repeats_both_reviews_of_the_updated_candidate(self):
+        def checks(start, sha, *, skip=False, verdict='APPROVED'):
+            records = [event(start, 'A', 'step_start', step='publish'),
+                       event(start + 1, 'A', 'validation_start'), event(start + 5, 'A', 'validation_ok'),
+                       event(start + 6, 'A', 'published'), event(start + 7, 'A', 'step_start', step='review'),
+                       event(start + 8, 'A', 'review_start'), event(start + 10, 'A', 'gate', sha=sha, verdict=verdict),
+                       event(start + 11, 'A', 'step_start', step='review')]
+            if skip:
+                return records + [event(start + 12, 'A', 'second_review_skipped')]
+            return records + [event(start + 12, 'A', 'review_start', second=True),
+                              event(start + 15, 'A', 'gate', sha=sha, second=True, verdict='APPROVED')]
+
+        for skip_before, skip_after, fix, expected, review_time in (
+                (False, False, False, 9, 10), (True, False, False, 6, 7),
+                (False, True, False, 6, 7), (False, False, True, 9, 15)):
+            with self.subTest(skip_before=skip_before, skip_after=skip_after, fix=fix):
+                events = [added(0, 'A'), *checks(0, 'original', skip=skip_before),
+                          event(16, 'A', 'step_start', step='integrate'), event(17, 'A', 'refresh'),
+                          *checks(18, 'updated', skip=skip_after, verdict='CHANGES_REQUIRED' if fix else 'APPROVED')]
+                if fix:
+                    events += [event(34, 'A', 'step_start', step='develop'), event(35, 'A', 'develop_done'),
+                               *checks(36, 'corrected')]
+                events += [event(52, 'A', 'step_start', step='integrate'), event(53, 'A', 'integrated')]
+                report = telemetry.measure([task('A')], events)
+                self.assertTrue(report['complete'])
+                self.assertEqual(report['base_repeat_seconds'], expected)
+                self.assertEqual(report['seconds']['review'], review_time)
+
+    def test_whole_second_approval_matches_fractional_release_and_announcement(self):
+        events = [added(10.25, 'A'), event(10.5, 'A', 'blocked', approval='first', stage='start'),
+                  event(11, 'A', 'step_start', step='integrate'), event(12, 'A', 'integrated')]
+        key = json.dumps([1, 'A', 'first', 'start'])
+        report = telemetry.measure([task('A')], events, recorded={key: {'at': iso(10)}})
+        self.assertTrue(report['complete'])
+        self.assertEqual(report['manual_interventions'], 1)
+        self.assertEqual(report['seconds']['queue'], 0.75)
+        self.assertEqual(report['seconds'].get('operator', 0), 0)
+        earlier = telemetry.measure([task('A')], events, recorded={key: {'at': iso(9)}})
+        self.assertIn('missing_approval', earlier['tasks'][0]['issues'])
+        self.assertEqual(earlier['manual_interventions'], 0)
+
+    def test_second_review_needs_matching_candidate_evidence(self):
+        events = [added(0, 'A')]
+        for start, sha in ((0, 'original'), (10, 'updated')):
+            events += [event(start, 'A', 'step_start', step='review'),
+                       event(start + 2, 'A', 'gate', sha=sha, verdict='APPROVED'),
+                       event(start + 3, 'A', 'step_start', step='review'),
+                       event(start + 6, 'A', 'gate', sha=sha if start == 0 else 'other',
+                             second=True, verdict='APPROVED'),
+                       event(start + 7, 'A', 'step_start', step='integrate'),
+                       event(start + 8, 'A', 'refresh' if start == 0 else 'integrated')]
+        report = telemetry.measure([task('A')], events)
+        self.assertFalse(report['complete'])
+        self.assertIn('unmatched_second_review', report['tasks'][0]['issues'])
+        self.assertEqual(report['base_repeat_seconds'], 2)
+        self.assertEqual(report['seconds']['review'], 10)
+
     def test_concurrent_approvals_only_delay_a_ready_task_once(self):
         plan = [task('A'), task('B', 'A')]
         events = [added(1, 'A', 'B'), event(2, 'A', 'step_start', step='integrate'),
@@ -313,6 +388,20 @@ class Integration(unittest.TestCase):
         self.assertFalse(model['telemetry']['complete'])
         self.assertEqual(model['telemetry']['tasks'][0]['issues'], [])
         self.assertTrue(any('activity history' in problem for problem in model['problems']))
+
+    def test_first_step_in_progress_is_not_a_damaged_delivery(self):
+        self.write('state/tasks/A.json', {'status': 'DEVELOPING', 'started': True, 'step': 'develop',
+                                          'job': {'step': 'develop', 'started': 2}})
+        records = [added(1, 'A'), event(2, 'A', 'step_start', step='develop'),
+                   event(3, 'A', 'develop_start')]
+        (self.root / 'logs').mkdir()
+        (self.root / 'logs/events.jsonl').write_text('\n'.join(map(json.dumps, records)), encoding='utf-8')
+        model = self.collect()
+        self.assertIsNone(model['telemetry']['duration_seconds'])
+        for render in (progress_report.render_terminal, progress_report.render_html, progress_report.render_markdown):
+            text = render(model)
+            self.assertIn('first merge', text)
+            self.assertNotIn('Timing records are incomplete', text)
 
     def test_recording_and_reporting_do_not_change_real_selection(self):
         self.write('project.json', {

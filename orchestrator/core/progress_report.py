@@ -982,8 +982,10 @@ def _timing_lines(project):
         return []
     path = timing['critical_path']
     if not path:
-        if project['progress']['done'] or any(row['seconds'] for row in timing['tasks']):
+        if project['progress']['done'] or any(row.get('integrated_at') is not None for row in timing['tasks']):
             return ['Critical path unavailable. Timing records are incomplete.']
+        if any(row['seconds'] for row in timing['tasks']):
+            return ['The critical path can be measured after the first merge.']
         return []
 
     def elapsed(value):
