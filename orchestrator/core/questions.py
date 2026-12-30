@@ -518,7 +518,8 @@ class Questions:
                 if q.get('quarantine') != quarantine:
                     continue
                 blocked = list(dict.fromkeys(q.get('blocked_tasks', []) + (blocked or [])))
-                if q.get('sha') != sha:
+                # A failed read is not evidence that the branch has changed.
+                if sha and q.get('sha') != sha:
                     # Save the replacement and the withdrawal together.
                     q.update(status=WITHDRAWN, decision='The branch changed again. Check the new question.',
                              answered_at=iso(self.clock.now()))

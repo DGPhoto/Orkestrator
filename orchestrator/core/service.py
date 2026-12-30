@@ -26,12 +26,12 @@ from .diskspace import is_disk_full
 from .email_notify import EmailNotices
 from .eventlog import LEVELS, EventLog, read_events
 from .gitops import GitError, IntegrityError, StopRequested
-from .pipeline import (STEP_AUDIT, BranchQuarantine, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
+from .pipeline import (STEP_AUDIT, BranchQuarantine, CloneBusy, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
                    priority_rank, task_approvals, task_conflicts, tasks_by_id, validate_plan, with_scope_added)
-from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, Questions, asked, assistant,
-                        QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
+from .questions import (ACCEPT, CHECK, HOLD, LIFT, OPEN, PAUSE, RESTART, REWORK, STEP_WORDS, WITHDRAWN, Questions,
+                        asked, assistant, QUOTA_RAISE, QUOTA_SWITCH, QUOTA_WAIT, resolve)
 from .procs import (CommandNotFound, ProcessRegistryError, confirm_ended, process_scope, residual_processes, scan_processes)
 from . import quota_policy
 from .quota_watch import CHECK_SECONDS, QuotaWatch, pool_labels
@@ -1356,6 +1356,7 @@ class Service:
         self.drain_accounting()
         self.refresh_process_holds()
         self.replay_answer()
+        self._publish_quarantines()
         self.process_control()
         from .managed import check_drain
         check_drain(self)
@@ -1450,6 +1451,16 @@ class Service:
     def quarantined(self, rid, branch):
         return (self.svc.get('quarantined') or {}).get(f'{rid}:{branch}')
 
+    def _branch_hold(self, rid, branch):
+        hold = self.quarantined(rid, branch)
+        if not hold:
+            return None
+        if hold.get('pending_tasks') and not hold.get('question'):
+            return Hold(WAITING_SERVICE, f'checking branch {branch}',
+                        f'waits for the version of branch {branch} to be checked automatically')
+        return Hold(WAITING_SERVICE, f'branch {branch} in quarantine',
+                    f'waits: branch {branch} must be checked first, see the open questions')
+
     @staticmethod
     def _branch_version(g, d, branch, online, *, fetch=False):
         """Use the same source as Pipeline.integration_head, including local-only projects."""
@@ -1463,16 +1474,59 @@ class Service:
         """Snapshot the clone for the question without fetching another version."""
         d = self.pipeline.integration_dir(rid, branch)
         lock = self.pipeline.clone_lock(d)
-        if not d.exists() or not lock.acquire(blocking=False):
-            return None
+        if not lock.acquire(blocking=False):
+            raise CloneBusy('The integration clone is in use')
         try:
+            if not d.exists():
+                return None
             online = self.config.repo(rid).get('push', True)
             return self._branch_version(self.pipeline.git('_integration'), d, branch, online)
-        except (OrchestratorError, OSError):
-            # Even an unreadable clone must stay protected. Choice 2 allows a new check.
-            return None
         finally:
             lock.release()
+
+    def _publish_quarantines(self):
+        """Retry pending reports once per turn, including after a restart."""
+        if self._unknown_processes or self.svc.get('answer_journal_error'):
+            return
+        for key, hold in (self.svc.get('quarantined') or {}).items():
+            blocked = hold.get('pending_tasks')
+            if not blocked and 'head' in hold and hold['head'] is None:
+                # Earlier builds could publish a question during contention. Give a verified
+                # version a fresh number so an answer already in the inbox cannot accept it.
+                old = self.questions.get(hold.get('question'))
+                # The replacement may already be saved if the service stopped before save_svc.
+                if old and old['status'] in (OPEN, WITHDRAWN) and not old.get('sha'):
+                    blocked = old.get('blocked_tasks')
+            if not blocked:
+                continue
+            rid, branch = key.split(':', 1)
+            if any(self.task(tid)['repository'] == rid for tid in self._process_holds):
+                continue
+            try:
+                head = self._quarantine_head(rid, branch)
+            except (OrchestratorError, OSError) as ex:
+                if self._disk_error(ex):
+                    raise
+                continue  # Another step owns the clone or the read failed. Keep any open question.
+            # A failure during initial setup can require a person before a branch even exists.
+            # For a tracked branch a missing reference must never create a versionless question.
+            if not head and (hold.get('question') or self.store.integration(rid, branch)):
+                continue
+            version = f', version {head[:12]}' if head else ''
+            q, _ = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='quarantine',
+                                      topic='quarantine', values={'branch': f'{branch} ({rid}{version})'},
+                                      problem=f'Branch {branch} ({rid}) in quarantine: {hold["reason"]}',
+                                      blocked=blocked, category='technical', branch=branch, sha=head, quarantine=key)
+            # The activity and email alerts direct the operator to the open question.
+            announce = hold.get('question') != q['id']
+            hold.update(question=q['id'], head=q['sha'])
+            hold.pop('pending_tasks', None)
+            self.save_svc()
+            if announce:
+                self.log.critical('INTEGRATOR', f'Branch {branch} of {rid} is on hold. {hold["reason"]}',
+                                  task=blocked[0], event='quarantine', question=q['id'])
+                self.announce(q)
+                self.notify('safe_mode', f'quarantine:{key}:{q["id"]}', f'{q["id"]}: {q["summary"]}')
 
     def deps_state(self, task, states, probe=True):
         """(soddisfatte, motivo). Il codice delle dipendenze deve essere nella base del task."""
@@ -1668,8 +1722,9 @@ class Service:
         rid, ib = task['repository'], task['integration_branch']
         if self.process_blocker(task) is not None:
             return Hold('conflict', 'process', 'waits: an earlier process has not ended yet')
-        if self.quarantined(rid, ib):
-            return Hold(WAITING_SERVICE, 'quarantine', f'waits: branch {ib} must be checked first, see the open questions')
+        branch_hold = self._branch_hold(rid, ib)
+        if branch_hold:
+            return branch_hold
         if not self.services.usable(f'network:{rid}'):
             return Hold(WAITING_SERVICE, 'network', f'waits: the repository {rid} cannot be reached')
         return self._agent_hold(agent, STEP_AUDIT, self._agent_lane(agent))
@@ -1741,9 +1796,9 @@ class Service:
             whose = 'an earlier step of this task' if holder == tid else holder
             return Hold('conflict', 'Earlier processes may still be running',
                         f'waits: a process left by {whose} has not ended yet')
-        if self.quarantined(rid, ib):
-            return Hold(WAITING_SERVICE, f'branch {ib} in quarantine',
-                        f'waits: branch {ib} must be checked first, see the open questions')
+        branch_hold = self._branch_hold(rid, ib)
+        if branch_hold:
+            return branch_hold
         agent = self.pipeline.agent_for(step, s, task)
         role = AGENT_STEPS.get(step) if agent else None
         step_lane = self._step_lane(task, step, running_steps, workers)
@@ -1976,19 +2031,13 @@ class Service:
             t.update(status=WAITING_SERVICE, waiting_reason=f'{ex.sid}: needs a person')
         elif kind == 'BranchQuarantine':
             qkey = f'{ex.repo}:{ex.branch}'
-            head = self._quarantine_head(ex.repo, ex.branch)
-            version = f', version {head[:12]}' if head else ''
-            self.log.critical('INTEGRATOR', f'Branch {ex.branch} of {ex.repo} in quarantine: {ex.reason}. Nothing is written until this is solved',
-                              task=tid, event='quarantine')
-            q, new = self.questions.ask(task=None, recipient=self.config.route_question('technical'), kind='quarantine',
-                                        topic='quarantine', values={'branch': f'{ex.branch} ({ex.repo}{version})'},
-                                        problem=f'Branch {ex.branch} ({ex.repo}) in quarantine: {ex.reason}',
-                                        blocked=[tid], category='technical', branch=ex.branch, sha=head, quarantine=qkey)
-            self.svc.setdefault('quarantined', {})[qkey] = {
-                'reason': ex.reason, 'since': iso(self.clock.now()), 'question': q['id'], 'head': head}
-            if new:
-                self.announce(q)
-                self.notify('safe_mode', f'quarantine:{qkey}:{q["id"]}', f'{q["id"]}: {q["summary"]}')
+            # Protect the branch before saving the finished step. A concurrent step can still
+            # own the clone, so keep the previous question and its version until we can read it.
+            hold = self.svc.setdefault('quarantined', {}).setdefault(qkey, {'since': iso(self.clock.now())})
+            hold['reason'] = ex.reason
+            if tid not in hold.setdefault('pending_tasks', []):
+                hold['pending_tasks'].append(tid)
+            self.save_svc()
             t['status'] = READY if t.get('status') != DONE else DONE
         else:
             t['counters']['errors'] = t['counters'].get('errors', 0) + 1
@@ -2172,6 +2221,8 @@ class Service:
         if limited or self.quota.holding or any((states.get(t['id']) or {}).get('development_wait') for t in remaining):
             return SVC_WAITING_QUOTA, 'waiting for the usage limit of an AI service to end'
         if self.svc.get('quarantined'):
+            if all(h.get('pending_tasks') and not h.get('question') for h in self.svc['quarantined'].values()):
+                return SVC_DEGRADED, 'the branch version will be checked automatically'
             return SVC_WAITING_HUMAN, 'a branch of the project must be checked'
         return SVC_DEGRADED, 'a service cannot be reached; it is tried again automatically' if waits \
             else 'a service needed by the next tasks is not available'

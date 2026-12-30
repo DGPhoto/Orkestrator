@@ -8,7 +8,7 @@ from orchestrator.core.questions import ANSWERED, OPEN, WITHDRAWN
 from orchestrator.core.util import iso
 
 
-class BranchEnv(Env):
+class BranchReport(Env):
     def setUp(self):
         dates = patch.dict(os.environ, GIT_AUTHOR_DATE='2026-01-01T00:00:00Z',
                            GIT_COMMITTER_DATE='2026-01-01T00:00:00Z', GIT_CONFIG_NOSYSTEM='1')
@@ -20,6 +20,9 @@ class BranchEnv(Env):
         self.clone = self.svc.pipeline.integration_dir('app', 'dev')
         self.version = self.advance('outside change')
         self.svc.tick()
+        self.assertEqual(self.svc.jobs['T1'].outcome[0], 'BranchQuarantine')
+
+    def publish(self):
         self.svc.tick()
         [self.q] = self.svc.questions.items(OPEN)
         self.assertEqual(self.q['quarantine'], 'app:dev')
@@ -35,12 +38,117 @@ class BranchEnv(Env):
     def restart(self):
         self.svc.release()
         self.svc = self.service(approve=False)
-        self.q = self.svc.questions.get(self.q['id'])
+        if hasattr(self, 'q'):
+            self.q = self.svc.questions.get(self.q['id'])
 
     def assert_protected(self):
         self.assertEqual(self.q['status'], OPEN)
         self.assertTrue(self.svc.quarantined('app', 'dev'))
         self.assertEqual(self.svc.store.integration('app', 'dev')['head'], self.base)
+
+    def report_while_busy(self):
+        with patch.object(self.svc.pipeline, 'clone_lock') as lock:
+            lock.return_value.acquire.return_value = False
+            self.svc.tick()
+            lock.return_value.acquire.assert_called_with(blocking=False)
+        self.assertTrue(self.svc.quarantined('app', 'dev'))
+        self.assertFalse(self.svc.jobs)
+        self.assertEqual(self.svc.store.integration('app', 'dev')['head'], self.base)
+
+
+class BusyReports(BranchReport):
+    def test_busy_at_first_report_then_free_after_restart(self):
+        self.report_while_busy()
+        self.assertFalse(self.svc.questions.items())
+        self.assertNotIn('open questions', self.svc.svc['status_reason'])
+        activity = self.instance / 'logs' / 'activity.log'
+        self.assertNotIn('check the open questions', activity.read_text(encoding='utf-8'))
+        self.restart()
+        self.publish()
+        self.assertIn(self.q['id'], activity.read_text(encoding='utf-8'))
+        self.assertEqual(self.q['sha'], self.version)
+        self.assertEqual(self.q['blocked_tasks'], ['T1'])
+        self.assertEqual(self.svc.quarantined('app', 'dev')['head'], self.version)
+        self.assertTrue(self.answer('1')['ok'])
+        self.assertEqual(self.svc.store.integration('app', 'dev')['head'], self.version)
+        self.assertFalse(self.svc.quarantined('app', 'dev'))
+
+    def test_change_online_while_first_report_waits_cannot_be_accepted(self):
+        self.report_while_busy()
+        self.assertFalse(self.svc.questions.items())
+        self.advance('changed while the clone was busy')
+        self.publish()
+        self.assertEqual(self.q['sha'], self.version)
+        self.assertFalse(self.answer('1. Checked.', lift=True)['ok'])
+        self.assert_protected()
+
+    def test_temporary_read_error_does_not_publish_an_unverified_version(self):
+        with patch.object(Git, 'remote_ref', side_effect=OSError('temporarily unavailable')):
+            self.svc.tick()
+        self.assertTrue(self.svc.quarantined('app', 'dev'))
+        self.assertFalse(self.svc.questions.items())
+        self.publish()
+        self.assertEqual(self.q['sha'], self.version)
+        self.assertTrue(self.answer('1')['ok'])
+
+    def test_missing_reference_after_contention_keeps_the_report_pending(self):
+        self.report_while_busy()
+        with patch.object(Git, 'remote_ref', return_value=None):
+            self.svc.tick()
+        self.assertTrue(self.svc.quarantined('app', 'dev'))
+        self.assertFalse(self.svc.questions.items())
+        self.publish()
+        self.assertEqual(self.q['sha'], self.version)
+        self.assertTrue(self.answer('1')['ok'])
+
+
+class ParallelReports(BranchReport):
+    def project(self):
+        project = super().project()
+        project['workers']['development'] = 2
+        project['agents']['alpha']['max_sessions'] = 2
+        return project
+
+    def plan(self):
+        plan = super().plan()
+        plan['tasks'].append(self.task('T2', ['other/*']))
+        return plan
+
+    def setUp(self):
+        super().setUp()
+        # Two steps have seen the same change. The second reports it one turn later.
+        second = self.svc.jobs['T2']
+        self.assertEqual(second.outcome[0], 'BranchQuarantine')
+        with patch.object(second, 'outcome', None):
+            self.publish()
+        self.report_while_busy()
+        self.assertEqual(self.svc.questions.items(OPEN), [self.q])
+        self.assertEqual(self.svc.quarantined('app', 'dev')['head'], self.version)
+
+    def test_busy_second_report_preserves_the_open_question(self):
+        first = self.q
+        self.publish()
+        self.assertEqual(self.q['id'], first['id'])
+        self.assertEqual(self.q['blocked_tasks'], ['T1', 'T2'])
+        self.assertTrue(self.answer('1')['ok'])
+
+    def test_new_version_after_contention_requires_a_new_answer(self):
+        later = self.advance('changed before the second report could be checked')
+        git(self.clone, 'fetch', '-q', 'origin')
+        self.svc.tick()
+        [replacement] = self.svc.questions.items(OPEN)
+        self.assertEqual(self.q['status'], WITHDRAWN)
+        self.assertEqual(replacement['sha'], later)
+        self.assertEqual(replacement['blocked_tasks'], ['T1', 'T2'])
+        self.assertFalse(self.answer('1')['ok'])
+        self.assertEqual(self.svc.quarantined('app', 'dev')['question'], replacement['id'])
+        self.assertEqual(self.svc.store.integration('app', 'dev')['head'], self.base)
+
+
+class BranchEnv(BranchReport):
+    def setUp(self):
+        super().setUp()
+        self.publish()
 
 
 class BranchAnswers(BranchEnv):
@@ -138,6 +246,16 @@ class BranchAnswers(BranchEnv):
         self.assertFalse(self.answer('1')['ok'])
         self.assertEqual(self.svc.questions.items(OPEN), [replacement])
 
+    def test_report_without_a_version_cannot_withdraw_a_verified_question(self):
+        same, new = self.svc.questions.ask(task=None, recipient='technical_lead', kind='quarantine',
+                                          problem='Branch dev (app) in quarantine: moved',
+                                          branch='dev', quarantine='app:dev', blocked=['T2'])
+        self.assertFalse(new)
+        self.assertEqual(same['id'], self.q['id'])
+        self.assertEqual(same['sha'], self.version)
+        self.assertEqual(same['blocked_tasks'], ['T1', 'T2'])
+        self.assertTrue(self.answer('1')['ok'])
+
     def use_rc2_state(self):
         self.q.update(sha=None, branch=None)
         self.svc.questions.save()
@@ -159,6 +277,40 @@ class BranchAnswers(BranchEnv):
         git(self.clone, 'fetch', '-q', 'origin')
         self.assertFalse(self.answer('1')['ok'])
         self.assert_protected()
+
+    def use_unverified_question(self):
+        self.q['sha'] = None
+        self.svc.questions.save()
+        self.svc.quarantined('app', 'dev')['head'] = None
+        self.svc.save_svc()
+        self.restart()
+
+    def test_saved_question_without_a_version_is_replaced_before_acceptance(self):
+        self.use_unverified_question()
+        self.svc.tick()
+        [verified] = self.svc.questions.items(OPEN)
+        self.assertEqual(self.q['status'], WITHDRAWN)
+        self.assertFalse(self.answer('1')['ok'])
+        self.assertEqual(self.svc.store.integration('app', 'dev')['head'], self.base)
+        self.assertEqual(verified['sha'], self.version)
+        self.q = verified
+        self.assertTrue(self.answer('1')['ok'])
+        self.assertEqual(self.svc.store.integration('app', 'dev')['head'], self.version)
+
+    def test_restart_between_replacing_an_unverified_question_and_saving_the_hold(self):
+        self.use_unverified_question()
+        with patch.object(self.svc, 'save_svc', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.svc.tick()
+        [verified] = self.svc.questions.items(OPEN)
+        self.assertEqual(verified['sha'], self.version)
+        self.restart()
+        self.svc.tick()
+        self.assertFalse(self.answer('1')['ok'])
+        self.assertEqual(self.svc.quarantined('app', 'dev')['question'], verified['id'])
+        [self.q] = self.svc.questions.items(OPEN)
+        self.assertTrue(self.answer('1')['ok'])
+        self.assertEqual(self.svc.store.integration('app', 'dev')['head'], self.version)
 
     def test_inbox_recovery_after_saving_the_version_before_the_answer(self):
         with patch.object(self.svc, '_record_answer', side_effect=KeyboardInterrupt):
