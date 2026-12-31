@@ -276,6 +276,15 @@ class Git:
     def diff_paths(self, cwd, base, head):
         return [x for x in self.run(cwd, 'diff', '--name-only', '-z', '--no-renames', base, head, '--').split('\0') if x]
 
+    def delta(self, cwd, base, head):
+        """The change between two commits as text, without what depends only on the rest of the project: line numbers,
+        the title of the section and the ids of the files. The lines around each change do count (B01)."""
+        text = self.run(cwd, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--binary', '--full-index',
+                        '-U3', '--inter-hunk-context=0', '--diff-algorithm=myers', '--src-prefix=a/', '--dst-prefix=b/',
+                        base, head, '--')
+        return '\n'.join('@@' if line.startswith('@@ ') else line for line in text.split('\n')
+                         if not line.startswith('index '))
+
     def linked_paths(self, cwd, base, head):
         """Changed files that are symbolic links or links to another repository, also where the system writes
         them as normal files (Windows)."""
@@ -429,3 +438,12 @@ class Git:
         if branch in protected or branch not in allowed_branches:
             raise IntegrityError(f'Push not allowed on {branch}')
         self.run(cwd, 'push', 'origin', f'HEAD:refs/heads/{branch}')
+
+    def push_commit(self, cwd, commit, branch, expected, allowed_branches, protected):
+        """Move the online branch from ``expected`` to ``commit``, only if it is still there (B01). The server compares
+        and moves in one operation; ``commit`` always descends from ``expected``, so nothing is ever overwritten."""
+        if branch in protected or branch not in allowed_branches:
+            raise IntegrityError(f'Push not allowed on {branch}')
+        if not self.ancestor(cwd, expected, commit):
+            raise IntegrityError(f'{commit[:12]} does not descend from {expected[:12]}: nothing was sent to {branch}')
+        self.run(cwd, 'push', f'--force-with-lease=refs/heads/{branch}:{expected}', 'origin', f'{commit}:refs/heads/{branch}')

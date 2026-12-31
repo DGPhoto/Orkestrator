@@ -421,6 +421,14 @@
     "scheduling": {
       "type": "object"
     },
+    "integration": {
+      "type": "object",
+      "description": "B01. How approved tasks enter the integration branch (docs/V41-B01.md).",
+      "properties": {
+        "batch": {"enum": ["on", "off", null], "description": "on: approved tasks enter in groups, with one full validation of the combined result. off: one at a time; each one repeats checks and review when the branch has moved. Absent or null: on for a project made with the wizard and first started with 4.1 or later, off for the others."},
+        "batch_size": {"type": "integer", "minimum": 1, "default": 4, "description": "Most tasks in one group."}
+      }
+    },
     "storage": {
       "type": "object",
       "description": "V05. Absent: 3.x behaviour. github: the repository url is the remote; local/gdrive: the remote is a local copy inside the instance (storage/<repository>.git), created by the engine, and repositories.<id>.url must be omitted.",

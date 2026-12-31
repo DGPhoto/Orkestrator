@@ -112,6 +112,7 @@ DEFAULTS = {
                                                    'plan_complete', 'budget', 'quota']},
     'monitoring': {'loop_seconds': 5, 'report_every_seconds': 15},
     'scheduling': {'step_order': ['integrate', 'review', 'publish', 'develop']},
+    'integration': {'batch': None, 'batch_size': 4},     # B01; batch None: see ``ProjectConfig.batching``
 }
 
 ROOT_FIELD = 'project.json'
@@ -131,6 +132,7 @@ FALLBACKS = {AUTHOR: 'author_fallback', 'reviewer': 'reviewer_fallback'}
 EARLIER_FALLBACK = 'coder_fallback'
 LIMIT_FIELDS = ('warn_at_percent', 'stop_at_percent')      # in the section quota, and in agents.<name>.quota
 BALANCING = ('on', 'off')   # V35: quota.balancing
+BATCH = ('on', 'off')       # B01: integration.batch
 # V36: review.second_mode, review.second_on_quota and the part of the tasks for "sampled".
 SECOND_OFF, SECOND_ALWAYS, SECOND_SAME, SECOND_SAMPLED, SECOND_ON_DEMAND = SECOND_MODES = (
     'off', 'always', 'when_same_llm', 'sampled', 'on_demand')
@@ -319,6 +321,11 @@ class ProjectConfig:
         review = self.data['review']
         return SecondReview(review.get('second_mode', SECOND_OFF), review.get('second_reviewer'),
                             review.get('second_percent', SECOND_PERCENT), review.get('second_on_quota', SECOND_ON_QUOTA[0]))
+
+    def batching(self, default=False):
+        """Approved tasks enter the branch in groups (B01). ``default``: for a project whose settings do not say it."""
+        batch = self.data['integration'].get('batch')
+        return bool(default) if batch is None else batch == 'on'
 
     def _second_errors(self):
         errors, (mode, agent, percent, on_quota) = [], self.second_review
@@ -703,6 +710,11 @@ class ProjectConfig:
                 errors.append(_problem(f'workers.{field}', f'workers.{field} >= 1'))
         if type(w['max_unreviewed_candidates']) is not int or w['max_unreviewed_candidates'] < 0:
             errors.append('workers.max_unreviewed_candidates: a whole number, zero or more')
+        integration = d['integration']
+        if integration.get('batch') not in (None, *BATCH):
+            errors.append('integration.batch: "on" or "off"')
+        if type(integration.get('batch_size')) is not int or integration['batch_size'] < 1:
+            errors.append('integration.batch_size: a whole number, one or more')
         protocol_limit = d['develop'].get('protocol_error_limit')
         if type(protocol_limit) is not int or protocol_limit < 1:
             errors.append('develop.protocol_error_limit: whole number >= 1')

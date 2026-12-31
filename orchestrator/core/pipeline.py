@@ -2015,18 +2015,30 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         return repo, g, br
 
     def integrate(self, task, t, cancel):
-        tid = task['id']
+        rid, ib = task['repository'], task['integration_branch']
+        found = self.mergeable(task, t, cancel)
+        if found is None:
+            return
+        repo, g, br = found
+        with self.clone_lock(self.integration_dir(rid, ib)):
+            self.promotion_guard(cancel)
+            return self._integrate_locked(task, t, repo, g, br, self.repo_cfg(task), rid, ib, t.get('integration_journal'),
+                                          t['candidate'], t['base'], cancel)
+
+    def mergeable(self, task, t, cancel):
+        """Checks before a merge, alone or in a group (B01): the approved candidate is still valid for the present task and
+        nobody touched it. (repo, git, branch), or None if the task needs another step first."""
         rid, ib = task['repository'], task['integration_branch']
         rc = self.repo_cfg(task)
         journal = t.get('integration_journal')
         self.promotion_guard(cancel)
         if not journal and (t.get('gate_mandate') != self.mandate(task, t) or t.get('validation_mandate') != self.mandate(task, t)):
             t.update(step=STEP_DEVELOP, mandate_changed=True, verdict=None, last_review=None, validation_ok=False, agent_status=None)
-            return
+            return None
         if t.get('verdict') != 'APPROVED' or t.get('last_review') != t.get('candidate') or not self.finished(task, t) or not t.get('validation_ok'):
             raise TaskBlocked('technical', 'The review of the task is not valid for the merge', topic='gate_invalid')
         if self.ask_second(task, t):
-            return
+            return None
         missing = self.ctx.missing_approvals(task, 'integrate')
         if missing:
             raise TaskBlocked('human', 'Approvals needed before the merge: ' + ', '.join(missing), {'kind': 'approval'})
@@ -2036,15 +2048,13 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         if t.get('step') != STEP_INTEGRATE or (t.get('redevelop_pending') and not journal):
             # check_repo may have recovered a completed refresh merge. Its new
             # SHA must go through validation/review, not the old integration gate.
-            return
+            return None
         candidate, base = t['candidate'], t['base']
         if journal and (journal.get('branch'), journal.get('base'), journal.get('candidate')) != (ib, base, candidate):
             raise TaskBlocked('technical', 'The record of the merge does not match the candidate', topic='merge_record')
         if rc.get('push', True) and g.remote_ref(repo, br) != candidate:
             raise TaskBlocked('technical', 'The online branch of the candidate changed', topic='branch_changed')
-        with self.clone_lock(self.integration_dir(rid, ib)):
-            self.promotion_guard(cancel)
-            return self._integrate_locked(task, t, repo, g, br, rc, rid, ib, journal, candidate, base, cancel)
+        return repo, g, br
 
     def _integrate_locked(self, task, t, repo, g, br, rc, rid, ib, journal, candidate, base, cancel=None):
         tid = task['id']
@@ -2056,6 +2066,8 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
         current, remote = gi.sha(d), gi.remote_ref(d, ib) if rc.get('push', True) else None
         if not gi.clean(d):
             raise BranchQuarantine(rid, ib, 'The integration clone has uncommitted changes')
+        if journal and journal.get('group'):
+            return self._settle_group(task, t, gi, d, rec, current, current if remote is None else remote)
         if journal:
             if current not in (base, candidate) or (remote is not None and remote not in (base, candidate)) or rec['head'] not in (base, candidate):
                 raise BranchQuarantine(rid, ib, 'The record of the merge does not match the branches')
@@ -2090,10 +2102,44 @@ DIFF dalla base {t['base']} (estratto, controlla anche i file locali {paths}):
             if remote is not None and remote != base:
                 raise BranchQuarantine(rid, ib, 'Unexpected remote version of the integration branch')
             gi.push(d, ib, list(rc['integration_branches']), rc.get('protected_branches', []))
-        rec['head'] = candidate
+        self.record_head(rid, ib, rec, candidate)
+        self.merged(task, t)
+
+    def record_head(self, rid, ib, rec, head):
+        rec['head'] = head
         rec['updated'] = iso(self.ctx.clock.now())
         self.ctx.store.save_integration(rid, ib, rec)
+
+    def _settle_group(self, task, t, gi, d, rec, current, tip):
+        """The move of the branch to the result of a group (B01) was interrupted, or its answer was lost. The branch says
+        what happened: this task entered if the result is there; otherwise nothing moved and it goes back to the queue.
+        ``tip``: the online branch, or the local one if there is no online copy."""
+        tid, rid, ib = task['id'], task['repository'], task['integration_branch']
+        group = t['integration_journal']['group']
+        base, result = group['base'], group['result']
+        if gi.rc(d, 'cat-file', '-e', result + '^{commit}') == 0 and gi.ancestor(d, result, tip):
+            if current != tip:
+                if (current, tip) != (base, result):
+                    raise BranchQuarantine(rid, ib, 'The record of the merge does not match the branches')
+                gi.run(d, 'merge', '--ff-only', result)
+                current = result
+            if rec['head'] != current:
+                if (rec['head'], current) != (base, result):
+                    raise BranchQuarantine(rid, ib, 'The record of the merge does not match the branches')
+                self.record_head(rid, ib, rec, result)
+            return self.merged(task, t)
+        if not current == tip == rec['head']:
+            raise BranchQuarantine(rid, ib, 'The record of the merge does not match the branches')
+        for key in ('integration_journal', 'batch'):
+            t.pop(key, None)
+        self.ctx.log.info('INTEGRATOR', f"{tid}: group {group['n']} was interrupted before {ib} moved; the task is in the queue again",
+                          task=tid, event='interrupted')
+
+    def merged(self, task, t):
+        """The candidate is in the integration branch and the recorded head says so: only the state in memory changes."""
+        tid, ib, candidate = task['id'], task['integration_branch'], t['candidate']
         t.pop('integration_journal', None)
+        t.pop('batch_left', None)
         t.update(status=DONE, step=None, integrated_sha=candidate, done_at=iso(self.ctx.clock.now()))
         external.result(t, 'merged')
         self.note(t, f'merged {candidate[:12]} into {ib}')

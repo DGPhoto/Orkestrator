@@ -26,6 +26,7 @@ from .diskspace import is_disk_full
 from .email_notify import EmailNotices
 from .eventlog import LEVELS, EventLog, read_events
 from .gitops import GitError, IntegrityError, StopRequested, git_config_fingerprint
+from .integration_batch import Batches
 from .pipeline import (STEP_AUDIT, BranchQuarantine, CloneBusy, Interrupted, Pipeline, ServiceHuman, ServiceWait, TaskBlocked,
                        resume_checks)
 from .plan import (ancestors, autonomy_role, compare_revisions, conflict_text, delta, plan_hash, plan_text,
@@ -411,6 +412,7 @@ class Service:
         self.pipeline = Pipeline(self)
         self.mail = EmailNotices(self)       # V53: inactive without notifications.email
         self.log.listeners.append(self.mail.listen)
+        self.batches = Batches(self)         # B01: inactive unless integration.batch is on
         self.quota = BalancedQuota(self)     # V15, V35: inactive without usage limits or balancing in project.json
         # V05: inattivo senza `storage` in project.json. The way to find Google Drive belongs to this
         # computer, not to the project: a second read keeps it.
@@ -965,6 +967,7 @@ class Service:
                     self.log.warn('PLAN', w, event='plan_warning')
                 if errors:
                     raise StartupRefused('The plan is not valid:\n- ' + '\n- '.join(errors))
+                self.batches.first_start()
                 self.install_plan(new, approve_plan_by, 'first installation')
             else:
                 self.verify_installed_plan()
@@ -1662,7 +1665,10 @@ class Service:
             q = self.questions.get(b.get('question'))
             return s['status'], f"{b.get('question') or ''} {block_reason(b, q and self.questions.for_file(q))}".strip()
         if task['id'] in self.jobs:
-            return RUNNING_STATUS[self.jobs[task['id']].step], 'running'
+            others = [x for x in ((s or {}).get('batch') or {}).get('tasks') or [] if x != task['id']]
+            grouped = self.jobs[task['id']].step == STEP_INTEGRATE and s.get('batch') if s else None
+            return RUNNING_STATUS[self.jobs[task['id']].step], 'running' if not grouped else (
+                f"running in group {s['batch']['n']}" + (f" with {', '.join(others)}" if others else ''))
         if s and s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
             return s['status'], english_reason(s.get('waiting_reason'))
         ok, why = self.deps_state(task, states, probe=False)
@@ -1711,16 +1717,21 @@ class Service:
 
         `dispatch` starts the tasks without a Hold while it iterates, so each decision sees the steps just
         started. Status and progress read the same decisions with ``probe=False``: no Git, no AI service."""
-        anc = ancestors(self.plan) if self.plan else {}
+        anc = self.plan_ancestors()
         workers = self.config.data['workers']
         for tid, task, s, step in self.candidates(states):
             if self.stopping:
                 return
+            if tid in self.jobs:
+                continue  # started a moment ago in the group of another task (B01)
             running_steps = [j.step for j in self.jobs.values()]
             with self._as_team(self.quota.team(task, s, step)[0]):
                 hold = (self.blocking_reason(task, s, step, states, anc, running_steps, workers, probe)
                         or (None if external.is_external(task) else self.quota_hold(s, step, probe)))
             yield tid, task, s, step, hold
+
+    def plan_ancestors(self):
+        return ancestors(self.plan) if self.plan else {}
 
     def waiting_tasks(self, states=None):
         """{task: 'waits ...'} for the ready tasks held by a conflict or by a limit, in scheduler order.
@@ -1772,6 +1783,10 @@ class Service:
                               task=tid, event='selected')
             elif s.get('status') in (WAITING_SERVICE, WAITING_BUDGET):
                 self.log.info('SCHEDULER', f'{tid}: resumed by itself ({step})', task=tid, event='resumed')
+            group = self.batches.form(task, s, states) if step == STEP_INTEGRATE else None
+            if group:
+                states.update(self.launch_group(group))
+                continue
             self.launch(task, s, step)
             states[tid] = s
         self._dispatch_audits(states)
@@ -1834,7 +1849,7 @@ class Service:
         return Hold(WAITING_SERVICE, f"{delay['detail']} · next attempt {when}",
                     f'waits: {agent} is close to its usage limit; next attempt at {when}', delay)
 
-    def _step_lane(self, task, step, running_steps, workers):
+    def _step_lane(self, task, step, running_steps, workers, s=None):
         """Hold se i posti per questo tipo di passo sono occupati."""
         if step == STEP_DEVELOP and external.is_external(task):
             if any(self._acquires(j) for j in self.jobs.values()):
@@ -1845,13 +1860,16 @@ class Service:
                 return Hold('busy', 'development workers busy', f'waits for a free development slot (limit: {limit})')
         elif step == STEP_PUBLISH:
             limit = int(workers.get('validation', 1))
-            if running_steps.count(step) >= limit:
+            if self.batches.slots(running_steps) >= limit:
                 return Hold('busy', 'checks busy', f'waits for a free test slot (limit: {limit})')
         elif step == STEP_INTEGRATE:
             for j in self.jobs.values():
                 if j.step == step and j.task['repository'] == task['repository']:
-                    return Hold('busy', 'one merge at a time in each repository',
+                    return Hold('busy', 'one merge at a time in each repository', self.batches.waits(j) or
                                 f"waits for {j.tid}: only one task at a time is merged into {task['repository']}")
+            held = self.batches.hold(task, s, running_steps, workers)
+            if held:
+                return Hold('busy', *held)
         return None
 
     def _agent_lane(self, agent):
@@ -1877,7 +1895,7 @@ class Service:
             return branch_hold
         agent = self.pipeline.agent_for(step, s, task)
         role = AGENT_STEPS.get(step) if agent else None
-        step_lane = self._step_lane(task, step, running_steps, workers)
+        step_lane = self._step_lane(task, step, running_steps, workers, s)
         agent_lane = self._agent_lane(agent)
         unverified = None
         if not (s and s.get('integration_journal')):
@@ -1957,7 +1975,20 @@ class Service:
         return Hold(WAITING_BUDGET, limit[0], f'waits: {limit[1]}') if limit else None
 
     # ------------------------------------------------------------------ esecuzione
-    def launch(self, task, s, step):
+    def launch_group(self, group):
+        """Start the merge of a group (B01). Each task has its own running step, so that every request, a stop and a
+        restart treat it like any other; the step of the first one does the work for all. {task: state}."""
+        ids = group.ids
+        for _, s in group.members:
+            s['batch'] = {'n': group.n, 'tasks': ids, 'phase': group.phase}
+            s.pop('batch_left', None)
+        self.batches.started(group)
+        for task, s in group.members[1:]:
+            self.launch(task, s, STEP_INTEGRATE, lead=ids[0])
+        self.launch(*group.members[0], STEP_INTEGRATE, group=group)     # last: its thread finds the others ready
+        return {task['id']: s for task, s in group.members}
+
+    def launch(self, task, s, step, group=None, lead=None):
         tid = task['id']
         audit = step == STEP_AUDIT      # V36: the task stays completed
         if audit:
@@ -1985,10 +2016,16 @@ class Service:
         job.extra['service_generations'] = {sid: self.services.get(sid).get('generation', 0)
                                             for sid in (agent, f"network:{task['repository']}") if sid}
         job.extra['roles'] = team
+        if group:
+            job.extra['group'] = group
+        elif lead:
+            job.extra['lead'] = lead
         self.jobs[tid] = job
         self.log.info('SCHEDULER', f'{tid}: step {step} started' + (f' with {agent}' if agent else ''), task=tid, agent=agent, event='step_start',
                       step='acquire' if self._acquires(job) else step)
-        if self.inline:
+        if lead:
+            pass  # done by the step of ``lead``, see ``_end_group``
+        elif self.inline:
             self._run_job(job)
         else:
             job.thread = threading.Thread(target=self._run_job, args=(job,), name=f'job-{tid}', daemon=True)
@@ -1999,10 +2036,14 @@ class Service:
         if self.cancel_all.is_set():
             cancel.set()
         self._step.roles = job.extra.get('roles')
+        group = job.extra.get('group')
         try:
             with process_scope(self.process_registry, job.tid, cancel):
-                self.pipeline.run_step(job.task, job.state, job.step, cancel)
-            job.outcome = ('ok', None)
+                if group:
+                    group.run(self.pipeline, cancel)
+                else:
+                    self.pipeline.run_step(job.task, job.state, job.step, cancel)
+            job.outcome = ('ok', None) if group is None else group.outcomes.get(job.tid, ('ok', None))
         except (Interrupted, StopRequested) as ex:
             job.outcome = ('interrupted', ex)
         except ProcessRegistryError as ex:
@@ -2016,6 +2057,19 @@ class Service:
             self._step.roles = None  # without threads the next step runs in this one
         if job.outcome[0] not in ('ok', 'interrupted') and self._disk_error(job.outcome[1]):
             job.outcome = ('disk_full', job.outcome[1])
+        if group:
+            self._end_group(group, job)
+
+    def _end_group(self, group, lead):
+        """The step of the first task ended: so do those of the others. A problem that is not of one task (a stop, the
+        network, the branch) is told once, and the others go back to the queue."""
+        for task, t in group.members:
+            tid = task['id']
+            if tid not in group.outcomes and not t.get('integration_journal'):
+                t.pop('batch', None)
+            if tid != lead.tid:
+                self.jobs[tid].outcome = group.outcomes.get(tid) or (
+                    'interrupted', Interrupted(f'group {group.n} did not finish; the task is in the queue again'))
 
     def reap(self):
         for tid, job in list(self.jobs.items()):
@@ -2028,6 +2082,8 @@ class Service:
             del self.jobs[tid]
             if job.agent:
                 self.quota.due = 0.0  # it has just used some of its quota: look before the next step
+            if job.extra.get('group'):
+                self.batches.finished(job.extra['group'])
             if job.outcome[0] == 'disk_full':
                 self._disk_retry = self.clock.now() + diskspace.RETRY_SECONDS
             self.apply_outcome(job)
@@ -2047,7 +2103,7 @@ class Service:
                 self._audit_failed(t, str(ex) or type(ex).__name__)
             kind, ex = 'ok', None
         dur = self.clock.monotonic() - job.started
-        key = None if self._acquires(job) else SECONDS_KEY.get(job.step)
+        key = None if self._acquires(job) or job.extra.get('lead') else SECONDS_KEY.get(job.step)
         if key:
             self.count(key, dur)
         t['job'] = None
@@ -2253,7 +2309,7 @@ class Service:
                     st, reason = SVC_IDLE, 'no task can start now'
         waiting = [f'{tid} {why}' for tid, why in self.waiting_tasks().items()]
         self.svc['status'] = st
-        notes = waiting + ([self.mail.problem] if self.mail.problem else [])
+        notes = self.batches.lines() + waiting + ([self.mail.problem] if self.mail.problem else [])
         self.svc['status_reason'] = '\n  '.join([reason] + notes)  # `status` prints it: one line per task
         # An engine that stays idle writes again only when what it waits for has changed.
         news = st == SVC_IDLE and waiting and waiting != self.svc.get('waiting_tasks')

@@ -643,10 +643,26 @@ def _group(phase, started):
     return 'not started' if phase == NOT_STARTED or (phase == WAITING_TASKS and not started) else 'waiting'
 
 
+GROUP_PHASE = {'building': 'combining the changes', 'testing': 'testing the combined version',
+               'entering': 'entering the project'}
+
+
+def _merge_group(s):
+    """'merging in group 3 with A02, A03 (testing the combined version)', None for a merge without a group (B01)."""
+    group = s.get('batch') if isinstance(s.get('batch'), dict) else {}
+    if not isinstance(s.get('job'), dict) or not isinstance(group.get('n'), int):
+        return None
+    others = [x for x in _list(group.get('tasks')) if isinstance(x, str) and x != s.get('id')]
+    doing = GROUP_PHASE.get(_word(group.get('phase')))
+    return f"{MERGING} in group {group['n']}" + (f" with {', '.join(others)}" if others else '') + (f' ({doing})' if doing else '')
+
+
 def _state_words(phase, words, s, missing, working, fix_rounds, now, tz):
     """The state of a task as one reads it without colours (F16)."""
     if words:
         return words
+    if phase == MERGING and working and _merge_group(s):
+        return _merge_group(s)
     if phase == DONE:
         at, today = local_time(s.get('done_at'), tz), local_time(now, tz)
         return f'{DONE} {at[11:16] if today and at[:10] == today[:10] else at[:16]}' if at else DONE
