@@ -25,7 +25,7 @@ from orchestrator.core.service import Service
 from orchestrator.core.util import FakeClock
 
 NAME = 'My second project'
-TASK = ('Say hello', 'Write hello', 'It says hello', '', '', '')
+TASK = ('Say hello', 'Write hello', 'It says hello', '', 'whole project', '')
 
 
 def flat(text):

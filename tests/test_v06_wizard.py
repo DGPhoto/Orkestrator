@@ -137,7 +137,7 @@ class StorageTimesAgents(WizardCase):
 
     def test_a_new_task_on_the_new_project_makes_a_valid_plan(self):
         self.assertEqual(self.new('--name', 'My app', '--storage', 'local', '--yes'), 0)
-        answers = ('Report', 'Print the report', 'It prints', '', '', '')
+        answers = ('Report', 'Print the report', 'It prints', '', 'whole project', '')
         self.assertEqual(self.orch_default('menu', stdin=Keys('6', *answers, 'y', '0')), 0)
         self.assertIn('Your approval is asked before it goes into your project', self.text)  # balanced
         instance = self.engine_instances / 'my-app'

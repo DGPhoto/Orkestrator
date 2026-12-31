@@ -9,7 +9,7 @@ from orchestrator.ui import home, wizard
 
 REST = ('', '', '', '', '')                                     # coder, reviewer, coders, autonomy, check
 LOCAL = ('Demo', '2', '', 'y', *REST)                           # up to the last question
-TASK = ('First page', 'Show a welcome page', 'It opens', '', '', '')
+TASK = ('First page', 'Show a welcome page', 'It opens', '', 'whole project', '')
 URL = 'https://github.com/someone/demo'
 OID = '1' * 40
 

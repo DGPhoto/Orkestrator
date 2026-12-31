@@ -534,7 +534,7 @@ class NewTask(MenuCase):
 
     def test_invalid_input_is_explained_and_asked_again(self):
         answers = ['', 'Monthly report', '', 'Print the orders', '', 'Opens', '',
-                   '/outside/x', r'C:\outside\x', '../other', '.env', 'src/a:b', '', '9', '1', 'n', '0']
+                   '/outside/x', r'C:\outside\x', '../other', '.env', 'src/a:b', 'whole project', '9', '1', 'n', '0']
         self.assertEqual(self.session('6', *answers), 0)
         for message in ('The title cannot be empty.', 'The description cannot be empty.',
                         'Write at least one point',

@@ -207,7 +207,7 @@ class FromInstallationToAFinishedTask(V07Case):
             'code': [{'write': {'hello.py': HELLO}, 'status': 'DONE'}], 'review': [{'verdict': 'APPROVED'}]}),
             encoding='utf-8')
         job = {'git': self.real_git, 'home': str(self.home), 'project': str(self.project), 'agent': agent(name='Fake'),
-               'task': ['Say hello', 'Write a program that says hello', 'It says hello', '', '', '', 'y'],
+               'task': ['Say hello', 'Write a program that says hello', 'It says hello', '', 'whole project', '', 'y'],
                'result': str(self.root / 'result.json')}
         (self.root / 'job.json').write_text(json.dumps(job), encoding='utf-8')
         (self.root / 'driver.py').write_text(DRIVER, encoding='utf-8')

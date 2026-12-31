@@ -19,7 +19,7 @@ SYMREF = 'ref: refs/heads/main\tHEAD\n' + '1' * 40 + '\tHEAD\n' + '1' * 40 + '\t
 NO_ACCESS = Result(128, '', "fatal: could not read Username for 'https://github.com': terminal prompts disabled")
 LOCAL = ('My app', '2', '', 'y')                # name, folder on this computer, its default place, create it
 REST = ('', '', '', '', '')                     # coder, reviewer, coders, autonomy, check
-TASK = ('First page', 'Show a welcome page', 'It opens', '', '', '')
+TASK = ('First page', 'Show a welcome page', 'It opens', '', 'whole project', '')
 
 
 class Case(WizardCase):

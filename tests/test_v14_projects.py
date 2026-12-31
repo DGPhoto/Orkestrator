@@ -485,7 +485,7 @@ class TheMenuStaysOnItsProject(Case):
         self.assertFalse(self.alpha.exists())
 
     def test_a_new_task_does_not_make_a_moved_project_again(self):
-        self.menu('6', 'Title', 'What', 'Point', '', '', '', self.then('y', self.move_alpha), '0')
+        self.menu('6', 'Title', 'What', 'Point', '', 'whole project', '', self.then('y', self.move_alpha), '0')
         self.assertIn('Save this task?', self.text)
         self.assertIn('The project "alpha" is no longer in', self.text)
         self.assertFalse(self.alpha.exists())

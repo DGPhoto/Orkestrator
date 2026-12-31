@@ -1681,8 +1681,9 @@ Without questions, for example in a script:
                       --author ASSISTANT --reviewer ASSISTANT --validation "COMMAND"
   ork start --autonomy LEVEL --authors N
                       The same, but only for this work session
-  ork task add --title "..." --description "..." --criteria "..."
-                      Add a task (also --paths and --priority; repeat --criteria for more points)
+  ork task add --title "..." --description "..." --criteria "..." --paths src/
+                      Add a task (--whole-project instead of --paths lets it change every file; also --priority;
+                      repeat --criteria for more points)
   ork approvals       Show the approvals waiting for you    ork approve T01    Give one
 Work sessions (docs/V4-V10.md):
   ork --resume        Continue the last session, with the same options (also: ork start --resume)
@@ -1884,7 +1885,7 @@ ANOTHER_AI = ('It must be another AI than the author{}. See the assistants with:
               'PROGRAM --role reviewer')
 
 
-TASK_OPTIONS = ('title', 'description', 'criteria', 'paths', 'priority', 'repository', 'branch')
+TASK_OPTIONS = ('title', 'description', 'criteria', 'paths', 'whole_project', 'priority', 'repository', 'branch')
 
 
 def cmd_task(a, ctx):
@@ -2066,7 +2067,9 @@ def parser():
     sp.add_argument('--criteria', action='append', metavar='TEXT',
                     help='add: how you will know it is done (repeat it for more points)')
     sp.add_argument('--paths', action='append', nargs='+', metavar='PATH',
-                    help='add: files or folders that may be changed (without it: the whole project)')
+                    help='add: files or folders that may be changed (needed, unless you write --whole-project)')
+    sp.add_argument('--whole-project', action='store_const', const=True,
+                    help='add: allow changes to every file of the project, instead of --paths')
     sp.add_argument('--priority', help='add: how urgent it is, for example P1 (without it: the middle one)')
     sp.add_argument('--repository', help='add: part of the project, when there is more than one')
     sp.add_argument('--branch', help='add: where the finished work goes, when there is more than one place')

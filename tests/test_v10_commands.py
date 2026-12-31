@@ -79,6 +79,7 @@ class Settings(MenuCase):
 
 class TaskAdd(MenuCase):
     ARGS = ('task', 'add', '--title', 'Report', '--description', 'Print it', '--criteria', 'It prints')
+    WHOLE = (*ARGS, '--whole-project')
 
     def setUp(self):
         super().setUp()
@@ -97,9 +98,9 @@ class TaskAdd(MenuCase):
     def test_missing_or_wrong_options_save_nothing(self):
         before = self.plan.read_bytes()
         for args, text in ((self.ARGS[:4], '--description, --criteria'),
-                           ((*self.ARGS, '--priority', 'P9'), '--priority'),
+                           ((*self.WHOLE, '--priority', 'P9'), '--priority'),
                            ((*self.ARGS, '--paths', '../x'), '--paths'),
-                           ((*self.ARGS, '--branch', 'nowhere'), '--branch')):
+                           ((*self.WHOLE, '--branch', 'nowhere'), '--branch')):
             with self.subTest(args=args):
                 self.assertNotEqual(self.ork(*args, stdin=Keys()), 0)
                 self.assertIn(text, self.text)
@@ -111,10 +112,10 @@ class TaskAdd(MenuCase):
         self.install_plan(plan)
         given = json.dumps([3, 'A1', 'OK-START', 'start'], separators=(',', ':'))
         self.write_state('approvals.json', {given: {'by': 'human'}})
-        self.assertEqual(self.ork(*self.ARGS, stdin=Keys()), 1)
+        self.assertEqual(self.ork(*self.WHOLE, stdin=Keys()), 1)
         self.assertIn('--yes', self.text)
         self.assertFalse((self.instance / 'control' / 'inbox').exists())
-        self.assertEqual(self.ork(*self.ARGS, '--yes', stdin=Keys()), 0, self.text)
+        self.assertEqual(self.ork(*self.WHOLE, '--yes', stdin=Keys()), 0, self.text)
         self.assertEqual([r['cmd'] for r in self.inbox()], ['plan-apply'])
 
 

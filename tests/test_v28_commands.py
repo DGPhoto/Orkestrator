@@ -27,7 +27,7 @@ from orchestrator.ui.activity import describe
 
 EMPTY_PLAN = {'schema_version': 1, 'tasks': []}
 NO_TASKS = 'Your project has no tasks yet. Add one with: ork task add (or menu: New task)'
-ANSWERS = ('Monthly report', 'Print the report', 'It opens', '', '', '')     # title ... priority
+ANSWERS = ('Monthly report', 'Print the report', 'It opens', '', 'whole project', '')     # title ... priority
 ITALIAN = re.compile(r'(?i)\b(non|avvio|rifiutato|piano|lista|vuota|manca|mancante|deve|valido|riconciliare|motivo|'
                      r'sconosciuto|inesistente|processi|attendere|solo|occupato|incoerente|obbligatorio)\b')
 

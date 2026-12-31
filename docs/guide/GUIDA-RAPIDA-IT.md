@@ -591,7 +591,8 @@ What should be done? Describe it in plain words: Add a small program that prints
 How will you know it is done? Write one point per line; press Enter on an empty line to finish.
   Point 1: Running hello.py prints a greeting
   Point 2:
-Which files or folders may be changed? Separate them with commas (for example: src/ or docs/guide.md). Press Enter for the whole project:
+If this task really needs to change any file of the project, type instead: whole project
+Which files or folders may be changed? Separate them with commas (for example: src/ or docs/guide.md): hello.py
 How urgent is it?
   1) P1 (most urgent)
   2) P2 (default)
@@ -601,7 +602,7 @@ Choose a number from 1 to 3, or press Enter for the default:
 New task T01: Say hello
   What: Add a small program that prints a greeting.
   Done when: Running hello.py prints a greeting
-  May change: the whole project
+  May change: hello.py
   Urgency: P2
   Your approval is asked before it goes into your project (change this in menu choice 7).
 Save this task? Type y for yes, n for no [Y/n]: y
@@ -617,9 +618,12 @@ Consigli:
 
 - Descrivi il risultato che vuoi, non come programmarlo.
 - Scrivi punti "finito quando" che puoi verificare tu.
+- Indica solo i file o le cartelle che servono al task, anche quelli da creare. Se il progetto contiene già dei
+  file, i primi ti vengono mostrati come aiuto. Il solo Invio non significa "tutto": per permettere modifiche
+  a ogni file scrivi `whole project`.
 - Non mettere mai dati personali in un task: vedi la sezione 11.
 
-Se qualcosa va storto: titolo, descrizione o elenco di punti vuoti vengono rifiutati con un
+Se qualcosa va storto: titolo, descrizione, elenco di punti o elenco di file vuoti vengono rifiutati con un
 messaggio rosso che dice cosa scrivere. Percorsi fuori dal progetto (come `C:\` o `..`) e file
 nascosti (come `.env`) vengono rifiutati.
 

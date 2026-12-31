@@ -224,7 +224,7 @@ class MenuAndCommands(V03Case):
     def test_new_task_gets_the_approvals_of_the_level(self):
         self.set_level('supervised')
         (self.instance / 'plan.json').write_text(json.dumps(self.example_plan()), encoding='utf-8')
-        answers = ('Report', 'Print the report', 'It prints', '', '', '', '')
+        answers = ('Report', 'Print the report', 'It prints', '', 'whole project', '', '')
         self.assertEqual(self.ork('menu', stdin=Keys('6', *answers, 'y', '0')), 0)
         self.assertIn('Your approval is asked before it starts and before it goes into your project', self.text)
         plan = json.loads((self.instance / 'plan.json').read_text(encoding='utf-8'))

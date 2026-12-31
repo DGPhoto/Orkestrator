@@ -1752,7 +1752,8 @@ class Wizard:
                          f'Try again with: {how}', 'WARN')
 
     def first_task(self):
-        """Offer to describe the first task. The project exists: nothing here can undo it. True if saved."""
+        """Offer to describe the first task. The project exists: nothing here can undo it. True if saved.
+        The menu asks which files it may change; Enter alone never means all of them (task_perimeter.py)."""
         from .menu import Menu
         instance = self.answers['instance']
         try:

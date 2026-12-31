@@ -20,10 +20,11 @@ from ..core.plan import (AUTONOMY_IDS, AUTONOMY_LEVELS, DEFAULT_AUTONOMY, autono
                          plan_hash, task_approvals, validate_plan)
 from ..core.state import STEP_INTEGRATE
 from ..core.util import write_json
-from . import commands, projects, sessions, updates
+from . import commands, projects, sessions, task_perimeter, updates
 from .activity import short_command
 from .commands import (Stop, _questions, _read, _when, computer_reason, engine_state, find_instance, identity,
                        one_line, others_running, plan_errors, project_name, settings_problem)
+from .task_perimeter import clean_paths, shown_paths  # noqa: F401  (clean_paths: for those who import it here)
 
 ITEMS = (  # (key, title, one-line explanation, method)
     ('1', 'Start', 'Start working in the background and open the activity window.', 'do_start'),
@@ -53,8 +54,6 @@ STAGES = {'start': 'permission to start the work on this task',
           'integrate': 'permission to put the finished work into the project'}
 NEW_TASK_REASON = 'New task added from the menu'
 KEPT = {'github': 'GitHub (online)', 'gdrive': 'Google Drive', 'local': 'this computer'}
-WHOLE_PROJECT = '*'
-PATH_EXAMPLE = 'for example: src/ or docs/guide.md'
 
 
 def same_folder(a, b):
@@ -209,38 +208,6 @@ def written_by_menu(instance, disk):
 
 
 # --- new task helpers ---------------------------------------------------------------------------
-
-def clean_paths(text):
-    """Turn what the user typed into plan patterns. Returns (patterns, error message)."""
-    entries = [x.strip() for x in re.split(r'[,;\n]', text or '') if x.strip()]
-    if not entries:
-        return [WHOLE_PROJECT], None
-    out = []
-    for entry in entries:
-        path = entry.replace('\\', '/')
-        while path.startswith('./'):
-            path = path[2:]
-        if (path.startswith(('/', '~')) or re.match(r'^[A-Za-z]:', path) or '..' in path.split('/')):
-            return None, f'"{entry}" is outside the project. Write paths inside the project, {PATH_EXAMPLE}'
-        path = path.rstrip('/')
-        if not path:
-            return None, f'"{entry}" is not a file or folder name. Write paths inside the project, {PATH_EXAMPLE}'
-        if ':' in path:
-            return None, f'"{entry}" contains ":", which cannot be used in a file name.'
-        if path.startswith('.'):
-            return None, (f'"{entry}" starts with a dot. Hidden files and folders (like .env) cannot be '
-                          'given to a task.')
-        patterns = [path] if any(c in path for c in '*?[') else [path, path + '/*']
-        out += [p for p in patterns if p not in out]
-    return out, None
-
-
-def shown_paths(patterns):
-    """The files of a task as the person typed them: without the ``path/*`` that ``clean_paths`` adds (V48)."""
-    if patterns == [WHOLE_PROJECT]:
-        return 'the whole project'
-    return ', '.join(p for p in patterns if not (p.endswith('/*') and p[:-2] in patterns))
-
 
 def next_task_id(plan):
     used = {str(t.get('id')).casefold() for t in plan.get('tasks') or [] if isinstance(t, dict)}
@@ -776,7 +743,7 @@ class Menu:
                 return choices[number - 1][0]
             self.say(f'"{one_line(text, 40)}" is not in the list. Type a number from 1 to {len(choices)}.', 'ERROR')
 
-    def ask_task(self):
+    def ask_task(self, cfg, instance):
         """(title, description, criteria, paths) of a new task, asked one by one."""
         self.say('Answer a few questions. Press Ctrl+C at any time to cancel; nothing is saved until you confirm.')
         title = self.ask_text('Title (a few words, for example "Print the monthly report"): ',
@@ -793,13 +760,8 @@ class Menu:
                 break
             else:
                 self.say('Write at least one point, for example "The report opens without errors".', 'ERROR')
-        while True:
-            text = self.read('Which files or folders may be changed? Separate them with commas '
-                             f'({PATH_EXAMPLE}). Press Enter for the whole project: ')
-            paths, error = clean_paths(text)
-            if not error:
-                return title, description, criteria, paths
-            self.say(error, 'ERROR')
+        paths = task_perimeter.ask(self.read, self.say, task_perimeter.proposals(cfg, instance))
+        return title, description, criteria, paths
 
     def given_task(self, given):
         """The same from the options of the command; Stop for one that is missing or cannot be used."""
@@ -808,12 +770,13 @@ class Menu:
         missing = [name for name, value in (('--title', title), ('--description', description),
                                             ('--criteria', criteria)) if not value]
         if missing:
-            raise Stop(f'To add a task without questions, write also: {", ".join(missing)}. Nothing was saved. '
+            perimeter = ''
+            if task_perimeter.is_missing(given):
+                missing.append('--paths')
+                perimeter = f' {task_perimeter.HOW_TO_GIVE}'
+            raise Stop(f'To add a task without questions, write also: {", ".join(missing)}.{perimeter} Nothing was saved. '
                        'With only "ork task add" the questions are asked one by one.')
-        paths, error = clean_paths(','.join(p for group in getattr(given, 'paths', None) or [] for p in group))
-        if error:
-            raise Stop(f'--paths: {error} Nothing was saved.')
-        return title, description, criteria, paths
+        return title, description, criteria, task_perimeter.from_options(given)
 
     def do_new_task(self, given=None):
         """Describe a task. ``given`` (``ork task add --title ...``, V10): the answers, so that nothing is asked."""
@@ -836,7 +799,7 @@ class Menu:
         last = tasks[-1] if tasks else {}
 
         if given is None:
-            title, description, criteria, paths = self.ask_task()
+            title, description, criteria, paths = self.ask_task(cfg, instance)
         else:
             title, description, criteria, paths = self.given_task(given)
         priorities = [str(p) for p in base.get('priorities') or []] or ['P1', 'P2', 'P3']
