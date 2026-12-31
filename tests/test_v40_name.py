@@ -94,7 +94,9 @@ class Guides(unittest.TestCase):
     """The guides describe what this version does, nothing planned and nothing internal."""
 
     def setUp(self):
-        self.guides = {p.name: p.read_text(encoding='utf-8') for p in ROOT.glob('docs/guide/*.md')}
+        # The two beginner guides, by name: other guides have their own tests (docs/V41-M09.md).
+        self.guides = {name: (ROOT / 'docs' / 'guide' / name).read_text(encoding='utf-8')
+                       for name in ('QUICKSTART-EN.md', 'GUIDA-RAPIDA-IT.md')}
         self.assertEqual(len(self.guides), 2)
 
     def test_nothing_planned_for_later(self):

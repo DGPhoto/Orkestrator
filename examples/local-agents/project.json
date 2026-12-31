@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "project": {
+    "id": "local-agents-example",
+    "name": "Local agents example"
+  },
+  "repositories": {
+    "app": {
+      "url": "https://example.invalid/app.git",
+      "base_branch": "main",
+      "push": true,
+      "protected_branches": ["main"],
+      "integration_branches": {
+        "develop": {
+          "start": "0000000000000000000000000000000000000000"
+        }
+      }
+    }
+  },
+  "agents": {
+    "local-goose": {
+      "adapter": "command",
+      "model": "qwen3-coder:30b",
+      "command": [
+        "goose", "run", "--no-session", "--quiet", "--no-profile", "--with-builtin", "developer",
+        "--provider", "ollama", "{model_args}", "-i", "-"
+      ],
+      "commands": {
+        "recover_code": [
+          "goose", "run", "--no-session", "--quiet", "--no-profile",
+          "--provider", "ollama", "{model_args}", "-i", "-"
+        ]
+      },
+      "capabilities": ["code"],
+      "timeout_seconds": 3600,
+      "max_sessions": 1,
+      "error_patterns": {
+        "transient": ["(?i)connection refused"]
+      }
+    },
+    "local-codex": {
+      "adapter": "codex",
+      "model": "gpt-oss:20b",
+      "command": [
+        "codex", "exec", "--oss", "--local-provider", "ollama", "{model_args}", "--ignore-user-config",
+        "--sandbox", "workspace-write", "--output-last-message", "{output_file}", "-"
+      ],
+      "commands": {
+        "review": [
+          "codex", "exec", "--oss", "--local-provider", "ollama", "{model_args}", "--ignore-user-config",
+          "--sandbox", "read-only", "--output-schema", "{schema_file}",
+          "--output-last-message", "{output_file}", "-"
+        ],
+        "recover_code": [
+          "codex", "exec", "--oss", "--local-provider", "ollama", "{model_args}", "--ignore-user-config",
+          "--sandbox", "read-only", "--skip-git-repo-check", "--output-schema", "{schema_file}",
+          "--output-last-message", "{output_file}", "-"
+        ],
+        "recover_review": [
+          "codex", "exec", "--oss", "--local-provider", "ollama", "{model_args}", "--ignore-user-config",
+          "--sandbox", "read-only", "--skip-git-repo-check", "--output-schema", "{schema_file}",
+          "--output-last-message", "{output_file}", "-"
+        ]
+      },
+      "capabilities": ["code", "review"],
+      "timeout_seconds": 3600,
+      "max_sessions": 1,
+      "quota": {
+        "sessions_dir": ""
+      },
+      "error_patterns": {
+        "transient": ["(?i)connection refused"]
+      }
+    }
+  },
+  "roles": {
+    "author": "local-goose",
+    "reviewer": "local-codex"
+  },
+  "workers": {
+    "development": 1,
+    "validation": 1
+  },
+  "env": {
+    "remove": ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
+  },
+  "validation": {
+    "steps": [
+      {
+        "name": "test",
+        "command": ["python", "-m", "pytest", "-q"]
+      }
+    ]
+  },
+  "governance": {
+    "humans": {
+      "human": {
+        "roles": ["operator"]
+      }
+    },
+    "plan_approvers": ["operator"],
+    "question_routing": {
+      "default": "operator"
+    }
+  }
+}
