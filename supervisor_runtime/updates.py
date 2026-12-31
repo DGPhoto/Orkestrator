@@ -115,6 +115,35 @@ def message_rejected(version):
             'computer: there is nothing to do.' % version_name(version))
 
 
+def message_held(version, pinned):
+    return ('A new version %s is available. It will not be installed, because you chose to stay on version %s.'
+            % (version_name(version), version_name(pinned)))
+
+
+def message_pin_form(version):
+    return '"%s" is not a version of Orkestrator. Write it like this: 4.1.0' % ' '.join(str(version).split())[:40]
+
+
+def message_pin_older(version, current):
+    return ('Version %s is older than the one in use (%s), and Orkestrator does not go back to an older version.'
+            % (version_name(version), version_name(current)))
+
+
+def message_pin_unknown(version, channel):
+    return ('Version %s cannot be chosen: it is not among the versions that can be installed on this computer '
+            '(kind of versions chosen: %s).' % (version_name(version), channel))
+
+
+def message_pin_unchecked(version, reason):
+    return 'It was not possible to check that version %s exists (%s).' % (
+        version_name(version), CHECK_CAUSES.get(reason, CHECK_CAUSES['network']))
+
+
+def message_pin_unreadable():
+    return ('No new version was installed, because the settings of the updates cannot be read and they may say to '
+            'stay on one version. Look at them with: ork settings')
+
+
 def message_withdrawn(version):
     return 'Version %s was withdrawn by its publisher, so it will not be installed.' % version_name(version)
 
@@ -127,15 +156,17 @@ def format_when(epoch, now=None, tz=None):
     return when.strftime('%Y-%m-%d %H:%M')
 
 
+CHECK_CAUSES = {'network': 'no internet connection or the update server did not answer',
+                'refused': 'the update server refused the connection',
+                'git': 'the program git was not found; check with: ork doctor',
+                'permission': 'no permission to write in the Orkestrator folder',
+                'disk': 'the disk is full, or the Orkestrator folder could not be read or written',
+                'invalid': 'the new version could not be prepared'}
+
+
 def message_retry_later(reason, next_check, now=None, tz=None):
-    causes = {'network': 'no internet connection or the update server did not answer',
-              'refused': 'the update server refused the connection',
-              'git': 'the program git was not found; check with: ork doctor',
-              'permission': 'no permission to write in the Orkestrator folder',
-              'disk': 'the disk is full, or the Orkestrator folder could not be read or written',
-              'invalid': 'the new version could not be prepared'}
     return 'Could not check for updates (%s). Will try again at %s.' % (
-        causes.get(reason, causes['network']), format_when(next_check, now, tz))
+        CHECK_CAUSES.get(reason, CHECK_CAUSES['network']), format_when(next_check, now, tz))
 
 
 def message_install_later(version, reason, next_check, now=None, tz=None):
@@ -149,7 +180,7 @@ def message_install_later(version, reason, next_check, now=None, tz=None):
 LEVELS = {'available': 'INFO', 'waiting': 'INFO', 'installing': 'INFO', 'updated': 'OK',
           'rolled_back': 'ERROR', 'retry_later': 'WARN', 'rejected': 'WARN', 'withdrawn': 'INFO',
           'untried': 'INFO', 'detached': 'WARN', 'not_started': 'WARN', 'unreadable': 'WARN',
-          'damaged': 'ERROR'}
+          'damaged': 'ERROR', 'held': 'INFO', 'pin_refused': 'ERROR', 'pin_unreadable': 'WARN'}
 
 
 @dataclass
@@ -158,6 +189,8 @@ class Result:
 
     kind: up_to_date | not_due | available | waiting | installing | trial | untried |
           updated | rolled_back | retry_later | rejected | withdrawn | locked | unsupported | idle
+          held (newer than the pinned version: only announced) | pin_unreadable
+          and, from choose_pin(), pinned | pin_refused
           and, from parent.py, detached | not_started | unreadable | damaged
     message: text for activity.log ('' = nothing worth logging)
     """
@@ -166,6 +199,7 @@ class Result:
     version: str = None
     next_check: float = None
     busy: tuple = field(default_factory=tuple)
+    held: str = None    # with 'available', from look(): a still newer version that the pin keeps out
 
     @property
     def level(self):
@@ -364,6 +398,7 @@ def _default_state():
             'rejected': {},         # tag -> commit of a release published with a mistake: not tried again
             'install_retry_at': 0,  # the pointer could not be written: do not try again before this
             'switch_failed': False,  # on_switch raised: asked again, and the trial cannot succeed meanwhile
+            'held': None,           # tag newer than the pinned version, already announced
             'notify': False}  # True: on_switch still to be called for the selected engine
 
 
@@ -380,11 +415,14 @@ class Updater:
             UNTRIED (no project is working: the trial stays open, however long, until one does).
     on_switch: callable(record) after the selected engine changed (restart hook);
                repeated if a crash made it uncertain that it was called, or if it raised.
+    pinned: version that the updates never pass, None, or callable() -> one of the two, read again at every
+            step. If it raises OSError or ValueError, nothing new is installed.
     """
 
     def __init__(self, root, source, *, current, channel='stable', gate=None, health=None,
                  on_switch=None, clock=time.time, check_seconds=CHECK_SECONDS,
-                 retry_seconds=RETRY_SECONDS, trial_seconds=TRIAL_SECONDS, tz=None):
+                 retry_seconds=RETRY_SECONDS, trial_seconds=TRIAL_SECONDS, tz=None,
+                 pinned=None):
         if channel not in CHANNELS:
             raise ValueError('unknown update channel: ' + str(channel))
         self.root = Path(root)
@@ -398,6 +436,8 @@ class Updater:
         self.retry_seconds = retry_seconds
         self.trial_seconds = trial_seconds
         self.tz = tz
+        self.pinned = pinned
+        self._limit = None        # tag of the pinned version, as read by step() and look()
         if isinstance(current, str):
             current = {'tag': current if current.startswith('engine/') else 'engine/' + current,
                        'sha': None, 'path': None}
@@ -446,6 +486,7 @@ class Updater:
         state['rejected'] = {t: c for t, c in rejected.items() if isinstance(c, str)}
         for key in ('current', 'previous', 'pending'):
             state[key] = _record(state[key])
+        state['held'] = state['held'] if _record({'tag': state['held']}) else None
         for key in ('last_error', 'rollback_reason', 'announced'):
             state[key] = state[key] if isinstance(state[key], str) else None
         for key in ('notify', 'switch_failed'):
@@ -483,14 +524,79 @@ class Updater:
                 'next_check': self.s.get('next_check'), 'last_error': self.s.get('last_error'),
                 'failed': list(self.s.get('failed') or [])}
 
+    # -- pinned version
+    def _read_pin(self):
+        value = self.pinned() if callable(self.pinned) else self.pinned
+        if value is None:
+            return None
+        tag = 'engine/' + version_name(value)
+        version_key(tag)
+        return tag
+
+    def _beyond(self, record):
+        """Is it newer than the pinned version?"""
+        return bool(record and self._limit) and version_key(record['tag']) > version_key(self._limit)
+
+    def _follow_pin(self):
+        """The pin may have been set or removed since the last step, by another program."""
+        if self._beyond(self.s['pending']):
+            self.s.update(phase='IDLE', pending=None, next_check=0)     # look again: it is announced as held
+        elif self.s['held'] and not self._beyond({'tag': self.s['held']}):
+            self.s.update(held=None, next_check=0)      # it may be installed now: do not wait for the next hour
+        else:
+            return
+        self.save()
+
+    def _published_records(self):
+        return [r for r in self.source.tags() if isinstance(r, dict) and _record(r) and r.get('sha')]
+
+    def _offered(self, records, rejected):
+        return [r for r in records if r['tag'] not in self.s['failed'] and rejected.get(r['tag']) != r['sha']]
+
+    def choose_pin(self, version, save=None):
+        """May the updates stop at ``version``? It is the one in use, or a newer one that could be installed.
+        Result pinned, pin_refused (the message says why) or locked. ``save``: callable(version) called when it
+        may, while no other program can install anything; its errors are not caught."""
+        tag = 'engine/' + version_name(str(version).strip())
+        try:
+            key = version_key(tag)
+        except ValueError:
+            return Result('pin_refused', message_pin_form(version))
+        lock = Lock(self.root / LOCK_FILE)
+        try:
+            if not lock.acquire():
+                return Result('locked')
+        except OSError as ex:
+            return Result('pin_refused', message_pin_unchecked(tag, classify_local_error(ex)))
+        try:
+            try:
+                self.s = self.load()
+                current = self._current()
+                if key < version_key(current['tag']):
+                    return Result('pin_refused', message_pin_older(tag, current))
+                known = [current]
+                if key != version_key(current['tag']):      # the one in use needs no connection
+                    known = [r for r in self._offered(self._published_records(), self.s['rejected'])
+                             if allowed(r['tag'], self.channel)]
+            except Exception as ex:
+                return Result('pin_refused', message_pin_unchecked(tag, classify_error(ex)))
+            found = next((r for r in known if version_key(r['tag']) == key), None)
+            if found is None:
+                return Result('pin_refused', message_pin_unknown(tag, self.channel))
+            if save is not None:
+                save(version_name(found))
+            return Result('pinned', version=version_name(found))
+        finally:
+            lock.release()
+
     # -- driver
     def request_check(self):
         """At the next step look for a new version, and install it, whatever the time of the last attempt."""
         self._asked = True
 
     def look(self):
-        """Is there a new version? Result available, up_to_date, retry_later or locked. Nothing is prepared
-        and the journal does not change."""
+        """Is there a new version? Result available, held, up_to_date, retry_later, pin_unreadable or locked.
+        Nothing is prepared and the journal does not change."""
         lock = Lock(self.root / LOCK_FILE)
         try:
             if not lock.acquire():
@@ -498,12 +604,20 @@ class Updater:
         except OSError as ex:
             return self._retry(classify_local_error(ex), save=False)
         try:
+            try:
+                self._limit = self._read_pin()
+            except (OSError, ValueError):
+                return Result('pin_unreadable', message_pin_unreadable())
             self.s = self.load()
-            records = [r for r in self.source.tags() if isinstance(r, dict) and _record(r) and r.get('sha')]
-            latest = select_latest([r for r in records if r['tag'] not in self.s['failed']
-                                    and self.s['rejected'].get(r['tag']) != r['sha']], self.channel)
-            if newer(latest, self._current()):
-                return Result('available', message_available(latest), version_name(latest))
+            offered = self._offered(self._published_records(), self.s['rejected'])
+            current = self._current()
+            top = select_latest(offered, self.channel)
+            held = version_name(top) if self._beyond(top) and newer(top, current) else None
+            latest = select_latest([r for r in offered if not self._beyond(r)], self.channel)
+            if newer(latest, current):
+                return Result('available', message_available(latest), version_name(latest), held=held)
+            if held:
+                return Result('held', message_held(held, self._limit), held)
             return Result('up_to_date')
         except Exception as ex:
             return self._retry(classify_error(ex), save=False)
@@ -551,6 +665,13 @@ class Updater:
             if not self.s['notify'] or self.s['switch_failed']:
                 results.append(self.trial())
             return
+        try:
+            self._limit = self._read_pin()
+        except (OSError, ValueError):   # never past a version that the person may have chosen
+            if check or activate:
+                results.append(Result('pin_unreadable', message_pin_unreadable()))
+            return
+        self._follow_pin()
         asked, self._asked = self._asked and check, self._asked and not check
         if check and (asked or self.clock() >= max(self.s['next_check'], self._retry_at)):
             self._extra = []
@@ -620,11 +741,10 @@ class Updater:
         if self.s['phase'] == 'TRIAL':
             return Result('not_due', next_check=self.s.get('next_check'))
         try:
-            records = [r for r in self.source.tags() if isinstance(r, dict) and _record(r) and r.get('sha')]
+            records = self._published_records()
             published = {(r['tag'], r['sha']) for r in records}
             # A release published with a mistake is tried again only after its tag changes (V11, M7).
             rejected = {t: c for t, c in self.s['rejected'].items() if (t, c) in published}
-            failed = set(self.s['failed'])
             pending = self.s['pending']
             if pending and (pending['tag'], pending.get('sha')) not in published:  # withdrawn or moved (X11)
                 if not any(tag == pending['tag'] for tag, _ in published):
@@ -633,9 +753,14 @@ class Updater:
             changes = {'phase': 'PENDING' if pending else 'IDLE', 'pending': pending, 'rejected': rejected,
                        'last_check': now, 'next_check': now + self.check_seconds, 'last_error': None}
             current = self._current()
+            top = select_latest(self._offered(records, rejected), self.channel)
+            changes['held'] = top['tag'] if self._beyond(top) and newer(top, current) else None
+            if changes['held']:     # said once for each version, not at every check
+                self._extra.append(Result('held', message_held(top, self._limit)
+                                          if changes['held'] != self.s['held'] else '', version_name(top)))
             while True:
-                latest = select_latest([r for r in records if r['tag'] not in failed
-                                        and rejected.get(r['tag']) != r['sha']], self.channel)
+                latest = select_latest([r for r in self._offered(records, rejected) if not self._beyond(r)],
+                                       self.channel)
                 if not newer(latest, current) or (pending and not newer(latest, pending)):
                     self.s.update(changes)
                     self.save()
@@ -686,7 +811,7 @@ class Updater:
         if self.s['phase'] != 'PENDING' or not pending:
             return Result('idle')
         if (not newer(pending, self._current()) or pending['tag'] in (self.s.get('failed') or [])
-                or not allowed(pending['tag'], self.channel)):
+                or self._beyond(pending) or not allowed(pending['tag'], self.channel)):
             self.s.update(phase='IDLE', pending=None)
             self.save()
             return Result('up_to_date')

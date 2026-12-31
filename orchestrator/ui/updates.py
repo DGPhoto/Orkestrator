@@ -42,6 +42,15 @@ class Policy:
     git: str = 'git'
     chosen: bool = False        # the person has already answered the question of the wizard
     damaged: bool = False
+    pinned: str = None          # the updates never go past this version (M23)
+    newer: str = None           # with ``pinned``: the newer version found by the last check, not installed
+
+
+@dataclass(frozen=True)
+class Pin:
+    """An answer of the person that takes the place of the channel, which stays as it is: do not go past
+    ``version``, or None: install every new version again."""
+    version: str = None
 
 
 def settings_file(base):
@@ -63,6 +72,26 @@ def _program(value, default):
     return default
 
 
+def _version(value):
+    """A version written in the settings or in the journal, without the prefix of its tag, or None if wrong."""
+    from supervisor_runtime.releases import version_key
+    from supervisor_runtime.updates import version_name
+    if not isinstance(value, str):
+        return None
+    try:
+        version_key('engine/' + version_name(value))
+    except ValueError:
+        return None
+    return version_name(value)
+
+
+def _held_back(base, pinned):
+    from supervisor_runtime.releases import version_key
+    from supervisor_runtime.updates import read_journal
+    found = _version(read_journal(runtime(base)).get('held'))
+    return found if found and version_key('engine/' + found) > version_key('engine/' + pinned) else None
+
+
 def read_policy(base):
     """Policy of the installation, or None if it has no settings of the updates. Settings that cannot be
     understood switch the updates off: nothing is ever downloaded on a guess."""
@@ -78,13 +107,26 @@ def read_policy(base):
     auto, channel = data.get('auto_update', True), data.get('update_channel', 'stable')
     seconds = data.get('release_poll_seconds', CHECK_SECONDS)
     repository = data.get('repository', REPOSITORY)
+    written = data.get('pinned_version')
+    pinned = None if written is None else _version(written)
     right = (type(auto) is bool and channel in CHANNELS and type(seconds) in (int, float) and 0 < seconds < 1e9
-             and isinstance(repository, str) and bool(repository.strip()))
+             and isinstance(repository, str) and bool(repository.strip())
+             and (written is None or pinned is not None))
     if not right:
-        return Policy(auto=False, channel=channel if channel in CHANNELS else 'stable', damaged=True)
+        return Policy(auto=False, channel=channel if channel in CHANNELS else 'stable', damaged=True,
+                      pinned=pinned)
     return Policy(auto, channel, max(MIN_CHECK_SECONDS, seconds), current_repository(repository),
                   _program(data.get('python'), sys.executable), _program(data.get('git'), 'git'),
-                  data.get('asked') is True)
+                  data.get('asked') is True, pinned=pinned, newer=_held_back(base, pinned) if pinned else None)
+
+
+def pinned_version(base):
+    """For the updater, which reads it at every step: a pin set in another window is valid at once. ValueError:
+    the settings cannot be read, so they may have a pin that is not known."""
+    policy = read_policy(base)
+    if policy and policy.damaged and not policy.pinned:
+        raise ValueError('settings of the updates not readable')
+    return policy.pinned if policy else None
 
 
 def current_repository(address):
@@ -112,16 +154,25 @@ def ensure_settings(base, python=None, git=None):
 
 
 def change_settings(base, *, auto=None, channel=None, asked=None):
-    """Save what is not None. A damaged file is kept aside and made again. OSError: it could not be written."""
+    """Save what is not None. A damaged file is kept aside and made again. OSError: it could not be written.
+    ``channel``: a name, or a Pin already accepted by Updater.choose_pin()."""
     path = settings_file(base)
     try:
         data = json.loads(path.read_text(encoding='utf-8-sig'))
         broken = not isinstance(data, dict)
     except (ValueError, RecursionError):
         broken = True
-    if broken or read_policy(base).damaged:
+    old = read_policy(base)
+    if broken or old.damaged:
         shutil.copyfile(path, path.with_name(path.name + '.damaged'))
         data = new_settings(base)
+        if old.pinned:
+            data['pinned_version'] = old.pinned
+    if isinstance(channel, Pin):
+        data.pop('pinned_version', None)
+        if channel.version:
+            data['pinned_version'] = channel.version
+        channel = None
     for key, value in (('auto_update', auto), ('update_channel', channel), ('asked', asked)):
         if value is not None:
             data[key] = value
@@ -133,9 +184,13 @@ def policy_text(policy):
     if policy.damaged:
         return ('off, because their settings could not be read. Set them again with: '
                 'ork settings --auto-update on --update-channel stable')
-    if not policy.auto:
-        return 'off (update when you want with: ork update)'
-    return f'on, {policy.channel} ({CHANNEL_TEXT[policy.channel]})'
+    text = (f'on, {policy.channel} ({CHANNEL_TEXT[policy.channel]})' if policy.auto
+            else 'off (update when you want with: ork update)')
+    if policy.pinned:
+        text += f'. You chose to stay on version {policy.pinned}: newer versions are not installed'
+        if policy.newer:
+            text += f'. A new version {policy.newer} is available'
+    return text
 
 
 # --- the projects that share the engine ---------------------------------------------------------
@@ -380,7 +435,8 @@ def make_updater(base, policy, projects, *, source=None, clock=time.time, tz=Non
     root = runtime(base)
     source = source or ReleaseChannel(root, policy.repository, policy.python, policy.git, channel=policy.channel)
     updater = Updater(root, source, current=base_version(base), channel=policy.channel,
-                      gate=ActivityGate([projects]), clock=clock, check_seconds=policy.check_seconds, tz=tz)
+                      gate=ActivityGate([projects]), clock=clock, check_seconds=policy.check_seconds, tz=tz,
+                      pinned=lambda: pinned_version(base))
     updater.health = trial_health(projects.folders, updater.default_health, clock=clock,
                                   soak=SOAK_SECONDS if soak is None else soak)
     return updater
@@ -478,12 +534,20 @@ def _policy(ctx):
     return policy
 
 
+def _updater(ctx, policy, projects, source=None):
+    return make_updater(ctx.engine, policy, projects, source=source, clock=ctx.now, tz=ctx.tz)
+
+
+UNPIN_HOW_TO = 'To install the new versions again: ork menu, then "Project settings", then 2.'
+
+
 def cmd_update(a, ctx, source=None):
     """``ork update``: look for a new version and install it now, if no step is in progress."""
+    from supervisor_runtime.updates import message_held
     from .commands import EXIT_BUSY
     policy = _policy(ctx)
     projects = _projects(ctx)
-    updater = make_updater(ctx.engine, policy, projects, source=source, clock=ctx.now, tz=ctx.tz)
+    updater = _updater(ctx, policy, projects, source)
     announcer = Announcer(projects, clock=ctx.now, tz=ctx.tz)
     if a.check:
         result = updater.look()
@@ -491,6 +555,8 @@ def cmd_update(a, ctx, source=None):
             ctx.write(f'Version {result.version} is available. This is version {updater.status()["current"]}.')
             ctx.write('It will be installed by itself between two pieces of work. To install it now: ork update'
                       if policy.auto else 'Install it with: ork update')
+            if result.held:
+                ctx.write(message_held(result.held, policy.pinned))
             return 0
         return _outcome(ctx, updater, result)
     ctx.write('Looking for a new version...')
@@ -499,7 +565,10 @@ def cmd_update(a, ctx, source=None):
     try:
         while True:
             results = updater.step()
-            for r in announcer.fresh(results):
+            held = [r for r in results if r.kind == 'held']
+            for r in held:      # its message is empty when the activity log has it already
+                ctx.write(message_held(r.version, read_policy(ctx.engine).pinned or policy.pinned), r.level)
+            for r in announcer.fresh([r for r in results if r.kind != 'held']):
                 ctx.write(r.message, r.level)
             announcer.waiting = None
             announcer([r for r in results if r.kind not in ('waiting', 'untried', 'retry_later')])
@@ -517,7 +586,10 @@ def cmd_update(a, ctx, source=None):
                           + ('The new version will be installed by itself when it ends.' if policy.auto
                              else 'Try again later with: ork update'), 'WARN')
                 return EXIT_BUSY
-            if last is None or last.kind in ('up_to_date', 'retry_later', 'unsupported', 'idle'):
+            if held and last.kind == 'up_to_date':
+                ctx.write(f'This is version {updater.status()["current"]}. {UNPIN_HOW_TO}')
+                return 0
+            if last is None or last.kind in ('up_to_date', 'retry_later', 'unsupported', 'idle', 'pin_unreadable'):
                 return _outcome(ctx, updater, last, said=True)
             if ctx.now() >= end:
                 ctx.write('Another update is in progress. Look at the result later with: ork update'
@@ -543,6 +615,9 @@ def _outcome(ctx, updater, result, said=False):
         return 0
     if result.message and not said:
         ctx.write(result.message, result.level)
+    if kind == 'held':
+        ctx.write(f'This is version {updater.status()["current"]}. {UNPIN_HOW_TO}')
+        return 0
     return 1
 
 
@@ -557,8 +632,18 @@ def cmd_settings(a, ctx):
     auto = None if a.auto_update is None else a.auto_update == 'on'
     if auto is None and policy.damaged:
         auto = False            # they stay off until the person turns them on
+
+    def save(channel):
+        change_settings(ctx.engine, auto=auto, channel=channel, asked=True)
     try:
-        policy = change_settings(ctx.engine, auto=auto, channel=a.update_channel, asked=True)
+        if isinstance(a.update_channel, Pin) and a.update_channel.version:
+            result = _updater(ctx, policy, _projects(ctx)).choose_pin(a.update_channel.version,
+                                                                      lambda version: save(Pin(version)))
+            if result.kind != 'pinned':
+                return _pin_refused(ctx, result)
+        else:
+            save(a.update_channel)
+        policy = read_policy(ctx.engine)
     except OSError as ex:
         raise Stop(f'The settings could not be saved in {settings_file(ctx.engine)}: {computer_reason(ex)}.', 1) from ex
     from . import sessions
@@ -574,18 +659,39 @@ def cmd_settings(a, ctx):
     return 0
 
 
+def _pin_refused(ctx, result):
+    ctx.write(result.message or 'Another update is in progress. Try again in a few minutes.',
+              result.level if result.message else 'WARN')
+    ctx.write('The version to stay on was not changed.')
+    return 1
+
+
 UPDATE_CHOICES = (
     ((True, 'stable'), 'Yes, only finished versions (recommended)'),
     ((True, 'preview'), 'Yes, also trial versions, which may have more problems'),
     ((False, None), 'No, I will do it myself with: ork update'),
 )
+PIN_CHOICE = ((True, Pin()), 'Stay on one version, and only tell me when there is a newer one')
 
 
 def choice_of(policy):
+    if policy.pinned and not policy.damaged:
+        return policy.auto, Pin(policy.pinned)
     return (True, policy.channel) if policy.auto and not policy.damaged else (False, None)
 
 
 def ask_updates(io, current):
-    """The question of the wizard and of the menu. ``io``: menu.Menu."""
-    return io.ask_choice('Should Orkestrator install its new versions by itself, between two pieces of work?',
-                         UPDATE_CHOICES, current)
+    """The question of the wizard and of the menu. ``io``: menu.Menu. Returns (automatic, channel or Pin).
+    Nothing is saved or checked here. Only the menu, which works on a project, offers to stay on one version."""
+    auto, kept = current
+    if isinstance(kept, Pin):
+        return io.ask_choice(f'You chose to stay on version {kept.version}. What do you want to do?', (
+            (current, f'Stay on version {kept.version}'),
+            ((auto, Pin()), 'Remove this choice: newer versions can be installed again')), current)
+    answer = io.ask_choice('Should Orkestrator install its new versions by itself, between two pieces of work?',
+                           UPDATE_CHOICES + ((PIN_CHOICE,) if io.shown else ()), current)
+    if not isinstance(answer[1], Pin):
+        return answer
+    ctx = io.ctx
+    present = _updater(ctx, _policy(ctx), _projects(ctx)).status()['current']
+    return True, Pin(io.read(f'Which version? Press Enter for the present one ({present}): ') or present)
