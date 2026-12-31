@@ -168,6 +168,21 @@ class CauseElsewhere(Base):
         crashes = [ended(T0 + 6, 'one', 1), begin(10), ended(T0 + 12, 'one', 1)]
         self.check(judge(12, begin(), blocked(5, NETWORK), *crashes), RETURN)
 
+    def test_the_time_of_a_block_is_not_silence_after_a_crash(self):
+        for cause, _ in self.CAUSES:
+            with self.subTest(cause):
+                signals = [begin(), blocked(5, cause), ended(T0 + 600, 'one', 1)]
+                self.check(judge(599, *signals[:2]), CONTINUE)
+                self.check(judge(600, *signals), CONTINUE, 'exit 1')
+                self.check(judge(779, *signals), CONTINUE)
+                self.check(judge(780, *signals), RETURN, 'exit 1', 'no healthy signal for 180 seconds')
+                self.check(judge(610, *signals, begin(605), ended(T0 + 610, 'one', 2)), RETURN, 'exit 1', 'exit 2')
+
+    def test_a_crash_without_a_block_does_not_restart_the_silence(self):
+        signals = [begin(), ended(T0 + 170, 'one', 1)]
+        self.check(judge(179, *signals), CONTINUE)
+        self.check(judge(180, *signals), RETURN, 'no healthy signal for 180 seconds')
+
 
 class Input(unittest.TestCase):
     def test_invalid_values_are_refused(self):

@@ -174,6 +174,8 @@ def evaluate(version, signals, *, projects, started_at, clock, healthy_seconds=H
             if len(crashes) > 1:
                 return Verdict(RETURN, 'the new version ended unexpectedly more than once', tuple(crashes))
             project.extra = signal.at - project.run_since
+            if project.block:           # the time of the block is not silence of the engine
+                project.anchor = signal.at
             project.running, project.block = False, None
             project.forget_health()
 
