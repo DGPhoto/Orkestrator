@@ -9,7 +9,7 @@ import fnmatch
 import json
 import re
 
-from . import external, modes
+from . import external, modes, shared_paths
 from .gitops import Perimeter
 from .roles import AUTHOR, EARLIER_AUTHOR, canonical_role
 from .util import OrchestratorError, canonical_json, sha256_bytes
@@ -23,7 +23,8 @@ TASK_STATUS = ('approved', 'proposed', 'manual', 'suspended')
 _ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$')
 # Campi che definiscono il lavoro: non cambiano per un task completato (§15.1 del mandato).
 WORK_FIELDS = ('title', 'description', 'description_file', 'objective', 'repository', 'integration_branch',
-               'allowed_paths', 'acceptance_criteria', 'validation', 'depends_on', 'approval_required')
+               'allowed_paths', 'acceptance_criteria', 'validation', 'depends_on', 'approval_required',
+               shared_paths.FIELD)
 REQUIRED = ('id', 'title', 'description', 'objective', 'stream', 'priority', 'repository',
             'integration_branch', 'allowed_paths', 'acceptance_criteria')
 
@@ -169,6 +170,15 @@ def patterns_overlap(a, b):
     return a.startswith(pb) and fnmatch.fnmatchcase(a, b)
 
 
+def _path_conflicts(t, u):
+    """Overlapping paths of two tasks, except the exact files that both share in append-only mode (M22).
+
+    A shared file has no wildcards: when it is one side of an overlap, the overlap is that file only."""
+    shared = shared_paths.shared_by(t, u)
+    return [(a, b) for a in t.get('allowed_paths', []) for b in u.get('allowed_paths', [])
+            if patterns_overlap(a, b) and a not in shared and b not in shared]
+
+
 def task_conflicts(t, u):
     """Motivi per cui t e u non possono essere attivi insieme sullo stesso repository."""
     reasons = []
@@ -177,7 +187,7 @@ def task_conflicts(t, u):
     shared = set(t.get('shared_resources', [])) & set(u.get('shared_resources', []))
     if shared:
         reasons.append('shared resources: ' + ', '.join(sorted(shared)))
-    hits = [(a, b) for a in t.get('allowed_paths', []) for b in u.get('allowed_paths', []) if patterns_overlap(a, b)]
+    hits = _path_conflicts(t, u)
     if hits:
         reasons.append('the same files are allowed to both: ' + ', '.join(f'{a}~{b}' for a, b in hits[:5]))
     return reasons
@@ -202,8 +212,7 @@ def conflict_text(t, u):
     if t.get('repository') != u.get('repository'):
         return ''
     parts = []
-    files = [_narrower(a, b) for a in t.get('allowed_paths', []) for b in u.get('allowed_paths', [])
-             if patterns_overlap(a, b)]
+    files = [_narrower(a, b) for a, b in _path_conflicts(t, u)]
     if files:
         parts.append('both change ' + _some(files))
     shared = set(t.get('shared_resources', [])) & set(u.get('shared_resources', []))
@@ -284,6 +293,7 @@ def validate_plan(plan, config=None, workers=1, previous=None, done=()):
         if not isinstance(paths, list) or (not paths and t.get('status', 'approved') == 'approved'):
             errors.append(f'{tid}: allowed_paths must be a list with at least one path')
             paths = []
+        errors += [f'{tid}: {problem}' for problem in shared_paths.declaration_problems(t)]
         if 'source' in t:
             problem = external.source_problem(t)
             if problem:
@@ -358,6 +368,12 @@ def validate_plan(plan, config=None, workers=1, previous=None, done=()):
     for pair, (first, second, reasons) in concurrent_conflicts(plan).items():
         if pair not in known:
             warnings.append(f"{first} and {second} can be active at the same time: {'; '.join(reasons)}")
+    earlier = tasks_by_id(previous) if previous else {}
+    for t in tasks:
+        idle = set(shared_paths.unused(t)) - set(shared_paths.unused(earlier.get(t['id'], {})))
+        if idle:
+            warnings.append(f"{t['id']}: {shared_paths.FIELD} has no effect for files outside allowed_paths: "
+                            + _some(sorted(idle)))
     return errors, warnings
 
 

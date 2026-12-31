@@ -93,6 +93,12 @@
               "type": "string"
             }
           },
+          "shared_append_paths": {
+            "type": "array",
+            "uniqueItems": true,
+            "description": "M22. Exact files, without wildcards, that this task and others may extend at the same time by adding lines only. The file must also be in allowed_paths. Two tasks can run together on it only if both list it. Any other overlap is still a conflict. See docs/V41-M22.md.",
+            "items": {"type": "string", "minLength": 1, "pattern": "^[^*?\\[\\\\:]+$"}
+          },
           "shared_resources": {
             "type": "array"
           },
